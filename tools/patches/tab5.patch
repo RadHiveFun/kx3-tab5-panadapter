@@ -1,0 +1,1500 @@
+diff --git a/components/esp_driver_spi/src/gpspi/spi_master.c b/components/esp_driver_spi/src/gpspi/spi_master.c
+index 55f99a9..2225483 100644
+--- a/components/esp_driver_spi/src/gpspi/spi_master.c
++++ b/components/esp_driver_spi/src/gpspi/spi_master.c
+@@ -1257,7 +1257,17 @@ static SPI_MASTER_ISR_ATTR esp_err_t setup_priv_desc(spi_host_t *host, spi_trans
+     return ESP_OK;
+ 
+ clean_up:
+-    uninstall_priv_desc(priv_desc);
++    // KX3_SPI_SETUP_FAILURE_CLEANUP: setup failed; no RX data was received.
++    // Locals own any DMA buffers allocated before the failure. priv_desc is
++    // assigned only on success, so normal completion cleanup is unsafe here.
++    if (send_ptr != ((trans_desc->flags & SPI_TRANS_USE_TXDATA)
++                    ? (uint32_t *)trans_desc->tx_data : (uint32_t *)trans_desc->tx_buffer)) {
++        free(send_ptr);
++    }
++    if (rcv_ptr != ((trans_desc->flags & SPI_TRANS_USE_RXDATA)
++                   ? (uint32_t *)trans_desc->rx_data : (uint32_t *)trans_desc->rx_buffer)) {
++        free(rcv_ptr);
++    }
+     return ret;
+ }
+ 
+diff --git a/components/esp_http_server/src/httpd_ws.c b/components/esp_http_server/src/httpd_ws.c
+index b38c964..be969ed 100644
+--- a/components/esp_http_server/src/httpd_ws.c
++++ b/components/esp_http_server/src/httpd_ws.c
+@@ -497,7 +497,16 @@ esp_err_t httpd_ws_get_frame_type(httpd_req_t *req)
+         ESP_LOGW(TAG, LOG_FMT("Failed to read header byte (socket FD invalid), closing socket now"));
+         aux->ws_final = true;
+         aux->ws_type = HTTPD_WS_TYPE_CLOSE;
+-        return ESP_OK;
++        /* QMX PATCH #9: dead WS socket must close, not spin
++         * Returning ESP_OK here marked the session closed but never actually
++         * closed it: the socket stayed readable, select kept firing, and this
++         * recv was retried ~158 times a second indefinitely. Measured at 19,773
++         * retries over 125 s, which starved fft_task (priority 4, the audio
++         * ring's only consumer) under this worker at priority 5 - the ring
++         * overflowed and FT8 decoded nothing for two minutes.
++         * ESP_FAIL propagates to httpd_sess_process(), whose caller in
++         * httpd_main.c then calls httpd_sess_delete(). */
++        return ESP_FAIL;
+     }
+ 
+     ESP_LOGD(TAG, LOG_FMT("First byte received: 0x%02X"), first_byte);
+diff --git a/components/fatfs/port/freertos/ffsystem.c b/components/fatfs/port/freertos/ffsystem.c
+index 4a6e014..e4057af 100644
+--- a/components/fatfs/port/freertos/ffsystem.c
++++ b/components/fatfs/port/freertos/ffsystem.c
+@@ -19,11 +19,31 @@ void* ff_memalloc (    /* Returns pointer to the allocated memory block (null if
+     unsigned msize     /* Number of bytes to allocate */
+ )
+ {
++    /* QMX_FF_MEMALLOC_DMA_ALIGNED - qmx-panadapter standing patch 2026-10-04.
++     *
++     * FatFs allocates its sector window (fs->win) and per-file cache (fp->buf)
++     * here, then hands them straight to the SDMMC driver. An unaligned buffer
++     * sends sdmmc_read_sectors() down its bounce path, which heap_caps_malloc's
++     * one 512 B MALLOC_CAP_DMA block per sector - and that allocation fails
++     * once the DMA pool is low, surfacing as ESP_ERR_NO_MEM (0x101) from
++     * sdmmc_read_blocks and a bogus "file not found" from anything reading the
++     * card. 128 bytes covers lcm(dma_align 4, L2 line 128) for PSRAM and
++     * lcm(4, L1 line 64) for internal, so the buffer is clean wherever it
++     * lands. See tools/patches/apply_fatfs_dma_aligned_alloc.ps1 for the
++     * measurement this came from. */
++    const size_t qmx_align = 128;
++    size_t qmx_size = ((size_t)msize + qmx_align - 1) & ~(qmx_align - 1);
+ #ifdef CONFIG_FATFS_ALLOC_PREFER_EXTRAM
+-    return heap_caps_malloc_prefer(msize, 2, MALLOC_CAP_DEFAULT | MALLOC_CAP_SPIRAM,
+-                                            MALLOC_CAP_DEFAULT | MALLOC_CAP_INTERNAL);
++    void *qmx_p = heap_caps_aligned_alloc(qmx_align, qmx_size,
++                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++    if (!qmx_p) {
++        qmx_p = heap_caps_aligned_alloc(qmx_align, qmx_size,
++                                        MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
++    }
++    return qmx_p;
+ #else
+-    return malloc(msize);
++    return heap_caps_aligned_alloc(qmx_align, qmx_size,
++                                   MALLOC_CAP_DEFAULT | MALLOC_CAP_8BIT);
+ #endif
+ }
+ 
+diff --git a/components/fatfs/src/ffconf.h b/components/fatfs/src/ffconf.h
+index 3b7f02e..8442258 100644
+--- a/components/fatfs/src/ffconf.h
++++ b/components/fatfs/src/ffconf.h
+@@ -279,7 +279,7 @@
+ /  buffer in the filesystem object (FATFS) is used for the file data transfer. */
+ 
+ 
+-#define FF_FS_EXFAT		0
++#define FF_FS_EXFAT		1
+ /* This option switches support for exFAT filesystem. (0:Disable or 1:Enable)
+ /  To enable exFAT, also LFN needs to be enabled. (FF_USE_LFN >= 1)
+ /  Note that enabling exFAT discards ANSI C (C89) compatibility. */
+diff --git a/components/hal/usb_dwc_hal.c b/components/hal/usb_dwc_hal.c
+index be36135..e9de6f8 100644
+--- a/components/hal/usb_dwc_hal.c
++++ b/components/hal/usb_dwc_hal.c
+@@ -516,7 +516,26 @@ usb_dwc_hal_chan_event_t usb_dwc_hal_chan_decode_intr(usb_dwc_hal_chan_t *chan_o
+     Errors > Channel Halt Request > Transfer completed
+     */
+     if (chan_intrs & CHAN_INTRS_ERROR_MSK) {    //Note: Errors are uncommon, so we check against the entire interrupt mask to reduce frequency of entering this call path
+-        HAL_ASSERT(chan_intrs & USB_DWC_LL_INTR_CHAN_CHHLTD);  //An error should have halted the channel
++        // PATCHED (qmx-panadapter, 2026-08-18): stock code has
++        //     HAL_ASSERT(chan_intrs & USB_DWC_LL_INTR_CHAN_CHHLTD);
++        // on the premise that "an error should have halted the channel". That is
++        // an assumption, and ESP32-P4 v1.3 violates it: field-observed at 1h57m
++        // of a healthy FT8 session, an error interrupt arrived with no CHHLTD and
++        // the assert rebooted the device - which, being a warm reset with the QMX
++        // attached, then left the radio unable to re-enumerate for 5+ hours
++        // (TODO #74/#182). Reporting the error is strictly better than aborting:
++        // the code below already classifies it, clears flags.active and returns
++        // CHAN_EVENT_ERROR, and the HCD above handles that (see standing patch
++        // #4). No logging here - this runs in the USB interrupt path.
++        // TODO #189: count it. This patch may not log - it runs in the USB
++        // interrupt path, where CLAUDE.md's cyan-flash rule forbids it - and
++        // that made the patch unverifiable: a clean log could not distinguish
++        // "the fault never happened" from "it happened and was handled". A
++        // uint32_t increment is safe exactly where a log call is not. Reported
++        // by usb_patch_counters_report() from the 10 s heap watchdog.
++        extern volatile uint32_t g_qmx_usb_chan_err_no_halt;
++        g_qmx_usb_chan_err_no_halt++;
++
+         //Store the error in hal context
+         usb_dwc_hal_chan_error_t error;
+         if (chan_intrs & USB_DWC_LL_INTR_CHAN_STALL) {
+diff --git a/components/lwip/port/freertos/sys_arch.c b/components/lwip/port/freertos/sys_arch.c
+index b0ef079..567474d 100644
+--- a/components/lwip/port/freertos/sys_arch.c
++++ b/components/lwip/port/freertos/sys_arch.c
+@@ -504,19 +504,30 @@ sys_thread_sem_free(void* data) // destructor for TLS semaphore
+ sys_sem_t*
+ sys_thread_sem_init(void)
+ {
+-  sys_sem_t *sem = (sys_sem_t*)mem_malloc(sizeof(sys_sem_t*));
+-
+-  if (!sem){
+-    ESP_LOGE(TAG, "thread_sem_init: out of memory");
+-    return 0;
++  /* QMX_LWIP_THREAD_SEM_RETRY - see tools/patches/. Both allocations below
++   * used to give up after one try, and callers in lwIP's own netconn API
++   * do not check this function's NULL return before dereferencing it - a
++   * transient boot-time allocation failure here became a Load access
++   * fault, not a clean error. 5 attempts x 20 ms is cheap: once the
++   * trough passes (this board's own measurements put it at tens of ms to
++   * a few seconds), both allocations succeed on the very next try. */
++  sys_sem_t *sem = NULL;
++  BaseType_t sem_created = pdFALSE;
++  for (int qmx_try = 0; qmx_try < 5; qmx_try++) {
++    if (qmx_try) vTaskDelay(pdMS_TO_TICKS(20));
++    sem = (sys_sem_t*)mem_malloc(sizeof(sys_sem_t*));
++    if (!sem) continue;
++    *sem = xSemaphoreCreateBinary();
++    if (*sem) { sem_created = pdTRUE; break; }
++    mem_free(sem);
++    sem = NULL;
+   }
+ 
+-  *sem = xSemaphoreCreateBinary();
+-  if (!(*sem)){
+-    mem_free(sem);
++  if (!sem){
+     ESP_LOGE(TAG, "thread_sem_init: out of memory");
+     return 0;
+   }
++  (void)sem_created;
+ 
+   pthread_setspecific(sys_thread_sem_key, sem);
+   return sem;
+diff --git a/components/mqtt/esp-mqtt/mqtt_client.c b/components/mqtt/esp-mqtt/mqtt_client.c
+index 88e7511..39944fd 100644
+--- a/components/mqtt/esp-mqtt/mqtt_client.c
++++ b/components/mqtt/esp-mqtt/mqtt_client.c
+@@ -900,7 +900,15 @@ esp_mqtt_client_handle_t esp_mqtt_client_init(const esp_mqtt_client_config_t *co
+         .queue_size = MQTT_EVENT_QUEUE_SIZE,
+         .task_name = NULL,
+     };
+-    esp_event_loop_create(&no_task_loop, &client->config->event_loop_handle);
++    /* QMX_MQTT_EVENT_LOOP_CREATE_CHECKED - see tools/patches/. Stock never
++     * checked this return value: on failure (e.g. no memory for the loop's
++     * queue) the client is returned non-NULL with event_loop_handle left
++     * NULL, and the first esp_mqtt_client_register_event() call then asserts
++     * inside esp_event_handler_register_with_internal(). Take the same
++     * cleanup path every other init failure in this function already uses. */
++    if (esp_event_loop_create(&no_task_loop, &client->config->event_loop_handle) != ESP_OK) {
++        goto _mqtt_init_failed;
++    }
+ #if MQTT_EVENT_QUEUE_SIZE > 1
+     atomic_init(&client->queued_events, 0);
+ #endif
+@@ -1852,6 +1860,39 @@ static void esp_mqtt_task(void *pv)
+     vTaskDelete(NULL);
+ }
+ 
++// PATCHED (qmx-panadapter, 2026-09-10): esp_mqtt_task's stack was always
++// requested from INTERNAL RAM via the dynamic xTaskCreate()/
++// xTaskCreatePinnedToCore() below, with no PSRAM option - unlike every
++// background task the qmx-panadapter project starts itself (see its
++// util/psram_task.h). Field-observed on the Tab5 (ESP32-P4): internal RAM on
++// that board is chronically tight after WiFi bring-up (measured as low as
++// 0 KB free, 2-4 KB largest block), so this allocation failed outright
++// ("Error create mqtt task") and stayed failed across repeated retries -
++// silently killing the MQTT client for the whole session, with the caller
++// having no way to recover short of freeing unrelated internal RAM elsewhere.
++// The fix mirrors psram_task.h exactly: a PSRAM-backed stack buffer (the
++// TCB itself must stay in internal RAM - FreeRTOS requires it) via
++// xTaskCreateStaticPinnedToCore(), allocated lazily on first start and kept
++// for the client's lifetime (esp_mqtt_task ends with vTaskDelete(NULL) on a
++// full stop/disconnect, which does not free a statically-provided stack -
++// exactly like every psram_task_create() caller in that project, and safe to
++// reuse if the client is ever restarted).
++static StackType_t  *s_qmx_mqtt_task_stack;
++static StaticTask_t  s_qmx_mqtt_task_tcb;
++
++static TaskHandle_t qmx_mqtt_create_task_psram_stack(esp_mqtt_client_handle_t client, BaseType_t core)
++{
++    if (!s_qmx_mqtt_task_stack) {
++        s_qmx_mqtt_task_stack = heap_caps_malloc(client->config->task_stack, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++        if (!s_qmx_mqtt_task_stack) {
++            ESP_LOGE(TAG, "PSRAM stack alloc failed for mqtt_task");
++            return NULL;
++        }
++    }
++    return xTaskCreateStaticPinnedToCore(esp_mqtt_task, "mqtt_task", client->config->task_stack, client,
++                                          client->config->task_prio, s_qmx_mqtt_task_stack, &s_qmx_mqtt_task_tcb, core);
++}
++
+ esp_err_t esp_mqtt_client_start(esp_mqtt_client_handle_t client)
+ {
+     if (!client) {
+@@ -1867,13 +1908,15 @@ esp_err_t esp_mqtt_client_start(esp_mqtt_client_handle_t client)
+     esp_err_t err = ESP_OK;
+ #if MQTT_CORE_SELECTION_ENABLED
+     ESP_LOGD(TAG, "Core selection enabled on %u", MQTT_TASK_CORE);
+-    if (xTaskCreatePinnedToCore(esp_mqtt_task, "mqtt_task", client->config->task_stack, client, client->config->task_prio, &client->task_handle, MQTT_TASK_CORE) != pdTRUE) {
++    client->task_handle = qmx_mqtt_create_task_psram_stack(client, MQTT_TASK_CORE);
++    if (client->task_handle == NULL) {
+         ESP_LOGE(TAG, "Error create mqtt task");
+         err = ESP_FAIL;
+     }
+ #else
+     ESP_LOGD(TAG, "Core selection disabled");
+-    if (xTaskCreate(esp_mqtt_task, "mqtt_task", client->config->task_stack, client, client->config->task_prio, &client->task_handle) != pdTRUE) {
++    client->task_handle = qmx_mqtt_create_task_psram_stack(client, tskNO_AFFINITY);
++    if (client->task_handle == NULL) {
+         ESP_LOGE(TAG, "Error create mqtt task");
+         err = ESP_FAIL;
+     }
+diff --git a/components/newlib/src/locks.c b/components/newlib/src/locks.c
+index 580f7b0..9b6d373 100644
+--- a/components/newlib/src/locks.c
++++ b/components/newlib/src/locks.c
+@@ -52,12 +52,21 @@ static portMUX_TYPE lock_init_spinlock = portMUX_INITIALIZER_UNLOCKED;
+ */
+ static void LIBC_LOCKS_IRAM_ATTR lock_init_generic(_lock_t *lock, uint8_t mutex_type)
+ {
+-    portENTER_CRITICAL(&lock_init_spinlock);
+-    if (*lock) {
+-        /* Lock already initialised (either we didn't check earlier,
+-         or it got initialised while we were waiting for the
+-         spinlock.) */
+-    } else {
++    /* QMX_NEWLIB_LOCK_INIT_RETRY - see tools/patches/. Stock made exactly one
++     * attempt and abort()ed on failure - reproduced twice on hardware in a
++     * single boot-time memory trough, two different tasks, neither doing
++     * anything unusual. Never sleep while holding the spinlock: leave it,
++     * pause, re-enter and re-check *lock (a racing thread may have won)
++     * before trying again. */
++    for (int qmx_try = 0; ; qmx_try++) {
++        portENTER_CRITICAL(&lock_init_spinlock);
++        if (*lock) {
++            /* Lock already initialised (either we didn't check earlier,
++             or it got initialised while we were waiting for the
++             spinlock.) */
++            portEXIT_CRITICAL(&lock_init_spinlock);
++            return;
++        }
+         /* Create a new semaphore
+ 
+            this is a bit of an API violation, as we're calling the
+@@ -73,12 +82,17 @@ static void LIBC_LOCKS_IRAM_ATTR lock_init_generic(_lock_t *lock, uint8_t mutex_
+            spaghetti-like.
+         */
+         SemaphoreHandle_t new_sem = xQueueCreateMutex(mutex_type);
+-        if (!new_sem) {
+-            abort(); /* No more semaphores available or OOM */
++        if (new_sem) {
++            *lock = (_lock_t)new_sem;
++            portEXIT_CRITICAL(&lock_init_spinlock);
++            return;
++        }
++        portEXIT_CRITICAL(&lock_init_spinlock);
++        if (qmx_try >= 99) {
++            abort(); /* No more semaphores available or OOM, after retrying */
+         }
+-        *lock = (_lock_t)new_sem;
++        vTaskDelay(pdMS_TO_TICKS(20));
+     }
+-    portEXIT_CRITICAL(&lock_init_spinlock);
+ }
+ 
+ void LIBC_LOCKS_IRAM_ATTR _lock_init(_lock_t *lock)
+diff --git a/components/usb/hcd_dwc.c b/components/usb/hcd_dwc.c
+index dd77d27..b56c79c 100644
+--- a/components/usb/hcd_dwc.c
++++ b/components/usb/hcd_dwc.c
+@@ -2401,8 +2401,20 @@ static inline void _buffer_parse_bulk(dma_buffer_block_t *buffer)
+     int rem_len;
+     int desc_status;
+     usb_dwc_hal_xfer_desc_parse(buffer->xfer_desc_list, 0, &rem_len, &desc_status);
+-    assert(desc_status == USB_DWC_HAL_XFER_DESC_STS_SUCCESS);
+-    assert(rem_len <= transfer->num_bytes);
++    // PATCHED (qmx-panadapter, 2026-07-16): the pipe event said URB_DONE but
++    // the descriptor carries a non-SUCCESS status (field-observed on ESP32-P4
++    // v1.3: a transient bulk transaction error on a CDC-ACM pipe while the
++    // host ran UAC + CDC concurrently). Stock code assert()s here, panicking
++    // the whole device. Report a failed transfer instead - same semantics as
++    // _buffer_parse_error() - and let the class driver/application retry.
++    // No logging here: this can run inside the HCD's critical section.
++    if (desc_status != USB_DWC_HAL_XFER_DESC_STS_SUCCESS ||
++        rem_len > transfer->num_bytes) {
++        transfer->actual_num_bytes = 0;
++        transfer->status = USB_TRANSFER_STATUS_ERROR;
++        memset(buffer->xfer_desc_list, 0, XFER_LIST_LEN_BULK * sizeof(usb_dwc_ll_dma_qtd_t));
++        return;
++    }
+     transfer->actual_num_bytes = transfer->num_bytes - rem_len;
+     // Update URB's status
+     transfer->status = USB_TRANSFER_STATUS_COMPLETED;
+@@ -2523,8 +2535,31 @@ static inline void _buffer_parse_error(dma_buffer_block_t *buffer)
+         transfer->status = USB_TRANSFER_STATUS_STALL;
+         break;
+     default:
+-        // HCD_PIPE_EVENT_URB_DONE and HCD_PIPE_EVENT_ERROR_URB_NOT_AVAIL should not occur here
+-        abort();
++        // PATCHED (qmx-panadapter, 2026-08-18 buffer_parse_error): stock code is
++        //     // HCD_PIPE_EVENT_URB_DONE and HCD_PIPE_EVENT_ERROR_URB_NOT_AVAIL should not occur here
++        //     abort();
++        // That "should not occur" is an assumption. Field-observed on ESP32-P4
++        // v1.3 at 7h06m of a healthy FT8 session (v1.8.6): this default: was
++        // reached and the bare abort() rebooted the device - which, being a warm
++        // reset with the QMX attached, then left the radio unable to
++        // re-enumerate for the rest of the night (TODO #74). pipe_event is an
++        // 8-bit field, so this branch is reachable, unlike the switch in
++        // _buffer_parse() that addr2line points at.
++        // Reporting a failed transfer is strictly better than aborting, and is
++        // exactly what standing patch #4 does a few hundred lines up in this
++        // same file: actual_num_bytes was already set to 0 above, so this only
++        // needs the status, same as every other branch here. The class driver
++        // then retries. No logging - this can run in the HCD critical section
++        // and the USB interrupt path (the "cyan flash" rule).
++        // TODO #189: count it. This path may not log - it can run in the HCD's
++        // critical section and the USB interrupt path - and that made the patch
++        // unverifiable: a clean log could not distinguish "the fault never
++        // happened" from "it happened and was handled". A uint32_t increment is
++        // safe exactly where a log call is not. Reported by
++        // usb_patch_counters_report() from the 10 s heap watchdog.
++        extern volatile uint32_t g_qmx_usb_pipe_event_unexpected;
++        g_qmx_usb_pipe_event_unexpected++;
++        transfer->status = USB_TRANSFER_STATUS_ERROR;
+         break;
+     }
+ }
+@@ -2533,7 +2568,35 @@ static void _buffer_parse(pipe_t *pipe)
+ {
+     assert(pipe->multi_buffer_control.buffer_num_to_parse > 0);
+     dma_buffer_block_t *buffer_to_parse = pipe->buffers[pipe->multi_buffer_control.fr_idx];
+-    assert(buffer_to_parse->urb != NULL);
++    // PATCHED (qmx-panadapter, 2026-09-01 buffer_parse_no_urb): stock code is
++    //     assert(buffer_to_parse->urb != NULL);
++    // Field-observed on ESP32-P4 v1.3 when the operator restarted the QMX: a
++    // power cycle with isochronous transfers in flight tears the pipe down
++    // underneath the parser, so the buffer at fr_idx can already have been
++    // released. The assert called that impossible and rebooted the device -
++    // which, being a warm reset with the radio attached, then wedged the QMX
++    // too (TODO #74).
++    //
++    // There is nothing to parse into a URB that is not there, so skip the
++    // buffer - but advance the ring bookkeeping exactly as the tail of this
++    // function does, minus everything that touches the URB, or
++    // _buffer_flush_all() spins on counts that never drain. On an isochronous
++    // stream the cost is one lost audio packet.
++    //
++    // No logging: this runs in the HCD critical section and the USB interrupt
++    // path (the "cyan flash" rule). TODO #189: count it instead, so the patch
++    // is observable rather than merely silent. The symbol is DEFINED in
++    // firmware (main/util/usb_patch_counters.c), so a missing patch leaves the
++    // count at 0 instead of failing the link.
++    if (buffer_to_parse->urb == NULL) {
++        extern volatile uint32_t g_qmx_usb_buffer_parse_no_urb;
++        g_qmx_usb_buffer_parse_no_urb++;
++        buffer_to_parse->flags.val = 0;
++        pipe->multi_buffer_control.fr_idx++;
++        pipe->multi_buffer_control.buffer_num_to_parse--;
++        pipe->multi_buffer_control.buffer_num_to_fill++;
++        return;
++    }
+     bool is_in = pipe->ep_char.bEndpointAddress & USB_B_ENDPOINT_ADDRESS_EP_DIR_MASK;
+     int mps = pipe->ep_char.mps;
+ 
+diff --git a/components/usb/hub.c b/components/usb/hub.c
+index dccd92b..17be9cb 100644
+--- a/components/usb/hub.c
++++ b/components/usb/hub.c
+@@ -432,7 +432,16 @@ reset_err:
+         HUB_DRIVER_EXIT_CRITICAL();
+ 
+         if (port_has_device) {
+-            ESP_ERROR_CHECK(dev_tree_node_dev_gone(NULL, 0));
++            // PATCHED (qmx-panadapter, T182): upstream esp-usb's own fix. The
++            // dev tree node may already have been removed via the recycle path
++            // (USBH_EVENT_DEV_FREE -> hub_node_recycle) if the device was freed
++            // before this disconnect event was processed. Nothing more to
++            // report then, so ESP_ERR_NOT_FOUND is benign; any other error
++            // still aborts.
++            const esp_err_t gone_ret = dev_tree_node_dev_gone(NULL, 0);
++            if (gone_ret != ESP_OK && gone_ret != ESP_ERR_NOT_FOUND) {
++                ESP_ERROR_CHECK(gone_ret);
++            }
+         }
+ 
+         break;
+@@ -459,7 +468,18 @@ static void root_port_req(hcd_port_handle_t root_port_hdl)
+     }
+     if (port_reqs & PORT_REQ_RECOVER) {
+         ESP_LOGD(HUB_DRIVER_TAG, "Recovering root port");
+-        ESP_ERROR_CHECK(hcd_port_recover(p_hub_driver_obj->constant.root_port_hdl));
++        // PATCHED (qmx-panadapter, 2026-08-03): a root-port power cycle via
++        // usb_host_lib_set_root_port_power() can race a queued
++        // PORT_REQ_RECOVER so that the port has already left the RECOVERY
++        // state by the time this runs; hcd_port_recover() then returns
++        // ESP_ERR_INVALID_STATE, which stock code feeds into
++        // ESP_ERROR_CHECK and abort()s the whole device. Allow it to fail
++        // like the PORT_REQ_DISABLE command above - the racing power
++        // request handles the port from here.
++        esp_err_t recover_err = hcd_port_recover(p_hub_driver_obj->constant.root_port_hdl);
++        if (recover_err != ESP_OK) {
++            ESP_LOGW(HUB_DRIVER_TAG, "Root port recover skipped: %s", esp_err_to_name(recover_err));
++        } else {
+ 
+         // In case the port's power was turned off with usb_host_lib_set_root_port_power(false)
+         // we will not turn on the power during port recovery
+@@ -468,10 +488,17 @@ static void root_port_req(hcd_port_handle_t root_port_hdl)
+         HUB_DRIVER_EXIT_CRITICAL();
+ 
+         if (root_state != ROOT_PORT_STATE_NOT_POWERED) {
+-            ESP_ERROR_CHECK(hcd_port_command(p_hub_driver_obj->constant.root_port_hdl, HCD_PORT_CMD_POWER_ON));
++            // PATCHED (qmx-panadapter, 2026-08-03): same tolerance for the
++            // power-on - it can race a concurrent power request the same way.
++            esp_err_t pwr_err = hcd_port_command(p_hub_driver_obj->constant.root_port_hdl, HCD_PORT_CMD_POWER_ON);
++            if (pwr_err != ESP_OK) {
++                ESP_LOGW(HUB_DRIVER_TAG, "Root port power-on skipped: %s", esp_err_to_name(pwr_err));
++            } else {
+             HUB_DRIVER_ENTER_CRITICAL();
+             p_hub_driver_obj->dynamic.root_port_state = ROOT_PORT_STATE_POWERED;
+             HUB_DRIVER_EXIT_CRITICAL();
++            }
++        }
+         }
+     }
+ }
+diff --git a/managed_components/espressif__esp_hosted/host/drivers/rpc/core/rpc_core.c b/managed_components/espressif__esp_hosted/host/drivers/rpc/core/rpc_core.c
+index 389d6af..bd2f3a5 100644
+--- a/managed_components/espressif__esp_hosted/host/drivers/rpc/core/rpc_core.c
++++ b/managed_components/espressif__esp_hosted/host/drivers/rpc/core/rpc_core.c
+@@ -82,6 +82,90 @@ typedef struct {
+ 
+ static sync_rsp_t sync_rsp_table[MAX_SYNC_RPC_TRANSACTIONS] = { 0 };
+ static async_rsp_t async_rsp_table[MAX_ASYNC_RPC_TRANSACTIONS] = { 0 };
++/* QMX_RPC_TABLE_LOCK - see tools/patches/apply_esp_hosted_rpc_table_lock.ps1.
++ * The table and the uid counter are shared by every task that makes a
++ * synchronous RPC and stock locks neither. Everything that touches either
++ * one goes through the helpers below. */
++static void *sync_tbl_lock = NULL;
++
++static inline void qmx_sync_tbl_lock(void)
++{
++	if (sync_tbl_lock)
++		g_h.funcs->_h_lock_mutex(sync_tbl_lock, HOSTED_BLOCK_MAX);
++}
++
++static inline void qmx_sync_tbl_unlock(void)
++{
++	if (sync_tbl_lock)
++		g_h.funcs->_h_unlock_mutex(sync_tbl_lock);
++}
++
++/* Caller holds the lock. */
++static int qmx_sync_avail_locked(uint32_t u)
++{
++	int i;
++
++	for (i = 0; i < MAX_SYNC_RPC_TRANSACTIONS; i++) {
++		if (sync_rsp_table[i].uid == u)
++			return CALLBACK_AVAILABLE;
++	}
++	return CALLBACK_NOT_REGISTERED;
++}
++
++/* Caller holds the lock. */
++static int qmx_sync_post_locked(uint32_t u)
++{
++	int i;
++
++	for (i = 0; i < MAX_SYNC_RPC_TRANSACTIONS; i++) {
++		if (sync_rsp_table[i].uid == u)
++			return g_h.funcs->_h_post_semaphore(sync_rsp_table[i].sem);
++	}
++	return CALLBACK_NOT_REGISTERED;
++}
++
++static int qmx_sync_post(uint32_t u)
++{
++	int ret;
++
++	qmx_sync_tbl_lock();
++	ret = qmx_sync_post_locked(u);
++	qmx_sync_tbl_unlock();
++	return ret;
++}
++
++static int qmx_sync_slot_claim(uint32_t u, void *sem)
++{
++	int i, ret = CALLBACK_NOT_REGISTERED;
++
++	qmx_sync_tbl_lock();
++	for (i = 0; i < MAX_SYNC_RPC_TRANSACTIONS; i++) {
++		if (!sync_rsp_table[i].uid) {
++			sync_rsp_table[i].uid = u;
++			sync_rsp_table[i].sem = sem;
++			ret = CALLBACK_SET_SUCCESS;
++			break;
++		}
++	}
++	qmx_sync_tbl_unlock();
++	return ret;
++}
++
++/* Make this uid unreachable, so no later post can aim at its semaphore. */
++static void qmx_sync_slot_release(uint32_t u)
++{
++	int i;
++
++	qmx_sync_tbl_lock();
++	for (i = 0; i < MAX_SYNC_RPC_TRANSACTIONS; i++) {
++		if (sync_rsp_table[i].uid == u) {
++			sync_rsp_table[i].uid = 0;
++			sync_rsp_table[i].sem = NULL;
++			break;
++		}
++	}
++	qmx_sync_tbl_unlock();
++}
+ 
+ /* rpc event callbacks
+  * These will be updated when user registers event callback
+@@ -395,14 +479,35 @@ static int process_rpc_rx_msg(Rpc * proto_msg, rpc_rx_ind_t rpc_rx_func)
+ 			elem.buf = app_resp;
+ 			elem.buf_len = sizeof(ctrl_cmd_t);
+ 
+-			if (g_h.funcs->_h_queue_item(rpc_rx_q, &elem, HOSTED_BLOCK_MAX)) {
++			/* QMX_RPC_DROP_UNCLAIMED_RESP part 2 - see tools/patches/.
++			 * Stock queued first and looked for the waiter afterwards.
++			 * A response whose waiter has gone - 5 s timeout expired, or
++			 * no semaphore - was queued with nothing left to dequeue it,
++			 * and rpc_rx_q holds THREE. The third orphan fills it and
++			 * this thread then blocks here for portMAX_DELAY, for ever:
++			 * it is both the only producer and the only thing that can
++			 * wake the consumer. That is the permanent "every Req[0x126]
++			 * times out while data keeps flowing" wedge. Ask first, drop
++			 * what nobody awaits, and never wait unboundedly to enqueue.
++			 * Dropping also stops the queue handing every later caller
++			 * the PREVIOUS transaction's response off the head. */
++			qmx_sync_tbl_lock();
++			if (CALLBACK_AVAILABLE != qmx_sync_avail_locked(app_resp->uid)) {
++				qmx_sync_tbl_unlock();
++				ESP_LOGW(TAG, "no waiter for resp[0x%x] uid %ld - dropping",
++						app_resp->msg_id, (long)app_resp->uid);
++				goto free_buffers;
++			}
++
++			if (g_h.funcs->_h_queue_item(rpc_rx_q, &elem, pdMS_TO_TICKS(1000))) {
++				qmx_sync_tbl_unlock();
+ 				ESP_LOGE(TAG, "RPC Q put fail");
+ 				goto free_buffers;
+ 			}
+ 
+ 			/* Call up rx ind to unblock caller */
+-			if (CALLBACK_AVAILABLE == is_sync_resp_sem_available(app_resp->uid))
+-				post_sync_resp_sem(app_resp);
++			qmx_sync_post_locked(app_resp->uid);
++			qmx_sync_tbl_unlock();
+ 		}
+ 
+ 	} else {
+@@ -663,13 +768,8 @@ static int post_sync_resp_sem(ctrl_cmd_t *app_resp)
+ 		return MSG_ID_OUT_OF_ORDER;
+ 	}
+ 
+-	for (i = 0; i < MAX_SYNC_RPC_TRANSACTIONS; i++) {
+-		if (sync_rsp_table[i].uid == app_resp->uid) {
+-			return g_h.funcs->_h_post_semaphore(sync_rsp_table[i].sem);
+-		}
+-	}
+-
+-	return CALLBACK_NOT_REGISTERED;
++	(void)i;
++	return qmx_sync_post(app_resp->uid);
+ }
+ 
+ 
+@@ -736,18 +836,29 @@ static int set_sync_resp_sem(ctrl_cmd_t *app_req)
+ 	} else if (!app_req->rpc_rsp_cb) {
+ 		/* For sync, set sem */
+ 		app_req->rx_sem = g_h.funcs->_h_create_semaphore(1);
++		/* QMX_RPC_DROP_UNCLAIMED_RESP part 1 - see tools/patches/.
++		 * Stock registered the uid with a NULL semaphore and sent the
++		 * request anyway. The wait then failed instantly, the caller saw
++		 * an error, and the response that DID arrive found no waiter -
++		 * one immortal orphan in a queue only three deep. Refuse to send
++		 * instead: rpc_send_req() frees app_req and returns FAILURE, and
++		 * RPC_SEND_REQ() returns NULL to the caller. */
++		if (!app_req->rx_sem) {
++			ESP_LOGE(TAG, "no sem for req[0x%x] - not sending", app_req->msg_id);
++			return CALLBACK_NOT_REGISTERED;
++		}
+ 		g_h.funcs->_h_get_semaphore(app_req->rx_sem, 0);
+ 
+-		for (i = 0; i < MAX_SYNC_RPC_TRANSACTIONS; i++) {
+-			if (!sync_rsp_table[i].uid) {
+-				ESP_LOGD(TAG, "Register sync sem %p for uid %ld", app_req->rx_sem, app_req->uid);
+-				sync_rsp_table[i].uid = app_req->uid;
+-				sync_rsp_table[i].sem = app_req->rx_sem;
+-				return CALLBACK_SET_SUCCESS;
+-			}
++		(void)i;
++		if (qmx_sync_slot_claim(app_req->uid, app_req->rx_sem) != CALLBACK_SET_SUCCESS) {
++			ESP_LOGE(TAG, "sync sem not registered: out of buffer space");
++			/* QMX_RPC_TABLE_LOCK: it never reached the table, so free it here.
++			 * Stock returned on this path with the semaphore still allocated. */
++			g_h.funcs->_h_destroy_semaphore(app_req->rx_sem);
++			app_req->rx_sem = NULL;
++			return CALLBACK_NOT_REGISTERED;
+ 		}
+-		ESP_LOGE(TAG, "Symc sem not registered: out of buffer space");
+-		return CALLBACK_NOT_REGISTERED;
++		return CALLBACK_SET_SUCCESS;
+ 	} else {
+ 		/* For async, nothing to be done */
+ 		ESP_LOGD(TAG, "NOT Register sync sem for resp[0x%x]", exp_resp_msg_id);
+@@ -777,20 +888,20 @@ static int wait_for_sync_response(ctrl_cmd_t *app_req)
+ 
+ 	ESP_LOGV(TAG, "Wait for sync resp for Req[0x%x] with timer of %u sec",
+ 			app_req->msg_id, timeout_sec);
+-	for (i = 0; i < MAX_SYNC_RPC_TRANSACTIONS; i++) {
+-		if (sync_rsp_table[i].uid == app_req->uid) {
+-			ret = g_h.funcs->_h_get_semaphore(sync_rsp_table[i].sem, timeout_sec);
+-			if (g_h.funcs->_h_destroy_semaphore(sync_rsp_table[i].sem)) {
+-				ESP_LOGE(TAG, "read sem rx for resp[0x%x] destroy failed", exp_resp_msg_id);
+-			}
+-			// clear table entry
+-			sync_rsp_table[i].uid = 0;
+-			sync_rsp_table[i].sem = NULL;
+-			return ret;
+-		}
+-	}
+-	ESP_LOGW(TAG, "Not able to map new request to resp id");
+-	return MSG_ID_OUT_OF_ORDER;
++	/* QMX_RPC_TABLE_LOCK: block on OUR OWN semaphore. Reading it back out of
++	 * sync_rsp_table[] let a concurrent claim swap it - or free it - between
++	 * the lookup and the take, which is how a freed FreeRTOS queue reached
++	 * xSemaphoreTake() and asserted in spinlock_acquire on the httpd task.
++	 * The slot is cleared under the lock BEFORE the destroy, so no post can
++	 * still be aimed at it, and we free only what we created. */
++	(void)i;
++	if (!app_req->rx_sem)
++		return MSG_ID_OUT_OF_ORDER;
++	ret = g_h.funcs->_h_get_semaphore(app_req->rx_sem, timeout_sec);
++	qmx_sync_slot_release(app_req->uid);
++	g_h.funcs->_h_destroy_semaphore(app_req->rx_sem);
++	app_req->rx_sem = NULL;
++	return ret;
+ }
+ 
+ /* Is asynchronous rpc response callback from rpc response */
+@@ -921,11 +1032,17 @@ int rpc_send_req(ctrl_cmd_t *app_req)
+ 	}
+ 	ESP_LOGV(TAG, "app_req msgid[0x%x]", app_req->msg_id);
+ 
++	/* QMX_RPC_TABLE_LOCK: read-modify-write reachable from any task. Two
++	 * callers handed the same uid both match the FIRST slot carrying it, so
++	 * one waits on the other's semaphore and the loser's slot is never
++	 * cleared. */
++	qmx_sync_tbl_lock();
+ 	uid++;
+ 	// handle rollover in uid value
+ 	if (!uid)
+ 		uid++;
+ 	app_req->uid = uid;
++	qmx_sync_tbl_unlock();
+ 
+ 	if (!app_req->rpc_rsp_cb) {
+ 		/* sync proc only */
+@@ -1005,6 +1122,15 @@ int rpc_core_init(void)
+ {
+ 	int ret = SUCCESS;
+ 
++	/* QMX_RPC_TABLE_LOCK - before any thread is spawned. */
++	if (!sync_tbl_lock) {
++		sync_tbl_lock = g_h.funcs->_h_create_mutex();
++		if (!sync_tbl_lock) {
++			ESP_LOGE(TAG, "sync table mutex init failed, exiting");
++			goto free_bufs;
++		}
++	}
++
+ 	/* semaphore init */
+ 	rpc_tx_sem = g_h.funcs->_h_create_semaphore(MAX_SYNC_RPC_TRANSACTIONS +
+ 			MAX_ASYNC_RPC_TRANSACTIONS);
+diff --git a/managed_components/espressif__esp_hosted/host/drivers/rpc/slaveif/rpc_slave_if.h b/managed_components/espressif__esp_hosted/host/drivers/rpc/slaveif/rpc_slave_if.h
+index 9fd0990..8331c02 100644
+--- a/managed_components/espressif__esp_hosted/host/drivers/rpc/slaveif/rpc_slave_if.h
++++ b/managed_components/espressif__esp_hosted/host/drivers/rpc/slaveif/rpc_slave_if.h
+@@ -52,7 +52,13 @@ extern "C" {
+ #define FAILURE_STR                          "failure"
+ #define NOT_CONNECTED_STR                    "not_connected"
+ 
+-#define RPC_RX_QUEUE_SIZE 3
++/* QMX_RPC_TABLE_LOCK: was 3, while
++ * CONFIG_ESP_HOSTED_MAX_SIMULTANEOUS_SYNC_RPC_REQUESTS is 5 - five callers
++ * allowed in flight with room to queue only three replies. The RX thread now
++ * holds the table lock across its enqueue, so a full queue would stall every
++ * other RPC for the enqueue timeout. Deeper than the slot count, it cannot
++ * fill. */
++#define RPC_RX_QUEUE_SIZE 8
+ #define RPC_TX_QUEUE_SIZE 5
+ 
+ /*---- Control structures ----*/
+diff --git a/managed_components/espressif__esp_hosted/host/drivers/transport/sdio/sdio_drv.c b/managed_components/espressif__esp_hosted/host/drivers/transport/sdio/sdio_drv.c
+index 363c89e..345766a 100644
+--- a/managed_components/espressif__esp_hosted/host/drivers/transport/sdio/sdio_drv.c
++++ b/managed_components/espressif__esp_hosted/host/drivers/transport/sdio/sdio_drv.c
+@@ -16,6 +16,7 @@
+ /** Includes **/
+ #include "string.h"
+ #include "sdio_drv.h"
++#include "esp_heap_caps.h"   /* QMX_SDIO_INIT_FAIL_TOLERANT */
+ #include "sdio_reg.h"
+ #include "serial_drv.h"
+ #include "stats.h"
+@@ -24,6 +25,7 @@
+ #include "hci_drv.h"
+ #include "endian.h"
+ #include "esp_hosted_transport_init.h"
++#include "esp_timer.h"   /* QMX_SDIO_DEATH_WINDOW - how long the link has really been down */
+ 
+ static const char TAG[] = "H_SDIO_DRV";
+ 
+@@ -47,9 +49,26 @@ static const char TAG[] = "H_SDIO_DRV";
+ 
+ // max number of time to try to read write buffer available reg
+ #define MAX_WRITE_BUF_RETRIES             50
+-
+-/* Actual data sdio_write max retry */
+-#define MAX_SDIO_WRITE_RETRY              2
++/* How long the slave must be continuously unresponsive before the host gives
++ * up and restarts. See the QMX_SDIO_DEATH_WINDOW note in
++ * sdio_is_write_buffer_available(). 10 s rather than the ~0.5 s a bare streak
++ * of 32 amounts to. */
++#define QMX_SDIO_DEATH_MS                 10000
++
++/* Actual data sdio_write max retry.
++ * PATCHED (qmx-panadapter, 2026-08-16): 2 -> 8, with a 2 ms pause between
++ * attempts (see sdio_write_task). Stock made both of its attempts inside 11 ms,
++ * which is not long enough to ride out a transient CMD53 timeout, and then
++ * rebooted the whole device. */
++#define MAX_SDIO_WRITE_RETRY              8
++
++/* PATCHED (qmx-panadapter, 2026-08-16): how many CONSECUTIVE packets may fail
++ * to go out before the link is judged genuinely dead and the host is restarted.
++ * A single dropped frame is normal on a shared bus and TCP handles it; 32 in a
++ * row is not, and at that point a restart really is the only way back. Cleared
++ * by any successful write, so transients cannot accumulate toward a reboot. */
++#define H_SDIO_TX_FAIL_STREAK_MAX         32
++static int sdio_tx_fail_streak = 0;
+ 
+ // this locks the sdio transaction at the driver level, instead of at the HAL layer
+ #define USE_DRIVER_LOCK
+@@ -106,6 +125,11 @@ static uint32_t sdio_tx_buf_count = 0;
+ /* Counter to hold the amount of bytes already received from sdio slave */
+ static uint32_t sdio_rx_byte_count = 0;
+ 
++/* QMX-panadapter recovery patch: scratch buffer used to drain+discard an
++ * oversized (> ESP_RX_BUFFER_SIZE) pending length so the RX channel can
++ * re-sync instead of livelocking forever. Allocated lazily on first oversize. */
++static uint8_t *sdio_oversize_drain_buf = NULL;
++
+ // one-time trigger to start write thread
+ static bool sdio_start_write_thread = false;
+ 
+@@ -245,13 +269,13 @@ static int sdio_get_len_from_slave(uint32_t *rx_size, uint32_t reg_val, bool is_
+ 		len = temp + len;
+ 	}
+ 
+-#if H_SDIO_HOST_RX_MODE != H_SDIO_HOST_STREAMING_MODE
+-	if (len > ESP_RX_BUFFER_SIZE) {
+-		ESP_LOGE(TAG, "%s: Len from slave[%ld] exceeds max [%d]",
+-				__func__, len, ESP_RX_BUFFER_SIZE);
+-		return ESP_FAIL;
+-	}
+-#endif
++	/* QMX-panadapter recovery patch: the ">ESP_RX_BUFFER_SIZE -> return ESP_FAIL"
++	 * check that used to be here was REMOVED. In RX_NONE mode that FAIL made the
++	 * caller skip WITHOUT reading the bytes or advancing sdio_rx_byte_count, so
++	 * the identical oversized delta recurred every interrupt forever -> permanent
++	 * WiFi wedge (H_SDIO_DRV "exceeds max" followed by endless rpc_core 0x126
++	 * timeouts, power-cycle only). The RX task now detects the oversize case and
++	 * drains+discards to recover. Always return the raw computed length here. */
+ 
+ 	*rx_size = len;
+ 
+@@ -287,13 +311,13 @@ static int sdio_get_len_from_slave(uint32_t *rx_size, bool is_lock_needed)
+ 		len = temp + len;
+ 	}
+ 
+-#if H_SDIO_HOST_RX_MODE != H_SDIO_HOST_STREAMING_MODE
+-	if (len > ESP_RX_BUFFER_SIZE) {
+-		ESP_LOGE(TAG, "%s: Len from slave[%ld] exceeds max [%d]",
+-				__func__, len, ESP_RX_BUFFER_SIZE);
+-		return ESP_FAIL;
+-	}
+-#endif
++	/* QMX-panadapter recovery patch: the ">ESP_RX_BUFFER_SIZE -> return ESP_FAIL"
++	 * check that used to be here was REMOVED. In RX_NONE mode that FAIL made the
++	 * caller skip WITHOUT reading the bytes or advancing sdio_rx_byte_count, so
++	 * the identical oversized delta recurred every interrupt forever -> permanent
++	 * WiFi wedge (H_SDIO_DRV "exceeds max" followed by endless rpc_core 0x126
++	 * timeouts, power-cycle only). The RX task now detects the oversize case and
++	 * drains+discards to recover. Always return the raw computed length here. */
+ 
+ 	*rx_size = len;
+ 
+@@ -305,9 +329,15 @@ static int sdio_get_len_from_slave(uint32_t *rx_size, bool is_lock_needed)
+ 
+ static int sdio_is_write_buffer_available(uint32_t buf_needed)
+ {
++	/* QMX_SDIO_WRITE_AVAIL_TOLERANT - see tools/patches/. Stock gave the slave
++	 * two back-to-back chances and then rebooted the whole device, leaving no
++	 * crash record. 8 attempts with a pause, then drop the frame; restart only
++	 * on a sustained streak. */
+ 	static uint32_t buf_available = 0;
++	static uint32_t qmx_unresp_streak = 0;
++	static int64_t  qmx_unresp_since_us = 0;   /* when the current streak began */
+ 	uint8_t retry = MAX_WRITE_BUF_RETRIES;
+-	uint32_t max_retry_sdio_not_responding = 2;
++	uint32_t max_retry_sdio_not_responding = 8;
+ 
+ 	/*If buffer needed are less than buffer available
+ 	  then only read for available buffer number from slave*/
+@@ -316,15 +346,66 @@ static int sdio_is_write_buffer_available(uint32_t buf_needed)
+ 			if (sdio_get_tx_buffer_num(&buf_available, ACQUIRE_LOCK) ==
+ 					ESP_HOSTED_SDIO_UNRESPONSIVE_CODE) {
+ 				max_retry_sdio_not_responding--;
+-				/* restart the host to avoid the sdio locked out state */
+-
+ 				if (!max_retry_sdio_not_responding) {
+-					ESP_LOGE(TAG, "%s: SDIO slave unresponsive, restart host", __func__);
+-					g_h.funcs->_h_restart_host();
++					/* Out of attempts. Drop this frame and let the caller carry
++					 * on - one lost packet is retransmitted, a reboot is not.
++					 * The counters are logged because stock printed one line and
++					 * restarted, which is why this was never diagnosable. */
++					/* QMX_SDIO_DEATH_WINDOW - a streak of 32 is HALF A SECOND,
++					 * not "a genuinely dead link".
++					 *
++					 * Each call here is 8 tries x 2 ms = ~16 ms, so 32 of them
++					 * span ~0.5 s. The device therefore rebooted after half a
++					 * second of trouble. Measured on the dev bench 2026-09-12:
++					 * two restarts in an afternoon, at 31 min and 61 min of
++					 * uptime, the second with the bench idle - so this is the
++					 * C6/SDIO fragility this file already documents, not
++					 * traffic the host is generating.
++					 *
++					 * A reboot is expensive far beyond the reboot: it is a warm
++					 * reset with the radio attached, i.e. the documented #74
++					 * wedge, so every one of these costs the QMX until someone
++					 * power-cycles it by hand.
++					 *
++					 * So require BOTH a long streak and a long WALL-CLOCK
++					 * window of continuous failure. If the C6 comes back inside
++					 * the window the streak resets and nothing reboots; if it
++					 * really is dead, the restart still happens, just later.
++					 * The elapsed time is logged either way, because whether
++					 * these ever recover is the thing nobody can currently
++					 * answer - we always rebooted before finding out. */
++					int64_t now_us = esp_timer_get_time();
++					if (qmx_unresp_streak == 0) qmx_unresp_since_us = now_us;
++					qmx_unresp_streak++;
++					int64_t down_ms = (now_us - qmx_unresp_since_us) / 1000;
++					ESP_LOGE(TAG,
++						"%s: slave unresponsive after 8 tries - dropping frame "
++						"(need=%u avail=%u streak=%u down=%lldms)",
++						__func__, (unsigned)buf_needed,
++						(unsigned)buf_available, (unsigned)qmx_unresp_streak,
++						(long long)down_ms);
++					if (qmx_unresp_streak >= 32 && down_ms >= QMX_SDIO_DEATH_MS) {
++						ESP_LOGE(TAG, "%s: %u consecutive failures over %lld ms - "
++							"link is dead, restarting",
++							__func__, (unsigned)qmx_unresp_streak, (long long)down_ms);
++						qmx_unresp_streak = 0;
++						g_h.funcs->_h_restart_host();
++					}
++					return BUFFER_UNAVAILABLE;
+ 				}
++				/* A pause, so the eight attempts actually span a transient
++				 * instead of all landing inside a few microseconds. */
++				g_h.funcs->_h_msleep(2);
+ 				continue;
+ 			}
+ 
++			if (qmx_unresp_streak) {
++				ESP_LOGW(TAG, "%s: slave answered again after %u failure(s) over "
++					"%lldms - NOT restarting",
++					__func__, (unsigned)qmx_unresp_streak,
++					(long long)((esp_timer_get_time() - qmx_unresp_since_us) / 1000));
++			}
++			qmx_unresp_streak = 0;   /* the slave answered - see the patch header */
+ 			if (buf_available < buf_needed) {
+ 
+ 				ESP_LOGV(TAG, "Retry get write buffers %d", retry);
+@@ -391,7 +472,9 @@ static void sdio_write_task(void const* pvParameters)
+ 
+ 		if (!buf_handle.payload_zcopy) {
+ 			sendbuf = sdio_buffer_alloc(MEMSET_REQUIRED);
+-			assert(sendbuf);
++			/* QMX_SDIO_SENDBUF_TOLERANT - see tools/patches/. Stock asserted
++			 * here with the drop path ("sdio buff malloc failed") right below;
++			 * an exhausted pool now loses one frame instead of the device. */
+ 			free_func = sdio_buffer_free;
+ 		} else {
+ 			sendbuf = buf_handle.payload;
+@@ -480,15 +563,49 @@ static void sdio_write_task(void const* pvParameters)
+ 					retries, ret, len_to_send, data_left);
+ 				retries++;
+ 				if (retries < MAX_SDIO_WRITE_RETRY) {
+-					ESP_LOGD(TAG, "retry");
++					/* PATCHED (qmx-panadapter, 2026-08-16): pause between
++					 * attempts. Stock code retried immediately, so its two
++					 * tries were 11 ms apart - not a real attempt at riding
++					 * out a transient CMD53 timeout. */
++					g_h.funcs->_h_msleep(2);
+ 					continue;
+ 				} else {
++					/* PATCHED (qmx-panadapter, 2026-08-16): DROP THE PACKET,
++					 * DO NOT REBOOT THE DEVICE.
++					 *
++					 * Stock code calls _h_restart_host() here, which restarts
++					 * the whole P4 to avoid losing one WiFi frame. Captured on
++					 * hardware at ~51 min uptime: two CMD53 timeouts (0x107)
++					 * 11 ms apart, then a full restart. It is a clean
++					 * esp_restart(), so there is NO panic dump and the reset
++					 * reason reads SW_CPU_RESET - a user sees an unexplained
++					 * reboot, a clean log, and has nothing to report.
++					 *
++					 * Dropping the frame is the proportionate response and is
++					 * the precedent this same file already sets on the RX side:
++					 * one frame is lost, TCP/UDP retransmit, the link survives.
++					 *
++					 * The restart is KEPT as a genuine last resort: if writes
++					 * keep failing packet after packet the link really is dead,
++					 * and rebooting is then the only way back. Any successful
++					 * write clears the counter, so a transient can never walk
++					 * the device toward a reboot. */
++					sdio_tx_fail_streak++;
+ 					SDIO_DRV_UNLOCK();
+-					ESP_LOGE(TAG, "Unrecoverable host sdio state, reset host mcu");
+-					g_h.funcs->_h_restart_host();
++					if (sdio_tx_fail_streak >= H_SDIO_TX_FAIL_STREAK_MAX) {
++						ESP_LOGE(TAG, "Unrecoverable host sdio state, reset host mcu"
++							" (%d consecutive failed writes)", sdio_tx_fail_streak);
++						g_h.funcs->_h_restart_host();
++						goto done;
++					}
++					ESP_LOGW(TAG, "SDIO TX failed after %d tries - dropping this frame"
++						" (streak %d/%d); the link is left up",
++						retries, sdio_tx_fail_streak, H_SDIO_TX_FAIL_STREAK_MAX);
+ 					goto done;
+ 				}
+ 			}
++			/* A write got through: whatever that was, it was transient. */
++			sdio_tx_fail_streak = 0;
+ 
+ 			data_left -= len_to_send;
+ 			pos += len_to_send;
+@@ -772,10 +889,63 @@ static void sdio_read_task(void const* pvParameters)
+ 		}
+ 	}
+ 
++	/* QMX_SDIO_INIT_FAIL_TOLERANT - 2026-09-06.
++	 *
++	 * Report the DMA pool at the moment that matters. The card init below
++	 * allocates DMA-capable memory, and on this board that pool is the
++	 * genuinely scarce one - serial-captured on the dev bench:
++	 *
++	 *   E dma_utils: esp_dma_capable_malloc(181): Not enough heap memory
++	 *   E sdio_wrapper: sdmmc_card_init failed
++	 *   E H_SDIO_DRV: sdio card init failed
++	 *   Guru Meditation: Core 1 Instruction access fault, MEPC=0 RA=0
++	 *
++	 * Without this line the failure is visible but its CAUSE is not: 88 KB
++	 * of MALLOC_CAP_DMA was free 1.4 s earlier and something took it all. */
++	/* One largest_free_block() walk per BOOT. It runs with interrupts off, so
++	 * the cyan-flash rule bans it on any PERIODIC path - this is neither
++	 * periodic nor on a hot path, same exemption sd_archive's SDFAIL takes. */
++	ESP_LOGW(TAG, "sdio card init: DMA free=%u lblk=%u internal free=%u",
++	         (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA),
++	         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA),
++	         (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
++
+ 	res = g_h.funcs->_h_sdio_card_init(sdio_handle);
+ 	if (res != ESP_OK) {
+ 		ESP_LOGE(TAG, "sdio card init failed");
+-		return;
++		/* ⛔ STOCK WROTE `return;` HERE, AND THAT REBOOTS THE DEVICE.
++		 *
++		 * This is a FreeRTOS task function. Returning from one does not end
++		 * the task - it executes a `ret` with the stack's initial return
++		 * address, which is ZERO. Serial-captured twice on the dev bench,
++		 * 5.246 s and 5.247 s of uptime on two different builds:
++		 *
++		 *   Core 1 panic'ed (Instruction access fault)
++		 *   MEPC : 0x00000000   RA : 0x00000000   MCAUSE : 0x00000001
++		 *
++		 * MEPC and RA both zero is exactly a `ret` into address 0, and it
++		 * followed "sdio card init failed" by 60 ms both times.
++		 *
++		 * Deleting the task is what the code meant. WiFi is then simply
++		 * unavailable for the session - bad, but a running radio with no
++		 * network beats a reboot, which on this board is also a warm reset
++		 * with the QMX attached, i.e. the documented #74 wedge. So the
++		 * stock behaviour cost the RADIO as well as the link. */
++		ESP_LOGE(TAG, "sdio_read_task exiting - WiFi unavailable this session "
++		              "(stock returned from the task here, which jumps to 0)");
++		/* vTaskDelete(NULL) only - NOT _h_thread_cancel(sdio_read_thread)
++		 * as well. That helper deletes the task too, so calling both would
++		 * delete this task twice. Self-delete is the whole job here. */
++		vTaskDelete(NULL);
++	}
++
++	/* QMX_SDIO_INIT_FAIL_TOLERANT - tell the SD archive it may now take its
++	 * DMA. Defined in firmware (main/util/sdio_ready.c) and only extern'd
++	 * here, so a missing patch leaves the flag unset rather than failing the
++	 * link - same reasoning as util/usb_patch_counters.c. */
++	{
++		extern void qmx_sdio_card_ready_set(void);
++		qmx_sdio_card_ready_set();
+ 	}
+ 
+ 	create_debugging_tasks();
+@@ -871,11 +1041,88 @@ static void sdio_read_task(void const* pvParameters)
+ 			SDIO_DRV_UNLOCK();
+ 			continue;
+ 		}
++
++		/* QMX-panadapter recovery: a pending length larger than the fixed
++		 * RX_NONE mempool buffer (ESP_RX_BUFFER_SIZE) cannot be read in one go.
++		 * Stock code returned ESP_FAIL from sdio_get_len_from_slave() and skipped
++		 * WITHOUT reading the bytes or advancing sdio_rx_byte_count, so the same
++		 * oversized delta recurred every interrupt forever -> permanent WiFi
++		 * wedge (endless rpc_core 0x126 timeouts, power-cycle only). Recover by
++		 * physically draining+discarding the pending bytes in <=ESP_RX_BUFFER_SIZE
++		 * block-padded chunks (identical CMD53 addressing to the normal read:
++		 * the pending tail ends at ESP_SLAVE_CMD53_END_ADDR), then advancing the
++		 * byte counter so the delta re-aligns to ~0. We lose one frame (TCP/UDP
++		 * retransmits) but WiFi survives. The diagnostic log captures host_cnt vs
++		 * slave_reg so a repro can distinguish counter-drift from genuine
++		 * oversize. */
++		if (len_from_slave > ESP_RX_BUFFER_SIZE) {
++			uint32_t slave_reg = 0;
++#if DO_COMBINED_REG_READ
++			slave_reg = (*read_len_index) & ESP_SLAVE_LEN_MASK;
++#endif
++			ESP_LOGW(TAG, "SDIO RX oversize: len=%lu host_cnt=%lu slave_reg=%lu - draining to recover",
++					(unsigned long)len_from_slave, (unsigned long)sdio_rx_byte_count,
++					(unsigned long)slave_reg);
++			/* An absurd delta means total desync; draining it would issue
++			 * hundreds of CMD53 reads to no benefit, so just re-align the
++			 * counter (best effort). */
++			if (len_from_slave <= (16u * (uint32_t)ESP_RX_BUFFER_SIZE)) {
++				if (!sdio_oversize_drain_buf)
++					sdio_oversize_drain_buf = (uint8_t *)MEM_ALLOC(MAX_SDIO_BUFFER_SIZE);
++				if (sdio_oversize_drain_buf) {
++					uint32_t d_left = len_from_slave;
++					while (d_left) {
++						uint32_t chunk = (d_left > (uint32_t)ESP_RX_BUFFER_SIZE)
++										? (uint32_t)ESP_RX_BUFFER_SIZE : d_left;
++						uint32_t block_len = ((chunk + ESP_BLOCK_SIZE - 1) / ESP_BLOCK_SIZE) * ESP_BLOCK_SIZE;
++						if (g_h.funcs->_h_sdio_read_block(sdio_handle,
++								ESP_SLAVE_CMD53_END_ADDR - d_left,
++								sdio_oversize_drain_buf, block_len, ACQUIRE_LOCK)) {
++							ESP_LOGE(TAG, "SDIO oversize drain read failed");
++							break;
++						}
++						d_left -= chunk;
++					}
++				}
++			}
++			sdio_rx_byte_count = (sdio_rx_byte_count + len_from_slave) % ESP_RX_BYTE_MAX;
++			SDIO_DRV_UNLOCK();
++			continue;
++		}
+ #endif
+ 
+ 		/* Allocate rx buffer */
+ 		rxbuff = sdio_rx_get_buffer(len_from_slave);
+-		assert(rxbuff);
++		if (!rxbuff) {
++			/* QMX_PANADAPTER_SDIO_RXBUF_TOLERANT: sdio_rx_get_buffer() can
++			 * return NULL when the RX_NONE mempool (or, in other RX modes,
++			 * the internal DMA-capable heap) is exhausted under sustained
++			 * load - stock code asserted here, i.e. abort()+reboot. Field-
++			 * observed on the Tab5 (ESP32-P4) after ~97 minutes of uptime
++			 * with WiFi + MQTT (net/pskr_self.c) + several background feeds
++			 * running: "assert failed: sdio_read_task sdio_drv.c:999
++			 * (rxbuff)". There is nothing to receive this frame into, so -
++			 * identical in spirit to the oversize-delta recovery above,
++			 * reusing the same scratch buffer - drain and discard the
++			 * pending bytes (one lost frame, TCP/UDP retransmits) and keep
++			 * the link alive instead of rebooting the whole device.
++			 */
++			ESP_LOGW(TAG, "SDIO RX buffer alloc failed (len=%lu) - draining to recover",
++					(unsigned long)len_from_slave);
++			if (!sdio_oversize_drain_buf)
++				sdio_oversize_drain_buf = (uint8_t *)MEM_ALLOC(MAX_SDIO_BUFFER_SIZE);
++			if (sdio_oversize_drain_buf) {
++				uint32_t block_len = ((len_from_slave + ESP_BLOCK_SIZE - 1) / ESP_BLOCK_SIZE) * ESP_BLOCK_SIZE;
++				if (g_h.funcs->_h_sdio_read_block(sdio_handle,
++						ESP_SLAVE_CMD53_END_ADDR - len_from_slave,
++						sdio_oversize_drain_buf, block_len, ACQUIRE_LOCK)) {
++					ESP_LOGE(TAG, "SDIO rxbuf-alloc-fail drain read failed");
++				}
++			}
++			sdio_rx_byte_count = (sdio_rx_byte_count + len_from_slave) % ESP_RX_BYTE_MAX;
++			SDIO_DRV_UNLOCK();
++			continue;
++		}
+ 
+ 		data_left = len_from_slave;
+ 		pos = rxbuff;
+@@ -974,7 +1221,24 @@ static void sdio_process_rx_task(void const* pvParameters)
+ 			if (chan_arr[buf_handle->if_type] && chan_arr[buf_handle->if_type]->rx) {
+ 				/* TODO : Need to abstract heap_caps_malloc */
+ 				uint8_t * copy_payload = (uint8_t *)g_h.funcs->_h_malloc(buf_handle->payload_len);
+-				assert(copy_payload);
++				if (!copy_payload) {
++					/* QMX_PANADAPTER_SDIO_COPYPAYLOAD_TOLERANT: _h_malloc() can
++					 * return NULL under the internal-RAM pressure this board
++					 * runs under (see CLAUDE.md's internal RAM sections) -
++					 * stock code asserted here, i.e. abort()+reboot. Field-
++					 * observed on bench1 (ESP32-P4) after a 14+ hour WSPR
++					 * soak: "assert failed: sdio_process_rx_task sdio_drv.c:
++					 * 1281 (copy_payload)". There is nothing to copy this
++					 * frame's payload into, so free the original buffer
++					 * handle and drop the frame (one lost WiFi/BT packet,
++					 * same retransmit assumption as the sibling RX-buffer
++					 * patch) instead of rebooting the whole device.
++					 */
++					ESP_LOGW(TAG, "SDIO RX copy_payload alloc failed (len=%u) - dropping frame",
++							(unsigned)buf_handle->payload_len);
++					H_FREE_PTR_WITH_FUNC(buf_handle->free_buf_handle, buf_handle->priv_buffer_handle);
++					continue;
++				}
+ 				assert(buf_handle->payload_len);
+ 				assert(buf_handle->payload);
+ 				memcpy(copy_payload, buf_handle->payload, buf_handle->payload_len);
+diff --git a/managed_components/espressif__esp_hosted/host/port/include/os_wrapper.h b/managed_components/espressif__esp_hosted/host/port/include/os_wrapper.h
+index 19d5fe2..87a3737 100644
+--- a/managed_components/espressif__esp_hosted/host/port/include/os_wrapper.h
++++ b/managed_components/espressif__esp_hosted/host/port/include/os_wrapper.h
+@@ -104,7 +104,7 @@ enum {
+ /* This is [malloc + aligned DMA] */
+ #define MEM_ALLOC(x)       ({                                       \
+ 	esp_dma_mem_info_t dma_mem_info = {                             \
+-		.extra_heap_caps = 0,                                       \
++		.extra_heap_caps = MALLOC_CAP_SPIRAM,                                       \
+ 		.dma_alignment_bytes = 64,                                  \
+ 	};                                                              \
+ 	void *tmp_buf = NULL;                                           \
+diff --git a/managed_components/espressif__esp_hosted/host/port/src/os_wrapper.c b/managed_components/espressif__esp_hosted/host/port/src/os_wrapper.c
+index 8506d53..3f4c38e 100644
+--- a/managed_components/espressif__esp_hosted/host/port/src/os_wrapper.c
++++ b/managed_components/espressif__esp_hosted/host/port/src/os_wrapper.c
+@@ -14,6 +14,8 @@
+ // limitations under the License.
+ 
+ #include "string.h"
++#include "esp_heap_caps.h"      /* QMX_HOSTED_TASK_STACKS: PSRAM stacks for the RPC tasks */
++#include "esp_memory_utils.h"   /* esp_ptr_external_ram() - which delete to use */
+ #include "esp_log.h"
+ #include "os_wrapper.h"
+ #include "esp_log.h"
+@@ -70,8 +72,9 @@ void * hosted_memcpy(void* dest, const void* src, uint32_t size)
+ 		if (!src)
+ 			ESP_LOGE(TAG, "%s:%u dest is NULL\n", __func__, __LINE__);
+ 
+-		assert(dest);
+-		assert(src);
++		/* QMX-PANADAPTER PATCH: same shape as the semaphore case - the return
++		 * below IS the handling, and these two asserts only turned a handled
++		 * error into a reboot. */
+ 		return NULL;
+ 	}
+ 
+@@ -180,7 +183,28 @@ void *hosted_thread_create(char *tname, uint32_t tprio, uint32_t tstack_size, vo
+ 			CTRL_PATH_TASK_STACK_SIZE);
+ 	*thread_handle = osThreadCreate(osThread(Ctrl_port_tsk), arg);
+ #endif
+-	task_created = xTaskCreate((void (*)(void *))start_routine, tname, tstack_size, sr_arg, tprio, thread_handle);
++	/* QMX_HOSTED_TASK_STACKS - see tools/patches/apply_esp_hosted_task_stacks.ps1.
++	 * os_wrapper.h gives every task 5 KB of internal, DMA-capable RAM; these
++	 * sizes come from measured high-water plus headroom for the unexercised
++	 * error/log paths, and the RPC control tasks go to PSRAM. */
++	uint32_t qmx_stack = tstack_size;
++	bool     qmx_psram = false;
++	if (tname) {
++		if (!strcmp(tname, "sdio_rx_buf") || !strcmp(tname, "sdio_write"))
++			qmx_stack = 3072;
++		else if (!strcmp(tname, "sdio_process_rx"))
++			qmx_stack = 4096;
++		else if (!strcmp(tname, "rpc_rx") || !strcmp(tname, "rpc_tx"))
++			qmx_psram = true;
++	}
++	if (qmx_stack > tstack_size) qmx_stack = tstack_size;   /* only ever shrink */
++	task_created = pdFAIL;
++	if (qmx_psram)
++		task_created = xTaskCreateWithCaps((void (*)(void *))start_routine, tname,
++				qmx_stack, sr_arg, tprio, thread_handle,
++				MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++	if (task_created != pdTRUE)
++		task_created = xTaskCreate((void (*)(void *))start_routine, tname, qmx_stack, sr_arg, tprio, thread_handle);
+ 	if (!(*thread_handle)) {
+ 		ESP_LOGE(TAG, "Failed to create thread: %s\n", tname);
+ 		HOSTED_FREE(thread_handle);
+@@ -214,7 +238,12 @@ int hosted_thread_cancel(void *thread_handle)
+ 	//	HOSTED_FREE(thread_handle);
+ 	//	return RET_INVALID;
+ 	//}
+-	vTaskDelete(*thread_hdl);
++	/* QMX_HOSTED_TASK_STACKS: a PSRAM-stack task was made WithCaps and must be
++	 * deleted WithCaps, or its stack and TCB are never freed. */
++	if (esp_ptr_external_ram(pxTaskGetStackStart(*thread_hdl)))
++		vTaskDeleteWithCaps(*thread_hdl);
++	else
++		vTaskDelete(*thread_hdl);
+ 
+ 	HOSTED_FREE(thread_handle);
+ 	return RET_OK;
+@@ -569,8 +598,13 @@ int hosted_destroy_semaphore(void * semaphore_handle)
+ 	semaphore_handle_t *sem_id = NULL;
+ 
+ 	if (!semaphore_handle) {
+-		ESP_LOGE(TAG, "Uninitialized sem id 4\n");
+-		assert(semaphore_handle);
++		/* QMX-PANADAPTER PATCH: assert() removed - the correct handling is
++		 * the return below, which was ALREADY HERE. Field-captured
++		 * 2026-08-25: this aborted the Tab5 from the 1 Hz WiFi status poll
++		 * after 134 s of uptime, and an abort is a warm reset with the radio
++		 * attached, so it wedged the QMX too (#74). A leaked handle beats a
++		 * reboot. */
++		ESP_LOGE(TAG, "QMX-PATCH: destroy of an uninitialised semaphore - ignored\n");
+ 		return RET_INVALID;
+ 	}
+ 
+@@ -620,6 +654,7 @@ void hosted_unlock_mempool(void *lock_handle)
+ 	portEXIT_CRITICAL((spinlock_handle_t *)lock_handle);
+ }
+ #endif
++/* QMX_PANADAPTER_ASSERT_TOLERANT_PATCH_MARKER */
+ /* -------- Timers  ---------- */
+ int hosted_timer_stop(void *timer_handle)
+ {
+diff --git a/managed_components/espressif__esp_lvgl_port/src/lvgl9/esp_lvgl_port.c b/managed_components/espressif__esp_lvgl_port/src/lvgl9/esp_lvgl_port.c
+index 24d9d70..8deb24c 100644
+--- a/managed_components/espressif__esp_lvgl_port/src/lvgl9/esp_lvgl_port.c
++++ b/managed_components/espressif__esp_lvgl_port/src/lvgl9/esp_lvgl_port.c
+@@ -15,6 +15,8 @@
+ #include "freertos/task.h"
+ #include "freertos/semphr.h"
+ #include "freertos/event_groups.h"
++#include "esp_heap_caps.h"      /* QMX_LVGL_PORT_TASK_PSRAM */
++#include "esp_memory_utils.h"   /* esp_ptr_external_ram() */
+ #include "esp_lvgl_port.h"
+ #include "esp_lvgl_port_priv.h"
+ #include "lvgl.h"
+@@ -77,17 +79,35 @@ esp_err_t lvgl_port_init(const lvgl_port_cfg_t *cfg)
+     lvgl_port_ctx.lvgl_mux = xSemaphoreCreateRecursiveMutex();
+     ESP_GOTO_ON_FALSE(lvgl_port_ctx.lvgl_mux, ESP_ERR_NO_MEM, err, TAG, "Create LVGL mutex fail!");
+     /* Task init semaphore */
+-    lvgl_port_ctx.task_init_mux = xSemaphoreCreateMutex();
++    /* PATCHED (qmx-panadapter, 2026-12-03) task sem binary.
++     * Was xSemaphoreCreateMutex(). taskLVGL holds this for its whole life, and
++     * FreeRTOS restores an inherited priority only when the holder has NO
++     * mutexes left - so one wait on the display lock by a priority-18/23 task
++     * left taskLVGL at 18/23 until reboot, starving USB audio on core 0 (WSPR
++     * bursts over USB audio cut, field log 2026-11-30). A binary semaphore is not a
++     * mutex and is not counted. See tools/patches/apply_lvgl_port_task_sem_binary.ps1. */
++    lvgl_port_ctx.task_init_mux = xSemaphoreCreateBinary();
+     ESP_GOTO_ON_FALSE(lvgl_port_ctx.task_init_mux, ESP_ERR_NO_MEM, err, TAG, "Create LVGL task sem fail!");
++    xSemaphoreGive(lvgl_port_ctx.task_init_mux);   /* a mutex is created given */
+     /* Task queue */
+     lvgl_port_ctx.lvgl_events = xEventGroupCreate();
+     ESP_GOTO_ON_FALSE(lvgl_port_ctx.lvgl_events, ESP_ERR_NO_MEM, err, TAG, "Create LVGL Event Group fail!");
+ 
++    /* QMX_LVGL_PORT_TASK_PSRAM - see tools/patches/apply_lvgl_port_task_psram.ps1.
++     * taskLVGL's own stack (17,408 B measured) is the single biggest stack
++     * still in internal RAM. Falls back to the stock internal create if the
++     * PSRAM allocation fails, so this can never make boot worse than before. */
+     BaseType_t res;
+-    if (cfg->task_affinity < 0) {
+-        res = xTaskCreate(lvgl_port_task, "taskLVGL", cfg->task_stack, xTaskGetCurrentTaskHandle(), cfg->task_priority, &lvgl_port_ctx.lvgl_task);
+-    } else {
+-        res = xTaskCreatePinnedToCore(lvgl_port_task, "taskLVGL", cfg->task_stack, xTaskGetCurrentTaskHandle(), cfg->task_priority, &lvgl_port_ctx.lvgl_task, cfg->task_affinity);
++    BaseType_t qmx_core = (cfg->task_affinity < 0) ? tskNO_AFFINITY : cfg->task_affinity;
++    res = xTaskCreatePinnedToCoreWithCaps(lvgl_port_task, "taskLVGL", cfg->task_stack,
++            xTaskGetCurrentTaskHandle(), cfg->task_priority, &lvgl_port_ctx.lvgl_task,
++            qmx_core, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++    if (res != pdPASS) {
++        if (cfg->task_affinity < 0) {
++            res = xTaskCreate(lvgl_port_task, "taskLVGL", cfg->task_stack, xTaskGetCurrentTaskHandle(), cfg->task_priority, &lvgl_port_ctx.lvgl_task);
++        } else {
++            res = xTaskCreatePinnedToCore(lvgl_port_task, "taskLVGL", cfg->task_stack, xTaskGetCurrentTaskHandle(), cfg->task_priority, &lvgl_port_ctx.lvgl_task, cfg->task_affinity);
++        }
+     }
+     ESP_GOTO_ON_FALSE(res == pdPASS, ESP_FAIL, err, TAG, "Create LVGL task fail!");
+ 
+@@ -228,7 +248,9 @@ static void lvgl_port_task(void *arg)
+     if (xSemaphoreTake(lvgl_port_ctx.task_init_mux, 0) != pdTRUE) {
+         ESP_LOGE(TAG, "Failed to take LVGL task sem");
+         lvgl_port_task_deinit();
+-        vTaskDelete( NULL );
++        /* QMX_LVGL_PORT_TASK_PSRAM: a PSRAM-stack task made WithCaps must be
++             * deleted WithCaps, or its stack and TCB are never freed. */
++            esp_ptr_external_ram(pxTaskGetStackStart(NULL)) ? vTaskDeleteWithCaps(NULL) : vTaskDelete(NULL);
+     }
+ 
+     /* LVGL init */
+@@ -277,7 +299,9 @@ static void lvgl_port_task(void *arg)
+     xSemaphoreGive(lvgl_port_ctx.task_init_mux);
+ 
+     /* Close task */
+-    vTaskDelete( NULL );
++    /* QMX_LVGL_PORT_TASK_PSRAM: a PSRAM-stack task made WithCaps must be
++             * deleted WithCaps, or its stack and TCB are never freed. */
++            esp_ptr_external_ram(pxTaskGetStackStart(NULL)) ? vTaskDeleteWithCaps(NULL) : vTaskDelete(NULL);
+ }
+ 
+ static void lvgl_port_task_deinit(void)
+@@ -303,10 +327,15 @@ static void lvgl_port_task_deinit(void)
+ 
+ static void lvgl_port_tick_increment(void *arg)
+ {
+-    xSemaphoreTake(lvgl_port_ctx.timer_mux, portMAX_DELAY);
+-    /* Tell LVGL how many milliseconds have elapsed */
++    /* PATCHED (qmx-panadapter, 2026-09-13) tick without mutex.
++     * This runs on the esp_timer task (priority 22) every 2 ms. Taking
++     * timer_mux here, while the LVGL task holds it around lv_indev_read()
++     * AND holds lvgl_mux, made taskLVGL inherit 22 and keep it for the whole
++     * lv_timer_handler() (FreeRTOS disinherits only when ALL held mutexes are
++     * released) - starving USB-CDC, audio and the UAC driver on core 0.
++     * lv_tick_inc() is interrupt-safe by design (lv_tick.c sys_irq_flag), so
++     * no lock is needed. See tools/patches/apply_lvgl_port_tick_no_mutex.ps1. */
+     lv_tick_inc(lvgl_port_ctx.timer_period_ms);
+-    xSemaphoreGive(lvgl_port_ctx.timer_mux);
+ }
+ 
+ static esp_err_t lvgl_port_tick_init(void)
+diff --git a/managed_components/espressif__usb_host_cdc_acm/cdc_acm_host.c b/managed_components/espressif__usb_host_cdc_acm/cdc_acm_host.c
+index d30ac41..8861833 100644
+--- a/managed_components/espressif__usb_host_cdc_acm/cdc_acm_host.c
++++ b/managed_components/espressif__usb_host_cdc_acm/cdc_acm_host.c
+@@ -743,20 +743,52 @@ esp_err_t cdc_acm_host_close(cdc_acm_dev_hdl_t cdc_hdl)
+     cdc_dev->data.in_cb = NULL;
+     CDC_ACM_EXIT_CRITICAL();
+ 
++    // PATCHED (qmx-panadapter, 2026-08-16): none of these may abort().
++    // usb_host_interface_release() can return ESP_ERR_INVALID_STATE while an
++    // endpoint still has a URB in flight. Retry that transient condition and
++    // log a persistent failure so closing a busy CDC port cannot reboot Tab5.
+     // Cancel polling of BULK IN and INTERRUPT IN
+     cdc_dev->data.in_polling = false;
+     cdc_dev->notif.xfer_polling = false;
+     if (cdc_dev->data.in_xfer) {
+-        ESP_ERROR_CHECK(cdc_acm_reset_transfer_endpoint(cdc_dev->dev_hdl, cdc_dev->data.in_xfer));
++        esp_err_t e = cdc_acm_reset_transfer_endpoint(cdc_dev->dev_hdl, cdc_dev->data.in_xfer);
++        if (e != ESP_OK) {
++            ESP_LOGW(TAG, "close: IN endpoint reset failed (%s) - continuing", esp_err_to_name(e));
++        }
+     }
+     if (cdc_dev->notif.xfer != NULL) {
+-        ESP_ERROR_CHECK(cdc_acm_reset_transfer_endpoint(cdc_dev->dev_hdl, cdc_dev->notif.xfer));
++        esp_err_t e = cdc_acm_reset_transfer_endpoint(cdc_dev->dev_hdl, cdc_dev->notif.xfer);
++        if (e != ESP_OK) {
++            ESP_LOGW(TAG, "close: notif endpoint reset failed (%s) - continuing", esp_err_to_name(e));
++        }
+     }
+ 
+     // Release all interfaces
+-    ESP_ERROR_CHECK(usb_host_interface_release(p_cdc_acm_obj->cdc_acm_client_hdl, cdc_dev->dev_hdl, cdc_dev->data.intf_desc->bInterfaceNumber));
++    for (int attempt = 0; attempt < 16; attempt++) {
++        esp_err_t e = usb_host_interface_release(p_cdc_acm_obj->cdc_acm_client_hdl, cdc_dev->dev_hdl, cdc_dev->data.intf_desc->bInterfaceNumber);
++        if (e == ESP_OK) {
++            break;
++        }
++        if (attempt == 15) {
++            ESP_LOGW(TAG, "close: data interface %d would not release (%s) - continuing",
++                     cdc_dev->data.intf_desc->bInterfaceNumber, esp_err_to_name(e));
++            break;
++        }
++        vTaskDelay(pdMS_TO_TICKS(20));
++    }
+     if ((cdc_dev->notif.intf_desc != NULL) && (cdc_dev->notif.intf_desc != cdc_dev->data.intf_desc)) {
+-        ESP_ERROR_CHECK(usb_host_interface_release(p_cdc_acm_obj->cdc_acm_client_hdl, cdc_dev->dev_hdl, cdc_dev->notif.intf_desc->bInterfaceNumber));
++        for (int attempt = 0; attempt < 16; attempt++) {
++            esp_err_t e = usb_host_interface_release(p_cdc_acm_obj->cdc_acm_client_hdl, cdc_dev->dev_hdl, cdc_dev->notif.intf_desc->bInterfaceNumber);
++            if (e == ESP_OK) {
++                break;
++            }
++            if (attempt == 15) {
++                ESP_LOGW(TAG, "close: notif interface %d would not release (%s) - continuing",
++                         cdc_dev->notif.intf_desc->bInterfaceNumber, esp_err_to_name(e));
++                break;
++            }
++            vTaskDelay(pdMS_TO_TICKS(20));
++        }
+     }
+ 
+     CDC_ACM_ENTER_CRITICAL();
+diff --git a/managed_components/lvgl__lvgl/src/misc/lv_event.c b/managed_components/lvgl__lvgl/src/misc/lv_event.c
+index ec985ed..61bcea3 100644
+--- a/managed_components/lvgl__lvgl/src/misc/lv_event.c
++++ b/managed_components/lvgl__lvgl/src/misc/lv_event.c
+@@ -209,11 +209,55 @@ uint32_t lv_event_register_id(void)
+     return event_last_id;
+ }
+ 
++/* ---- QMX-PANADAPTER DIAGNOSTIC GUARD (#329) - not upstream LVGL ----
++ *
++ * The event chain is a stack of lv_event_t that live on the DISPATCHING TASK'S
++ * STACK, linked by ->prev, with the head in the LVGL global. Destroying any
++ * object walks it. Twice on 2026-09-06 that walk read a link that was not a
++ * pointer at all - taskLVGL, Load access fault, here:
++ *
++ *   MEPC=0x480e2fe8 A5=0x6a9d5caa MTVAL=0x6a9d5cae   (opening the ADIF log)
++ *   MEPC=0x480e3094 A5=0x0000ffff MTVAL=0x00010003   (typing in its search box)
++ *
++ * MTVAL is A5+4 both times, i.e. the fault is reading e->original_target
++ * through a garbage `e`. Different garbage each time, so the chain is being
++ * CORRUPTED rather than mis-sequenced, and deferring the rebuild out of the
++ * event dispatch did not stop it.
++ *
++ * So this stops walking instead of dying, and says so once. A dropped mark
++ * costs at most a stale `deleted` flag on an event already being torn down;
++ * the reboot cost the operator the whole session AND a wedged QMX (#74). The
++ * counters are read back through /api/status, because a silent tolerant patch
++ * is indistinguishable from a missing one - the #189 lesson.
++ *
++ * This is a DIAGNOSTIC, exactly like the temporary lv_anim.c guard that found
++ * the v1.10.8 drawer crash. It comes out when the cause is understood.
++ *
++ * ⚠ managed_components/ is git-ignored and wiped by fullclean / a dependency
++ * refresh, so re-apply tools/patches/apply_lv_event_chain_guard.ps1 after any
++ * of those.
++ */
++uint32_t qmx_lv_event_chain_bad;      /* read by /api/status as lv_evt_bad */
++
+ void lv_event_mark_deleted(void * target)
+ {
+     lv_event_t * e = event_head;
++    int hops = 0;
+ 
+     while(e) {
++        /* A link must be a 4-byte-aligned address inside internal DRAM: every
++         * lv_event_t is a local in lv_obj_send_event()'s frame, so a PSRAM or
++         * flash address is as wrong as a small integer. The hop cap catches a
++         * chain that has been made circular. */
++        if(((lv_uintptr_t)e & 0x3) || (lv_uintptr_t)e < 0x4ff00000u ||
++           (lv_uintptr_t)e >= 0x50000000u || ++hops > 64) {
++            if(qmx_lv_event_chain_bad == 0) {
++                LV_LOG_WARN("QMX: event chain corrupt (link %p, hop %d) - stopped walking",
++                            (void *)e, hops);
++            }
++            qmx_lv_event_chain_bad++;
++            return;
++        }
+         if(e->original_target == target || e->current_target == target) e->deleted = 1;
+         e = e->prev;
+     }

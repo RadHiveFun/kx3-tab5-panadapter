@@ -1,0 +1,74 @@
+{
+  "components/esp_driver_spi/src/gpspi/spi_master.c": [
+    "a97189f1c35b5206993d58ed6fb023e37b39979044b515457c60baf2dcbb47cd",
+    "726052d7b1daad35e9405d4b5a36ba7388405e43099107f411003064a050d059"
+  ],
+  "components/esp_http_server/src/httpd_ws.c": [
+    "154140abc17f7699d43d9c0bb83e5bb8aec7ed7f0e00dc71568318c03d345585",
+    "608db35e550ce3de3753898f64cbb1f56eeefd1480338480098b42d95ebaf1d2"
+  ],
+  "components/fatfs/port/freertos/ffsystem.c": [
+    "dab401d839d8080e3438a7779ec7e65dd7f9de005398a558778000a44991e019",
+    "aa2b464ae296eea5d9cf3dad190f2b91ab171c5df4fbd0858fe5bc100031511f"
+  ],
+  "components/fatfs/src/ffconf.h": [
+    "9d3a18bd5f23b9bfc6b38668d1da59274c280d22b86d281c58d441da60942fd5",
+    "f1dacb96af08d6d542c42ea0d8202ab5fef71a199e7750955d3c5d8bfcdb080a"
+  ],
+  "components/hal/usb_dwc_hal.c": [
+    "cf07a6ca5db62d5489b75ed3ac6559125078b7786c2f754db1552b0c9383ffe7",
+    "4aeb779ca911361ddfe0cd4947f591eec6c9abf58f6bc79ad8fd6677ffa0be9b"
+  ],
+  "components/lwip/port/freertos/sys_arch.c": [
+    "1e9bcbadb652f5b15149fcc8bcd173ec52b52430201c86af88644e4f65ecd8b8",
+    "07b8a507e54d4c87f59859c0b2bf188c43da8955f9f013ca3226aff114546be1"
+  ],
+  "components/mqtt/esp-mqtt/mqtt_client.c": [
+    "0651edbb34dee8bf9babc684ba4ccf231ed562fdab6218f0aa5b4d80f6a990fb",
+    "ec231cdc7b4bc786bda276b7f06bf602b6de4fe54cf462efcfa26da45a6101f4"
+  ],
+  "components/newlib/src/locks.c": [
+    "f387412296c33db8d06d8b666aa4b61c7bdf10be1ff43f6bbb1d71b4937e1edd",
+    "ad596b7bf93c7c79a94fc3a45b896bf0dc7b834b39a45e9caa2aa7868b18ba19"
+  ],
+  "components/usb/hcd_dwc.c": [
+    "33fea9059ee546d1c773fc5e86ed0c294e600e645c4c14e0788ce879f596280b",
+    "978cf693f0d716a7962a73eb4f169deb8bf86582a36ee3dbfa1654040e1fc80f"
+  ],
+  "components/usb/hub.c": [
+    "dcffde3a7856fe84e5070cbf2bb3ecf76f200bfaeb49725f210cbfd7e7c426d3",
+    "1b4f4244c7a14651c58c6459b9877672d105a1f9301383a8556b5507ffda2819"
+  ],
+  "managed_components/espressif__esp_hosted/host/drivers/rpc/core/rpc_core.c": [
+    "37d01ef0b19e3d2cd0c3df5fad2432bdb99c03ce282d91276cd0749d9c851a7d",
+    "c5cad00aac4604e0399c48a0e871b4d2bbb2b1bca04e743dae101653b7988990"
+  ],
+  "managed_components/espressif__esp_hosted/host/drivers/rpc/slaveif/rpc_slave_if.h": [
+    "f9191ca0a352940bc845ede56cae198224c5ae28c3920f62a1e1d610000255e5",
+    "3d56f4549ffb89b95aec23a2afd4b70250e1d5b9eaf03885bab98d358608888d"
+  ],
+  "managed_components/espressif__esp_hosted/host/drivers/transport/sdio/sdio_drv.c": [
+    "9868f97b7c68e5d8f1a3ac904dc6922b8ba0cc160c28c6a1402cd5c4147a652a",
+    "8b7f1cc4c80248547aab2b4326bdf578d73290e1fd2db025d5922252857e288f"
+  ],
+  "managed_components/espressif__esp_hosted/host/port/include/os_wrapper.h": [
+    "ca30ed1e9d9d377fea0bc92ec4176b588c1ec60deebcdcdfc018e812f6d5e9eb",
+    "61bacaf5306cf550ad7431370b693cf60320b9d1848051ce9be81d8c13d40e3e"
+  ],
+  "managed_components/espressif__esp_hosted/host/port/src/os_wrapper.c": [
+    "26f3438101e35b778ad64fd8e6f30be4c6435dec5c74d50f66b92ccde028a4cb",
+    "8e773b690df97f91ad4d623b9643e9ca3a94e3437907282e0f12d2523b11d066"
+  ],
+  "managed_components/espressif__esp_lvgl_port/src/lvgl9/esp_lvgl_port.c": [
+    "307c517c82cd52ede2684a92c3669f9e34cc5e63d95d7ef824bcfb404db8ac57",
+    "b30fb112fba8233dcc7284dac6cbcb0204b1854d9f87cbc5e5bd245ee53049fd"
+  ],
+  "managed_components/espressif__usb_host_cdc_acm/cdc_acm_host.c": [
+    "5fab31bbbee71923cd352bf851089fd009b9dd91214da1dac7b92387c8a270d0",
+    "13cf966f24d0dd843712fc904282fb74f37306c31490257c8fba3954585594d3"
+  ],
+  "managed_components/lvgl__lvgl/src/misc/lv_event.c": [
+    "de95de45c61352409e8ced92849002e7ba38d1e8ca75ed650ed9bfd3a4d69237",
+    "f3eda264454e4ad24dfe3e3dd21bdd0b5ce12c0f988d2d83f0f3730a49e05161"
+  ]
+}

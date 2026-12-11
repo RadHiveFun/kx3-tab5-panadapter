@@ -1,0 +1,8 @@
+/build*/
+/managed_components/
+/dependencies.lock
+/sdkconfig.old
+/flash_backups/
+__pycache__/
+*.pyc
+.DS_Store
