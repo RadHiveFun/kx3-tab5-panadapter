@@ -20,6 +20,7 @@
 // the kind of thing that drifts apart.
 #include "esp_err.h"
 #include "esp_heap_caps.h"
+#include "esp_attr.h"
 #include "esp_timer.h"
 
 #include "dsps_fft2r.h"
@@ -31,6 +32,10 @@
 #include "audio.h"
 #include "ui_mode.h"
 #include "kx3_port.h"
+#if KX3_PORT_RECEIVE_ONLY
+#include "sstv/receiver.h"
+#include "util/kx3_tx_quiet.h"
+#endif
 #include "iq_balance.h"
 #include "spur_map.h"
 #include "kx3_spur_filter.h"
@@ -96,7 +101,7 @@ static uint8_t s_window_type = 0;
 static void dsp_build_window(uint8_t type)
 {
     if (!s_window) return;
-    static float scratch[DSP_FFT_SIZE];
+    static EXT_RAM_BSS_ATTR float scratch[DSP_FFT_SIZE];
     switch (type) {
     case 1:  dsps_wind_hann_f32(scratch, DSP_FFT_SIZE);            break;
     case 2:  dsps_wind_nuttall_f32(scratch, DSP_FFT_SIZE);         break;
@@ -120,6 +125,8 @@ static float *s_spectrum = NULL;
 
 static SemaphoreHandle_t s_spectrum_mtx = NULL;
 static bool s_have_spectrum = false;
+static uint32_t s_published_dial;
+static int64_t s_published_us;
 
 static TaskHandle_t s_fft_task = NULL;
 static uint32_t s_frames_this_period = 0;
@@ -199,10 +206,11 @@ static fir_f32_t s_zoom_fir_i;
 static fir_f32_t s_zoom_fir_q;
 static float s_zoom_rot_re, s_zoom_rot_im;     // per-sample NCO rotation
 static float s_zoom_phase_re, s_zoom_phase_im; // current NCO phase
-static float s_zoom_mix_i[DSP_FFT_SIZE];
-static float s_zoom_mix_q[DSP_FFT_SIZE];
-static float s_zoom_dec_i[DSP_FFT_SIZE];
-static float s_zoom_dec_q[DSP_FFT_SIZE];
+// CPU-only staging buffers. Leave internal DMA memory for SPI and USB.
+static EXT_RAM_BSS_ATTR float s_zoom_mix_i[DSP_FFT_SIZE] __attribute__((aligned(16)));
+static EXT_RAM_BSS_ATTR float s_zoom_mix_q[DSP_FFT_SIZE] __attribute__((aligned(16)));
+static EXT_RAM_BSS_ATTR float s_zoom_dec_i[DSP_FFT_SIZE] __attribute__((aligned(16)));
+static EXT_RAM_BSS_ATTR float s_zoom_dec_q[DSP_FFT_SIZE] __attribute__((aligned(16)));
 static float *s_zoom_acc      = NULL;  // interleaved I/Q, DSP_FFT_SIZE complex
 static float *s_zoom_workbuf  = NULL;  // interleaved I/Q, DSP_FFT_SIZE complex
 // Double-buffered published spectrum (dB, DSP_FFT_SIZE each). fft_task
@@ -425,6 +433,27 @@ static float s_ft8_dec_buf[DSP_FFT_SIZE / 4];
 static uint32_t s_ft8_iter_count = 0;
 static uint32_t s_ft8_total_n_out = 0;
 static int64_t  s_ft8_last_log_us = 0;
+
+#if KX3_PORT_RECEIVE_ONLY
+/* Keep the single RX consumer and the UTC sample clock running during FT8
+ * playback. Each drained 48 kHz window still occupies its normal 12 kHz
+ * interval, including on early STOP. Never backfill a slot with our own TX. */
+static bool s_ft8_tx_draining;
+static void ft8_tx_drain_window(void)
+{
+    if (!s_ft8_tx_draining) {
+        s_ft8_tx_draining = true;
+        kx3_spur_reset(&s_spectrum_spur);
+        memset(s_ft8_fir_delay, 0, sizeof(s_ft8_fir_delay));
+        s_ft8_smeter_tick = 0;
+        s_ft8_iter_count = 0;
+        s_ft8_total_n_out = 0;
+    }
+    pre_ring_append_zeros(DSP_FFT_SIZE / 4);
+    s_ft8_last_log_us = esp_timer_get_time();
+    time_base_check(s_ft8_last_log_us);
+}
+#endif
 
 // Incremental capture API (v0.18 fast-decode + boundary-discard fix). arm /
 // poll-progress / finalize so the caller runs the FT8 STFT (monitor_process)
@@ -725,6 +754,16 @@ esp_err_t dsp_get_spectrum(float *dst)
     return ESP_OK;
 }
 
+bool dsp_try_get_recent_spectrum(float *dst, uint32_t dial_hz, int64_t since_us)
+{
+    if (!dst || !dsp_take(s_spectrum_mtx,0)) return false;
+    bool ok=s_have_spectrum && s_published_us>=since_us &&
+            (!s_published_dial || s_published_dial==dial_hz);
+    if (ok) memcpy(dst,s_spectrum,DSP_FFT_SIZE*sizeof(*dst));
+    xSemaphoreGive(s_spectrum_mtx);
+    return ok;
+}
+
 // Phase 5.10D: peak dBm in a window centered on the VFO bin.
 // s_spectrum is the raw (non-fftshifted) post-FFT array, DC at index 0. The
 // VFO sits at the +12 kHz IF offset, not at DC, so the caller passes the
@@ -847,6 +886,8 @@ static void compute_and_publish_spectrum(dsp_input_t *samples, float *tmp_spectr
 
     if (dsp_take(s_spectrum_mtx, pdMS_TO_TICKS(10))) {
         memcpy(s_spectrum, tmp_spectrum, DSP_FFT_SIZE * sizeof(float));
+        s_published_dial = s_spec_dial_hz;
+        s_published_us = esp_timer_get_time();
         s_have_spectrum = true;
         xSemaphoreGive(s_spectrum_mtx);
     } else {
@@ -1183,6 +1224,10 @@ void dsp_rxaudio_forward_enable(bool en)
 // if the consumer is briefly behind, the oldest unread audio is the loss.
 void dsp_rxaudio_forward(const int16_t *pairs, size_t n_pairs)
 {
+#if KX3_PORT_RECEIVE_ONLY
+    // SSTV receives complex samples independently of speaker/monitor settings.
+    if (pairs && n_pairs) sstv_rx_push(pairs, n_pairs);
+#endif
     if (!s_rxaudio_forward || s_rxaudio_ring == NULL || pairs == NULL || n_pairs == 0) return;
     /* 2026-11-15: a full ring dropped the chunk with no trace. bench1 showed
      * rx_audio intake 1-2 % short on a busy RTTY scene while the QMX delivered
@@ -1241,7 +1286,7 @@ static void fft_task(void *arg)
 {
     // Local scratch buffers
     static int16_t raw_samples[DSP_FFT_SIZE * 2];   // 1024 stereo pairs = 2048 int16
-    static float tmp_spectrum[DSP_FFT_SIZE];     // dB output, local before copying
+    static EXT_RAM_BSS_ATTR float tmp_spectrum[DSP_FFT_SIZE] __attribute__((aligned(16)));     // dB output, local before copying
 
     // Track most recent stats for periodic logging
     float last_min = 0, last_max = 0, last_mean = 0;
@@ -1307,6 +1352,11 @@ static void fft_task(void *arg)
         }
 
 #if KX3_PORT_RECEIVE_ONLY
+        if (s_ft8_in_mode && kx3_tx_quiet_active()) {
+            ft8_tx_drain_window();
+            continue;
+        }
+        s_ft8_tx_draining = false;
         static uint32_t seen_drops;
         uint32_t drops = audio_get_dropped_total();
         if (drops != seen_drops) kx3_spur_reset(&s_spectrum_spur);

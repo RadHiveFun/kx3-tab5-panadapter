@@ -1,6 +1,7 @@
 #include "render_waterfall.h"
 #include "esp_log.h"
 #include "esp_heap_caps.h"
+#include "esp_attr.h"
 #include "ui.h"
 #include "display.h"
 #include "dsp.h"
@@ -48,6 +49,7 @@ static float s_floor_main[DSP_FFT_SIZE];
 static float s_floor_zoom[DSP_FFT_SIZE];
 static bool s_floor_main_init = false;
 static bool s_floor_zoom_init = false;
+static bool s_floor_reset_requested;
 static int s_floor_warmup = 0;
 
 // v0.18.3: user-adjustable colorisation, live from the Waterfall drawer.
@@ -149,9 +151,7 @@ static void build_lut(void)
 
 void render_waterfall_floor_reset(void)
 {
-    s_floor_main_init = false;
-    s_floor_zoom_init = false;
-    s_floor_warmup = 0;
+    __atomic_store_n(&s_floor_reset_requested, true, __ATOMIC_RELAXED);
 }
 
 void render_waterfall_set_black_level(float db)
@@ -209,6 +209,14 @@ void render_waterfall_tick(const float *spectrum, int n_bins)
 {
     if (!s_row || !spectrum || n_bins <= 0) return;
 
+    /* USB, CAT and settings callbacks can request a reset concurrently.
+     * Only the render task changes either tracker or the warmup counter. */
+    if (__atomic_exchange_n(&s_floor_reset_requested, false, __ATOMIC_RELAXED)) {
+        s_floor_main_init = false;
+        s_floor_zoom_init = false;
+        s_floor_warmup = 0;
+    }
+
     uint16_t *row = (uint16_t *)s_row;
 
     // Pixel x -> FFT bin, with fftshift:
@@ -258,7 +266,7 @@ void render_waterfall_tick(const float *spectrum, int n_bins)
         // floor == signal and never show contrast. Quiet bins then attack
         // down to their true per-bin floor during the warmup window;
         // signal bins start well above the seed and stay bright.
-        static float scratch[DSP_FFT_SIZE];
+        static EXT_RAM_BSS_ATTR float scratch[DSP_FFT_SIZE];
         int n = n_bins < DSP_FFT_SIZE ? n_bins : DSP_FFT_SIZE;
         memcpy(scratch, use_spectrum, n * sizeof(float));
         qsort(scratch, n, sizeof(float), float_cmp);

@@ -1,4 +1,5 @@
 #include "sd_archive.h"
+#include "util/kx3_tx_quiet.h"
 #include "sd_io_buf.h"   // SD_IO_ALIGNED / sd_io_buf_alloc - DMA-clean transfer buffers
 
 #include <stdio.h>
@@ -196,10 +197,10 @@ static bool copy_file(const char *src, const char *dst)
         fclose(in);
         return false;
     }
-    // SD_IO_ALIGNED: an unaligned buffer sends every fread/fwrite below down
+    // An unaligned buffer sends every fread/fwrite below down
     // the SDMMC bounce path, which allocates 512 B of MALLOC_CAP_DMA per
     // sector and fails when the DMA pool is low. See storage/sd_io_buf.h.
-    static char buf[2048] SD_IO_ALIGNED;
+    static EXT_RAM_BSS_ATTR char buf[2048] __attribute__((aligned(128)));
     size_t n, total = 0;
     bool ok = true;
     while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
@@ -402,7 +403,7 @@ void sd_archive_instr_get(sd_archive_instr_t *out)
     out->first_anom_boot     = s_instr.first_anom_boot;
 }
 
-#define SD_BOOT_MOUNT_TRIES   5
+#define SD_BOOT_MOUNT_TRIES   8  // Some cards take five attempts after a warm reset.
 // A/B switch for the DMA measurement at the boot-probe loop below. 1 skips
 // the probe entirely - safe on a bench with no card, and the only way to
 // separate the probe's DMA cost from the WiFi bring-up it now overlaps.
@@ -708,8 +709,9 @@ static bool mirror_diag(void)
     // the #153 cadence, in 4 KB pieces with the stream paused - which is the
     // safe path, not the one that has to be raced.
     #define MIRROR_DIAG_MAX_CHUNKS 4      // 16 KB per burst, ~1 burst per 3 s
-    static char buf[DIAG_CHUNK] SD_IO_ALIGNED;   // see storage/sd_io_buf.h
+    static EXT_RAM_BSS_ATTR char buf[DIAG_CHUNK] __attribute__((aligned(128)));   // see storage/sd_io_buf.h
     for (int chunk = 0; chunk < MIRROR_DIAG_MAX_CHUNKS; chunk++) {
+        if (kx3_tx_defer_background()) break;
         uint64_t next = s_diag_cursor;
         size_t got = diag_log_read_from(s_diag_cursor, buf, sizeof(buf), &next);
         if (got == 0) break;
@@ -902,7 +904,7 @@ static int64_t s_mount_retry_last_us = 0;
 #define SLOW_DRAIN_MAX_HOLD_MS 400
 static bool mirror_diag_slow(void)
 {
-    static char buf[DIAG_CHUNK] SD_IO_ALIGNED;   // see storage/sd_io_buf.h
+    static EXT_RAM_BSS_ATTR char buf[DIAG_CHUNK] __attribute__((aligned(128)));   // see storage/sd_io_buf.h
     uint64_t next = s_diag_cursor;
     size_t got = diag_log_read_from(s_diag_cursor, buf, sizeof(buf), &next);
     if (got == 0) return true;              // nothing new; not a failure
@@ -954,6 +956,7 @@ static bool mirror_diag_slow(void)
             s_diag_cursor = next;
             s_log_bytes  += got;
             wrote        += got;
+            if (kx3_tx_defer_background()) break;
             /* Checked AFTER a chunk has landed, so every pass always makes
              * progress - a budget tested first could livelock on a card slow
              * enough that one chunk never fits, and the cursor would never
@@ -1530,7 +1533,7 @@ bool sd_archive_archive_info(long *bytes, uint32_t *records)
         if (records) {
             // Lines after the header line: one record each.
             FILE *f = fopen(SD_ARC_PATH, "rb");
-            static char buf[2048] SD_IO_ALIGNED;
+            static EXT_RAM_BSS_ATTR char buf[2048] __attribute__((aligned(128)));
             long nl = 0; size_t g;
             while (f && (g = fread(buf, 1, sizeof buf, f)) > 0)
                 for (size_t i = 0; i < g; i++) nl += (buf[i] == '\n');
@@ -1595,7 +1598,7 @@ static void adoption_check(void)
     {
         FILE *f = fopen(SD_ARC_PATH, "rb");
         if (!f) return;
-        static char cbuf[2048] SD_IO_ALIGNED;
+        static EXT_RAM_BSS_ATTR char cbuf[2048] __attribute__((aligned(128)));
         long nl = 0; size_t g;
         while ((g = fread(cbuf, 1, sizeof cbuf, f)) > 0)
             for (size_t i = 0; i < g; i++) nl += (cbuf[i] == '\n');
@@ -1811,6 +1814,10 @@ static void sd_archive_task(void *arg)
     if (!s_mounted && adif_log_was_lost()) adif_log_report_lost_no_card();
 
     for (;;) {
+        // This task only mirrors data. Leave the primary QSO writer and
+        // direct card access available, with no SD mutex held while idle.
+        while (kx3_tx_defer_background()) vTaskDelay(pdMS_TO_TICKS(500));
+
         // WiFi-aware gating. Read the user's on/off INTENT live (not
         // wifi_is_connected) - the interference comes from esp_hosted/SDIO being
         // active at all, which includes scanning and reconnect attempts.
@@ -1888,9 +1895,13 @@ static void sd_archive_task(void *arg)
             if (!s_mounted && s_mount_retries < MOUNT_RETRY_MAX) {
                 int64_t now_us = esp_timer_get_time();
                 if (now_us - s_mount_retry_last_us >= (int64_t)MOUNT_RETRY_MS * 1000) {
-                    s_mount_retry_last_us = now_us;
-                    s_mount_retries++;
                     if (s_sd_mutex && xSemaphoreTake(s_sd_mutex, pdMS_TO_TICKS(2000)) == pdTRUE) {
+                        if (kx3_tx_defer_background()) {
+                            xSemaphoreGive(s_sd_mutex);
+                            continue;
+                        }
+                        s_mount_retry_last_us = now_us;
+                        s_mount_retries++;
                         bool ok = try_mount();
                         if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
                         if (ok) {
@@ -1974,8 +1985,12 @@ static void sd_archive_task(void *arg)
                  * case costs nothing extra. */
                 if (!rx_audio_holds_off_feeds() &&
                     now_us - s_slow_last_us >= (int64_t)s_slow_interval_ms * 1000) {
-                    s_slow_last_us = now_us;
                     if (s_sd_mutex && xSemaphoreTake(s_sd_mutex, pdMS_TO_TICKS(2000)) == pdTRUE) {
+                        if (kx3_tx_defer_background()) {
+                            xSemaphoreGive(s_sd_mutex);
+                            continue;
+                        }
+                        s_slow_last_us = now_us;
                         // ONE call - an earlier version called it twice in the
                         // recovery branch, which would have written the same
                         // chunk to the card a second time.
@@ -2060,7 +2075,7 @@ static void sd_archive_task(void *arg)
                         // diag log's crash record is a real cost, losing a few
                         // seconds of CW transcript is not, and the two must not be
                         // able to take each other down (#323's original design).
-                        mirror_cw();
+                        if (!kx3_tx_defer_background()) mirror_cw();
                         if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
                     }
                 }
@@ -2119,6 +2134,10 @@ static void sd_archive_task(void *arg)
         // Hold the SD mutex for the whole work burst so a concurrent web
         // download of the SD log can't interleave FatFs I/O with ours.
         if (s_sd_mutex) xSemaphoreTake(s_sd_mutex, portMAX_DELAY);
+        if (kx3_tx_defer_background()) {
+            if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
+            continue;
+        }
 
         if (!s_mounted) {
             if (!try_mount()) {
@@ -2132,6 +2151,10 @@ static void sd_archive_task(void *arg)
         // Mirror diag (incremental), then ADIF/config if dirty. Any write
         // failure is taken as a card removal.
         bool ok = mirror_diag();
+        if (ok && kx3_tx_defer_background()) {
+            if (s_sd_mutex) xSemaphoreGive(s_sd_mutex);
+            continue;
+        }
 
         // Decoded CW transcript (#323). Append-only and usually empty, so it
         // costs nothing on a band with no CW on it. A failure here is NOT

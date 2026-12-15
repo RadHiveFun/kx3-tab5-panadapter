@@ -26,22 +26,16 @@
 // standing cost between fetches, and the operator asked to keep those
 // running once the Resource Management panel made the blanket rule
 // visible. Those feeds now check rx_audio_holds_off_feeds() directly instead
-// (see audio/rx_audio.h) - this file went back to OTA-only, a single
-// holder, bare bool in spirit even though the refcount plumbing below is
-// left in place (harmless, and cheap insurance against a future second
-// legitimate holder needing the same "don't clobber each other's hold"
-// guarantee this briefly needed).
+// (see audio/rx_audio.h). Only OTA owns the hold counter.
 //
-// ⚠ Advisory, not enforced. A feed that ignores it still works; it just keeps
-// its share of the heap. Adding a new periodic network task? Check
-// net_quiet_active() at the top of its loop - and if the flag can go active
-// again AFTER a task has already opened a session, gate the CONTINUATION of
-// that session too, not just its start (see pskr_self.c's own comment on
-// this - the first version of this fix only prevented the START).
+// Before starting a background job, check net_quiet_active(). It includes
+// KX3 FT8, FT4, JS8 and RTTY playback. Keep established sessions alive through
+// that window to avoid reconnecting after each transmission.
 
 #pragma once
 #include <stdbool.h>
 
 void net_quiet_hold(void);      // one more reason to stay quiet
-void net_quiet_release(void);   // one fewer reason - active() clears at 0
+void net_quiet_release(void);
+bool net_quiet_ota_active(void);  // sustained OTA hold, used by the MQTT watchdog
 bool net_quiet_active(void);

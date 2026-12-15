@@ -32,6 +32,7 @@
 #include "wspr_self.h"
 #include "wifi.h"
 #include "net/net_quiet.h"
+#include "util/kx3_tx_quiet.h"
 #include "storage/settings.h"
 #include "util/maidenhead.h"
 #include "util/psram_task.h"
@@ -284,6 +285,7 @@ static void wspr_self_task(void *arg)
     vTaskDelay(pdMS_TO_TICKS(15000));
     for (bool first = true; ; first = false) {
         if (!first) vTaskDelay(pdMS_TO_TICKS(POLL_INTERVAL_S * 1000));
+        while (kx3_tx_defer_background()) vTaskDelay(pdMS_TO_TICKS(500));
 
         if (net_quiet_active()) continue;
         // The spot map is opt-in (settings.h, spotmap_en) and this is one of

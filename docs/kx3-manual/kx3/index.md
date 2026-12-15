@@ -21,6 +21,7 @@ radio's keyer instead of this audio path.
 - [Spectrum and tuning](panadapter.md): spectrum presets, waterfall,
   tap-to-tune, spots, calibration and CAT S-meter.
 - [Digital modes](digital.md): FT8/FT4, JS8 and WSPR receive and transmit.
+- [SSTV receive](sstv.md) explains how to receive a picture and save it from the browser.
 - [CW](cw.md): radio-decoded text, messages, speed, sidetone and STOP.
 - [RTTY](rtty.md): Radio dial, waterfall audio tuning, transmit and MARK or centre logging.
 - [Settings and audio](settings.md): radio controls, TX level and spur filter.

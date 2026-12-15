@@ -397,12 +397,27 @@ esp_err_t uac_host_device_read(uac_host_device_handle_t uac_dev_handle, uint8_t 
                                uint32_t *bytes_read, uint32_t timeout);
 
 /**
+ * @brief Start a new independent playback burst after the previous one stops.
+ *
+ * Clears a latched TX failure and any partial block. Returns ESP_ERR_NOT_FINISHED
+ * if the old burst still owns a transfer. Call before keying the radio.
+ */
+esp_err_t uac_host_device_tx_begin(uac_host_device_handle_t uac_dev_handle);
+
+/** Count outstanding OUT transfers and propagate any latched packet error.
+ * For a continuous full-speed burst, require_previous guards the next
+ * submission against an empty pipe, even if the caller is descheduled. */
+esp_err_t uac_host_device_tx_window(uac_host_device_handle_t uac_dev_handle, unsigned *pending, bool require_previous);
+
+/**
  * @brief Write data to the UAC stream buffer.
  *
  * This function can be called only after the stream has started.
  *
  * @note The data is copied into the internal ring buffer before the function
  *       returns. The actual USB transfer is scheduled asynchronously.
+ *       A failed OUT submission or completion stops further writes until
+ *       uac_host_device_tx_begin() or a stream restart.
  *
  * @param[in] uac_dev_handle UAC device handle.
  * @param[in] data Pointer to the data buffer.

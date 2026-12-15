@@ -11,8 +11,10 @@
 #include "ft8_status.h"
 #include "ft8_test.h"   // ft8_op_mode_get() - FT8/FT4 sub-mode
 #include "kx3_port.h"
+#include "util/kx3_tx_quiet.h"
 #if KX3_PORT_FT8_TX_ENABLED
 #include "audio/kx3_ftx_protocol.h"
+#include "rtty_tx.h"
 #endif
 #include "audio/audio.h"
 #include "tx_band_guard.h"   // T48: refuse to key outside the region's allocation
@@ -278,6 +280,37 @@ void ft8_tx_init(void)
 
 static inline void lock(void)   { if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY); }
 static inline void unlock(void) { if (s_lock) xSemaphoreGive(s_lock); }
+
+#if KX3_PORT_FT8_TX_ENABLED && defined(ESP_PLATFORM)
+bool kx3_tx_defer_background(void)
+{
+    // RTTY keeps its own RX gap handling and accepts text throughout
+    // an over, but shares the deferral of optional background work.
+    if (kx3_tx_quiet_active() || rtty_tx_keyed()) return true;
+    // A background worker must never wait for the QSO task while holding
+    // another resource. No locks survive this snapshot.
+    if (!s_lock || xSemaphoreTake(s_lock, 0) != pdTRUE) return false;
+    ft8_tx_state_t state = s_state;
+    // ft8_tx_arm accepts only the six mapped FT8/FT4/JS8 protocols.
+    const ftx_protocol_t protocol = s_armed.protocol;
+    const bool simulated = s_armed.armed_in_sim;
+    bool parity = s_armed.use_parity, even = s_armed.want_even_slot;
+    unlock();
+    if (simulated || state == FT8_TX_IDLE) return false;
+    if (state == FT8_TX_ACTIVE) return true;
+
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    int64_t now = (int64_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+    int period = ftx_protocol_slot_ms(protocol);
+    int offset = (int)(now % period);
+    // Allow the previous slot's primary decoder to finish and arm a late
+    // reply. Its optional weak-signal pass can otherwise run into the burst.
+    bool this_even = (now / period) % 2 == 0;
+    return (offset >= period - 1500 && (!parity || even != this_even)) ||
+           (offset <= ft8_gate_reply_window_ms(protocol) && (!parity || even == this_even));
+}
+#endif
 
 // ---------------------------------------------------------------------------
 // Slot parity. FT8 slots start every 15 UTC seconds; by FT8 convention the
@@ -1149,7 +1182,8 @@ bool ft8_tx_should_run_this_slot(int64_t slot_start_ms, ft8_tx_request_t *out)
     bool is_even = ((slot_start_ms / period_ms) % 2) == 0;
     if (s_state == FT8_TX_ARMED &&
 #if KX3_PORT_FT8_TX_ENABLED
-        kx3_ftx_slot_fits(s_armed.protocol, slot_start_ms, now_slot_ms) &&
+        (s_armed.armed_in_sim ||
+         kx3_ftx_slot_fits(s_armed.protocol, slot_start_ms, now_slot_ms)) &&
 #endif
         (!s_armed.use_parity || is_even == s_armed.want_even_slot)) {
         *out = s_armed;
@@ -1370,10 +1404,7 @@ void ft8_tx_run(const ft8_tx_request_t *req)
         struct timeval current;
         gettimeofday(&current, NULL);
         const int64_t now_ms = (int64_t)current.tv_sec * 1000 + current.tv_usec / 1000;
-        const bool fits = ftx_protocol_is_js8(req->protocol)
-            ? kx3_ftx_slot_fits(req->protocol, s_pcm_slot_start_ms, now_ms)
-            : now_ms >= s_pcm_slot_start_ms &&
-              now_ms - s_pcm_slot_start_ms <= ft8_gate_reply_window_ms(req->protocol);
+        const bool fits = kx3_ftx_slot_fits(req->protocol, s_pcm_slot_start_ms, now_ms);
         cat_kx3_status_t kx3;
         cat_get_kx3_status(&kx3);
         const char *kx3_mode = cat_get_mode_str();
@@ -1400,7 +1431,10 @@ void ft8_tx_run(const ft8_tx_request_t *req)
         if (!complete) {
             s_last_abort_ms = (int)(pcm.frames_sent * 1000ULL /
                                     KX3_AUDIO_SAMPLE_RATE);
-            ft8_status_set("TX stopped: %s", req->display_text);
+            if (pcm.rx_unconfirmed)
+                ft8_status_set("KX3 RX unconfirmed - waiting for CAT recovery");
+            else
+                ft8_status_set("TX stopped: %s", req->display_text);
             ESP_LOGW(TAG, "KX3 %s PCM TX stopped after %d ms: '%s'",
                      ftx_protocol_label(req->protocol), s_last_abort_ms,
                      req->display_text);

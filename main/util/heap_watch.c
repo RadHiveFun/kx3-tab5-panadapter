@@ -42,6 +42,7 @@
  */
 
 #include "util/heap_watch.h"
+#include "util/kx3_tx_quiet.h"
 
 #include <string.h>
 #include "esp_heap_caps.h"
@@ -192,7 +193,9 @@ static void heap_watch_task(void *arg)
     const char *dip_core0 = "?";
 
     for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(HEAP_WATCH_PERIOD_MS));
+        // Retain failure hooks and full-rate sampling during a real dip.
+        uint32_t period_ms = !in_dip && kx3_tx_defer_background() ? 250 : HEAP_WATCH_PERIOD_MS;
+        vTaskDelay(pdMS_TO_TICKS(period_ms));
 
         uint32_t now  = (uint32_t)(esp_timer_get_time() / 1000);
         uint32_t free = (uint32_t)heap_caps_get_free_size(MALLOC_CAP_INTERNAL);

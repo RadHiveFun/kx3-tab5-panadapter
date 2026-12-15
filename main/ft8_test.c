@@ -92,6 +92,7 @@
 #include "time_sync.h"
 #include "ft8_status.h"
 #include "kx3_port.h"
+#include "util/kx3_tx_quiet.h"
 #include "ft8_wsjtx.h"   /* declarations only; see FT8_WSX_PIECES */
 #include "ui/ui.h"
 /* adif_log_band_for_freq() - the ONE band table, so the JS8 chat store files
@@ -2553,6 +2554,9 @@ static void decode_candidate_range(monitor_t *mon, const decode_ctx_t *dc,
          * primary job the two expectations are equal and this is the same test
          * as before. */
         if (!cat_digital_rx_window_valid(dc->window_start_us)) break;
+        // Only optional JS8 alternate-speed decodes may yield before TX.
+        // The primary decode must still be able to arm a fresh reply.
+        if (dc->rx_only && kx3_tx_defer_background()) break;
         if (mon->wf.protocol != dc->expect_mon ||
             proto_for_mode() != dc->expect_mode) {
             ESP_LOGW(TAG, "sub-mode changed mid-slot - dropping this %s slot's decodes "
@@ -3350,7 +3354,11 @@ static void wsx_piece_pass(int64_t job_slot_sec, int64_t window_start_us)
     }
     /* FT8 is being torn down: the ~0.5 s setup would only delay the release
      * that the next mode waits for (seen on bench1: WSPR entry, 487 ms). */
-    if (!s_ft8_running) { pl->ready = false; s_pc_full = false; return; }
+    if (!s_ft8_running || kx3_tx_defer_background()) {
+        pl->ready = false;
+        s_pc_full = false;
+        return;
+    }
     int64_t t0 = esp_timer_get_time();
     static EXT_RAM_BSS_ATTR uint8_t seen[FT8_MAX_CANDIDATES + FT8_WSX_PIECE_K][FT8_NN];
 
@@ -3394,7 +3402,10 @@ static void wsx_piece_pass(int64_t job_slot_sec, int64_t window_start_us)
     int tried = 0, n_new = 0, n_dup = 0;
     const char *stop = "done";
     for (int k = 0; k < pl->n; k++) {
-        if (!cat_digital_rx_window_valid(window_start_us)) { stop = "TX"; break; }
+        if (!cat_digital_rx_window_valid(window_start_us) || kx3_tx_defer_background()) {
+            stop = "TX";
+            break;
+        }
         if (!s_ft8_running) { stop = "ft8 stopped"; break; }
         if (proto_for_mode() != FTX_PROTOCOL_FT8) { stop = "mode changed"; break; }
         if ((int)((esp_timer_get_time() - t0) / 1000) >= FT8_WSX_PIECE_BUDGET_MS) { stop = "budget"; break; }
@@ -4546,7 +4557,8 @@ static void decode_alt_job(worker_ctx_t *wctx, const decode_job_t *job)
         /* The operator changed sub-mode while this job sat in the queue. The
          * candidate loop's own guard would catch it, but only after a full
          * STFT - and the STFT is the expensive half. */
-        if (!cat_digital_rx_window_valid(job->window_start_us)) break;
+        if (!cat_digital_rx_window_valid(job->window_start_us) ||
+            kx3_tx_defer_background()) break;
         if (proto_for_mode() != dc.expect_mode) {
             ESP_LOGI(TAG, "alt %s: sub-mode moved - dropping the rest of this slot",
                      ftx_protocol_label(alt));
@@ -4570,11 +4582,13 @@ static void decode_alt_job(worker_ctx_t *wctx, const decode_job_t *job)
         int64_t t_stft = esp_timer_get_time();
         for (int pos = 0; pos + mon->block_size <= alt_samples;
              pos += mon->block_size) {
-            if (!cat_digital_rx_window_valid(job->window_start_us)) return;
+            if (!cat_digital_rx_window_valid(job->window_start_us) ||
+                kx3_tx_defer_background()) return;
             monitor_process(mon, &audio[off + pos]);
         }
         int stft_ms = (int)((esp_timer_get_time() - t_stft) / 1000);
 
+        if (kx3_tx_defer_background()) return;
         decode_slot(wctx, mon, &dc, job->slot_sec, job->slot_idx, job->mon_idx,
                     0 /* cap_ms: there was no capture, this is a replay */,
                     stft_ms, 0 /* start_off_ms */, 0, 0);
@@ -5144,6 +5158,9 @@ static void ft8_task(void *arg)
             ft8_status_set("TX: %s", txreq.display_text);
             note_tx_slot(slot_sec, (int)(boundary_ms / period_ms));
             ft8_tx_run(&txreq);   // blocks ~12.7 s; always restores RX before returning
+            // Arming the next KX3 frame resets its abort time to zero. Keep
+            // this slot's result before the QSO handler can re-arm.
+            const int ab_ms = ft8_tx_last_abort_ms();
             ft8_qso_on_tx_complete();  // re-arm the current outgoing message
             ft8_screen_view_request_refresh();
             slot_used_by_tx = true;
@@ -5166,7 +5183,6 @@ static void ft8_task(void *arg)
             // leaves nothing but the tail. The threshold is deliberately
             // generous rather than clever - a wasted capture costs one monitor
             // from the pool and nothing else.
-            int ab_ms = ft8_tx_last_abort_ms();
             if (ab_ms >= 0 && ab_ms <= (period_ms / 3)) {
                 slot_used_by_tx = false;
                 ESP_LOGI(TAG, "slot %d: TX aborted %d ms in - listening to the rest of the slot",
@@ -5560,6 +5576,7 @@ static void ft8_task(void *arg)
                     ftx_protocol_t alt = FTX_PROTOCOL_FT8;
                     int alt_offs[JS8_ALT_MAX_WINDOWS];
                     int alt_n = 0;
+                    if (kx3_tx_defer_background()) break;
                     if (js8_alt_select(sproto, alt_submode_for_proto((ftx_protocol_t)s_alt_proto[ai]),
                                        slot_sec, &alt, alt_offs,
                                        JS8_ALT_MAX_WINDOWS, &alt_n) &&

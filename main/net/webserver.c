@@ -5,6 +5,7 @@
 #include <unistd.h>
 #endif
 #include "webserver.h"
+#include "util/kx3_tx_quiet.h"
 #include "util/mem_ledger.h"   // DMA-pool bracket, 2026-10-04
 #include "webserver_ws.h"
 #include "net/update_check.h"   // #218
@@ -24,6 +25,11 @@
 #include "wifi.h"             // wifi_get_ssid, wifi_get_rssi_dbm, wifi_get_ip
 #include "cat.h"
 #include "kx3_port.h"
+#include "sstv/microphone.h"
+#if KX3_PORT_RECEIVE_ONLY
+#include "sstv/receiver.h"
+#include "sstv/album.h"
+#endif
 #include "cw_decode.h"              // cat_get_frequency, cat_get_band_list, cat_set_*
 #include "ui.h"
 #include "audio.h"          // audio_ring_backlog_pairs - spectrum staleness               // ui_get_*, ui_set_zoom
@@ -1021,6 +1027,7 @@ static esp_err_t status_handler(httpd_req_t *req)
     cJSON_AddStringToObject(root, "screen",
         ui_mode_get() == UI_MODE_FT8  ? "ft8"  :
         ui_mode_get() == UI_MODE_WSPR ? "wspr" :
+        ui_mode_get() == UI_MODE_SSTV ? "sstv" :
         ui_mode_get() == UI_MODE_CW   ? "cw"   :
         ui_mode_get() == UI_MODE_RTTY ? "rtty" : "panadapter");
     /* ⚠ ALSO IN /api/settings, AND BOTH ARE NEEDED. The web UI shows or hides
@@ -1366,8 +1373,13 @@ static esp_err_t status_handler(httpd_req_t *req)
         cJSON_AddNumberToObject(txa, "digital_total_frames", digital.total_frames);
         cJSON_AddNumberToObject(txa, "digital_blocks_sent", digital.blocks_sent);
         cJSON_AddNumberToObject(txa, "digital_late_blocks", digital.late_blocks);
+        cJSON_AddNumberToObject(txa, "digital_max_late_us", digital.max_late_us);
+        cJSON_AddNumberToObject(txa, "digital_max_submit_gap_us", digital.max_submit_gap_us);
+        cJSON_AddNumberToObject(txa, "digital_peak_pending", digital.peak_pending);
+        cJSON_AddNumberToObject(txa, "digital_queue_empty", digital.queue_empty);
         cJSON_AddNumberToObject(txa, "digital_write_errors", digital.write_errors);
         cJSON_AddNumberToObject(txa, "digital_watchdog_errors", digital.watchdog_errors);
+        cJSON_AddBoolToObject(txa, "digital_rx_unconfirmed", digital.rx_unconfirmed);
         cJSON_AddBoolToObject(txa, "radio_transmitting", cat_kx3_is_transmitting());
         cJSON_AddNumberToObject(txa, "output_db", audio_tx_output_db());
         cJSON_AddNumberToObject(txa, "output_min_db", KX3_TX_OUTPUT_MIN_DB);
@@ -1584,9 +1596,15 @@ static esp_err_t status_handler(httpd_req_t *req)
             uint8_t stored = cfg.rx_source;
             cJSON_AddStringToObject(src, "stored", rx_source_str(stored));
             cJSON_AddStringToObject(src, "running",
-                line_in_running() ? "line_in" : "qmx_usb");
+                sstv_mic_active() ? "sstv_mic" : line_in_running() ? "line_in" : "qmx_usb");
             cJSON_AddBoolToObject(src, "restart_required",
-                (stored == RX_SOURCE_LINE_IN) != line_in_running());
+                sstv_mic_active() || (stored == RX_SOURCE_LINE_IN) != line_in_running());
+#if KX3_PORT_RECEIVE_ONLY
+            if (sstv_mic_active()) {
+                cJSON_AddNumberToObject(src, "mic_peak_dbfs", sstv_mic_peak_dbfs());
+                cJSON_AddNumberToObject(src, "mic_input", sstv_mic_input());
+            }
+#endif
             cJSON_AddNumberToObject(src, "line_in_gain_db",
                 (double)cfg.line_in_gain_db);
             /* Only while the jack is the running source: a peak level from a
@@ -2021,6 +2039,31 @@ static bool cmd_num_arg(httpd_req_t *req, cJSON *root, const char *key, double *
     return false;
 }
 
+#if KX3_PORT_RECEIVE_ONLY
+static bool sstv_uint(cJSON *root,const char *key,uint32_t *value)
+{
+    double number=cJSON_GetNumberValue(cJSON_GetObjectItem(root,key));
+    if (!(number>=0 && number<=UINT32_MAX) || (uint32_t)number!=number) return false;
+    *value=(uint32_t)number;
+    return true;
+}
+
+static const char *sstv_command(cJSON *root,bool save)
+{
+    uint32_t hz,mode,frame;
+    if (!sstv_uint(root,"hz",&hz) || !sstv_uint(root,"mode",&mode) ||
+        !sstv_dial_valid(hz) || (mode && !sstv_mode_supported(mode)))
+        return "Invalid SSTV frequency or mode";
+    if (save) return sstv_save_channel(hz,mode);
+    if (!sstv_uint(root,"frame",&frame) || !frame) return "Refresh the SSTV page";
+    if (cJSON_IsTrue(cJSON_GetObjectItem(root,"mode_only")) && hz!=cat_get_frequency())
+        return "Dial changed. Try again.";
+    if (!mode) mode=sstv_manual_mode(hz);
+    return sstv_rx_tune((sstv_channel_t){hz,mode,0},frame,
+                        cJSON_IsTrue(cJSON_GetObjectItem(root,"confirm")));
+}
+#endif
+
 static esp_err_t cmd_handler(httpd_req_t *req)
 {
     /* ⛔ THE WHOLE BODY, NOT THE FIRST 255 BYTES OF IT.
@@ -2079,6 +2122,24 @@ static esp_err_t cmd_handler(httpd_req_t *req)
     const char *action = cJSON_GetStringValue(cJSON_GetObjectItem(root, "action"));
 
 #if KX3_PORT_RECEIVE_ONLY
+    if (action && (!strcmp(action,"sstv_tune") || !strcmp(action,"sstv_save"))) {
+        const char *error=sstv_command(root,!strcmp(action,"sstv_save"));
+        cJSON_Delete(root);
+        httpd_resp_set_type(req,"application/json");
+        if (!error) return httpd_resp_sendstr(req,"{\"ok\":true}");
+        char reply[144];
+        // All messages are fixed strings from the SSTV controller.
+        snprintf(reply,sizeof(reply),"{\"ok\":false,\"error\":\"%s\"}",error);
+        return httpd_resp_sendstr(req,reply);
+    }
+    if (action && ui_mode_get()==UI_MODE_SSTV &&
+        (!strcmp(action,"set_freq") || !strcmp(action,"set_band") || !strcmp(action,"set_mode") ||
+         !strcmp(action,"set_rit") || !strcmp(action,"rit_park") || !strcmp(action,"cw_tune") ||
+         (sstv_mic_active() && !strcmp(action,"set_bw")))) {
+        cJSON_Delete(root);
+        httpd_resp_set_type(req,"application/json");
+        return httpd_resp_sendstr(req,"{\"ok\":false,\"error\":\"Use the SSTV frequency controls with the KX3 connected\"}");
+    }
     // Keep QMX-specific hardware actions out of the KX3 web surface. Regular
     // FT8/FT4 CQ, reply, parity and QSO controls are handled by the native KX3
     // PCM transmitter and intentionally pass through this filter.
@@ -2632,7 +2693,8 @@ static esp_err_t cmd_handler(httpd_req_t *req)
         }
         /* R030: on the RTTY page the radio is in DiGi, which is not an ADIF
          * mode - the same rule as manual_log_modal.c's radio_mode(). */
-        const char *mode = ui_mode_get() == UI_MODE_RTTY ? "RTTY" : cat_get_mode_str();
+        const char *mode = ui_mode_get() == UI_MODE_RTTY ? "RTTY" :
+                           ui_mode_get() == UI_MODE_SSTV ? "SSTV" : cat_get_mode_str();
         const char *err = NULL;
         if (!ucall[0])            err = "Enter a callsign";
         else if (!mode || !mode[0]) err = "No CAT - the radio must be connected to log";
@@ -3035,6 +3097,10 @@ static esp_err_t cmd_handler(httpd_req_t *req)
         // the same single piece of state, so the two surfaces cannot drift.
         cJSON *v = cJSON_GetObjectItem(root, "value");
         ft8_screen_view_set_cq_parity(cJSON_IsNumber(v) ? v->valueint : -1);
+#if KX3_PORT_RECEIVE_ONLY
+    } else if (action && strcmp(action, "sstv_clear") == 0) {
+        if (ui_mode_get() == UI_MODE_SSTV) sstv_rx_clear();
+#endif
     } else if (action && strcmp(action, "set_screen") == 0) {
         // Switch the Tab5 between the panadapter and FT8/FT4 from the browser.
         // Deferred to the LVGL task (see ui_request_base_mode) - the switch
@@ -3131,6 +3197,11 @@ static esp_err_t cmd_handler(httpd_req_t *req)
             else if (!strcmp(scr, "rtty")) {
                 ui_request_base_mode_m(UI_MODE_RTTY);
             }
+#if KX3_PORT_RECEIVE_ONLY
+            else if (!strcmp(scr, "sstv")) {
+                ui_request_base_mode_m(UI_MODE_SSTV);
+            }
+#endif
             else if (!strcmp(scr, "pan") || !strcmp(scr, "panadapter")) {
                 ui_request_base_mode_m(UI_MODE_PANADAPTER);
             }
@@ -3141,7 +3212,7 @@ static esp_err_t cmd_handler(httpd_req_t *req)
                 httpd_resp_set_type(req, "application/json");
                 httpd_resp_set_status(req, "400 Bad Request");
                 httpd_resp_sendstr(req,
-                    "{\"ok\":false,\"error\":\"screen must be pan, cw, rtty, ft8, ft4, js8 or wspr\"}");
+                    "{\"ok\":false,\"error\":\"screen must be pan, cw, rtty, sstv (KX3), ft8, ft4, js8 or wspr\"}");
                 return ESP_OK;
             }
         } else {
@@ -3149,7 +3220,7 @@ static esp_err_t cmd_handler(httpd_req_t *req)
             httpd_resp_set_type(req, "application/json");
             httpd_resp_set_status(req, "400 Bad Request");
             httpd_resp_sendstr(req,
-                "{\"ok\":false,\"error\":\"screen required (pan, cw, rtty, ft8, ft4, js8 or wspr)\"}");
+                "{\"ok\":false,\"error\":\"screen required (pan, cw, rtty, sstv on KX3, ft8, ft4, js8 or wspr)\"}");
             return ESP_OK;
         }
     } else if (action && strcmp(action, "reply") == 0) {
@@ -7323,6 +7394,80 @@ static const httpd_uri_t uri_config_post = {
     .uri = "/api/config", .method = HTTP_POST, .handler = config_post_handler,
 };
 
+#if KX3_PORT_RECEIVE_ONLY
+// Fetch on menu open only. Do not read flash on every picture poll.
+static esp_err_t sstv_bands_handler(httpd_req_t *req)
+{
+    if (ui_mode_get()!=UI_MODE_SSTV || sstv_mic_active())
+        return httpd_resp_send_err(req,HTTPD_400_BAD_REQUEST,"KX3 input required");
+    enum { CAP=128+SSTV_LISTS*(4+SSTV_LIST_MAX*32) };
+    char *body=malloc(CAP);
+    if (!body) return httpd_resp_send_err(req,HTTPD_500_INTERNAL_SERVER_ERROR,"SSTV list");
+    size_t used=snprintf(body,CAP,"{\"hz\":%u,\"mode\":%u,\"lists\":[",
+                         (unsigned)cat_get_frequency(),sstv_radio_mode());
+    sstv_channel_t list[SSTV_LIST_MAX];
+    for (unsigned group=0;group<SSTV_LISTS && used<CAP;group++) {
+        unsigned n=sstv_channels(group,list);
+        used+=snprintf(body+used,CAP-used,"%s[",group?",":"");
+        for (unsigned i=0;i<n && used<CAP;i++)
+            used+=snprintf(body+used,CAP-used,"%s[%u,%u,%u]",i?",":"",list[i].band,
+                           (unsigned)list[i].hz,list[i].mode);
+        if (used<CAP) body[used++]=']';
+    }
+    if (used+2>CAP) {
+        free(body);
+        return httpd_resp_send_err(req,HTTPD_500_INTERNAL_SERVER_ERROR,"SSTV list too long");
+    }
+    body[used++]=']';
+    body[used++]='}';
+    httpd_resp_set_type(req,"application/json");
+    httpd_resp_set_hdr(req,"Cache-Control","no-store");
+    esp_err_t err=httpd_resp_send(req,body,used);
+    free(body);
+    return err;
+}
+
+// Each viewer keeps its own cursor. A new image replaces the old one
+// atomically and always starts at row zero, even across a reconnect.
+static esp_err_t sstv_handler(httpd_req_t *req)
+{
+    enum { ROWS = 32 };
+    char query[64], value[16], header[144];
+    uint32_t frame = 0;
+    unsigned first = 0;
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        if (!strcmp(query,"bands=1")) return sstv_bands_handler(req);
+        if (httpd_query_key_value(query, "frame", value, sizeof(value)) == ESP_OK)
+            frame = strtoul(value, NULL, 10);
+        if (httpd_query_key_value(query, "row", value, sizeof(value)) == ESP_OK)
+            first = strtoul(value, NULL, 10);
+    }
+    if (first > SSTV_MAX_HEIGHT) first = 0;
+    uint16_t *rgb = heap_caps_malloc(ROWS * SSTV_MAX_WIDTH * sizeof(*rgb),
+                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!rgb) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "SSTV buffer");
+    sstv_status_t s;
+    unsigned n = sstv_rx_read(&s, frame, first, rgb, ROWS);
+    if (s.frame != frame) first = 0;
+    snprintf(header, sizeof(header), "%u|%u|%u|%u|%u|%d|%s|%s",
+             (unsigned)s.frame, first, s.picture.width, s.picture.height,
+             s.picture.rows, s.picture.offset_hz, s.picture.name, s.message);
+    httpd_resp_set_type(req, "application/octet-stream");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "X-SSTV", header);
+    char pending[12];
+    snprintf(pending,sizeof(pending),"%u",sstv_album_pending());
+    httpd_resp_set_hdr(req, "X-SSTV-Pending", pending);
+    if (sstv_mic_active()) httpd_resp_set_hdr(req, "X-SSTV-Input", "mic");
+    esp_err_t err = httpd_resp_send(req, (const char *)rgb, n * s.picture.width * sizeof(*rgb));
+    heap_caps_free(rgb);
+    return err;
+}
+
+static const httpd_uri_t uri_sstv = {
+    .uri = "/api/sstv", .method = HTTP_GET, .handler = sstv_handler,
+};
+#endif
 static const httpd_uri_t uri_root = {
     .uri = "/", .method = HTTP_GET, .handler = root_handler,
 };
@@ -10992,6 +11137,9 @@ static void upload_task(void *arg)
     upload_request_t up;
 
     while (xQueueReceive(s_upload_queue, &up, portMAX_DELAY) == pdTRUE) {
+        // Hold the queued request locally until the burst ends. Keep the
+        // HTTP worker available for remote STOP and leave the TF card free.
+        while (kx3_tx_defer_background()) vTaskDelay(pdMS_TO_TICKS(500));
         // Free the CPU + TX path for the outbound TLS connection for the whole
         // upload. dsp_set_transfer_quiet stops fft_task (pri 4) preempting this
         // upload task (pri 3) and cascades FT8 to idle; the WS pause yields the
@@ -11282,6 +11430,9 @@ esp_err_t webserver_start(void)
     }
 
     reg(&uri_root);
+#if KX3_PORT_RECEIVE_ONLY
+    reg(&uri_sstv);
+#endif
     reg(&uri_status);
     reg(&uri_cmd);
     reg(&uri_ss_bmp);

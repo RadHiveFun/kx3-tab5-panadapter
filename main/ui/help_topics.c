@@ -60,6 +60,7 @@ static const help_entry_t s_topics[] = {
     { HELP_KX3_CW, "kx3/cw.md", "", "KX3 CW" },
     { HELP_KX3_JS8, "kx3/digital.md", "JS8", "JS8" },
     { HELP_KX3_RTTY, "kx3/rtty.md", "", "RTTY" },
+    { HELP_KX3_SSTV, "kx3/sstv.md", "", "SSTV receive" },
 };
 #else
 static const help_entry_t s_topics[] = {
@@ -331,7 +332,7 @@ int help_triage_collect(help_triage_row_t *out, int max)
 #if KX3_PORT_RECEIVE_ONLY
     const bool js8 = ft8 && ft8_op_mode_get() == FT8_OP_MODE_JS8;
     const bool own_page = !in_spotmap &&
-        (mode == UI_MODE_CW || js8 || mode == UI_MODE_RTTY);
+        (mode == UI_MODE_CW || js8 || mode == UI_MODE_RTTY || mode == UI_MODE_SSTV);
 #endif
     int n = 0;
 
@@ -368,6 +369,7 @@ int help_triage_collect(help_triage_row_t *out, int max)
             .topic = help_topic_for_current_context(),
             .symptom = mode == UI_MODE_CW ? "How do I receive and send CW?"
                      : js8 ? "How do I receive and send JS8?"
+                     : mode == UI_MODE_SSTV ? "How do I receive and save an SSTV picture?"
                                            : "How do I tune and decode RTTY?",
             .flagged = false
         };
@@ -384,6 +386,7 @@ help_topic_t help_topic_for_current_context(void)
     if (ui_mode_get() == UI_MODE_FT8 && ft8_op_mode_get() == FT8_OP_MODE_JS8)
         return HELP_KX3_JS8;
     if (ui_mode_get() == UI_MODE_RTTY) return HELP_KX3_RTTY;
+    if (ui_mode_get() == UI_MODE_SSTV) return HELP_KX3_SSTV;
 #endif
     // FT8/FT4: split on whether the operator is transmitting or about to. Someone
     // with a burst armed is asking a different question from someone watching the

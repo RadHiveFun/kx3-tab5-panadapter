@@ -13,6 +13,11 @@
 #include "cat.h"
 #include "dsp.h"
 #include "ui_mode.h"
+#include "kx3_port.h"
+#include "util/kx3_tx_quiet.h"
+#if KX3_PORT_RECEIVE_ONLY
+#include "sstv/spectrum.h"
+#endif
 #include "ui.h"          // ui_pan_view_current - the viewport carried in the frame
 #include "rx_audio.h"    // the demodulated audio this stream carries to the browser
 #include "util/webaudio_codec.h"   // mu-law, shared with test/webaudio_codec_harness.c
@@ -36,6 +41,7 @@
  * pairs as mono at twice the rate. */
 #define WS_FRAME_TYPE_AUDIO_ST  0x04
 #define WS_FRAME_TYPE_TX_HOLD   0x05  // one byte, preserve both receive canvases
+#define WS_FRAME_TYPE_SSTV      0x06  // mode, LE dial Hz, 257 levels from -6 to +6 kHz
 /* ⛔ THE CEILING IS TCP_SND_BUF, AND IT IS 2880 BYTES ON THIS DEVICE.
  *
  * Everything that has ever worked on this socket fits under it: the spectrum
@@ -646,7 +652,19 @@ static esp_err_t ws_uri_handler(httpd_req_t *req)
  * Cached clients that predate it ignore the unknown frame type. */
 static size_t ws_build_spectrum_frame(void)
 {
-    if (ui_mode_holds_tx_spectrum(ui_mode_get())) {
+#if KX3_PORT_RECEIVE_ONLY
+    if (ui_mode_get()==UI_MODE_SSTV) {
+        _Static_assert(6+SSTV_POINTS<=WS_FRAME_LEN,"SSTV frame space");
+        uint32_t dial;
+        unsigned mode;
+        s_payload[0]=WS_FRAME_TYPE_SSTV;
+        if (!sstv_radio_spectrum(s_spec,s_payload+6,&dial,&mode)) return 1;
+        s_payload[1]=(uint8_t)mode;
+        ws_put_u32(s_payload+2,dial);
+        return 6+SSTV_POINTS;
+    }
+#endif
+    if (ui_mode_holds_tx_spectrum(ui_mode_get()) || kx3_tx_quiet_active()) {
         s_payload[0] = WS_FRAME_TYPE_TX_HOLD;
         return 1;
     }
@@ -807,6 +825,7 @@ static void ws_push_task(void *arg)
     TickType_t last   = xTaskGetTickCount();
     uint32_t   sent   = 0;
     TickType_t fps_at = last;
+    unsigned ft8_hold_ticks = 0;
     int        fail_streak    = 0;   // consecutive async-send failures
     TickType_t fail_streak_at = 0;   // tick of the first failure in the streak
 
@@ -873,6 +892,7 @@ static void ws_push_task(void *arg)
          * not an option; carrying it across one is. */
 
         if (!s_session_active || s_server == NULL || s_ws_fd < 0 || s_ws_paused) {
+            ft8_hold_ticks = 0;
             // Idle (or paused for a transfer): reset fps counter so we do not
             // log stale stats on reconnect, and yield the link to the transfer.
             sent = 0;
@@ -882,6 +902,18 @@ static void ws_push_task(void *arg)
             continue;
         }
 
+        // One-byte hold frames keep the browser's 2 s liveness check happy.
+        // Preserve normal draining for an existing audio listener and resume
+        // the full spectrum on the very first tick back in receive.
+        if (kx3_tx_quiet_active() && !rx_audio_web_is_enabled()) {
+            if (ft8_hold_ticks) {
+                --ft8_hold_ticks;
+                continue;
+            }
+            ft8_hold_ticks = 4;
+        } else {
+            ft8_hold_ticks = 0;
+        }
         size_t frame_len = ws_build_spectrum_frame();
         if (!frame_len) continue;
 

@@ -137,22 +137,15 @@ esp_err_t cat_set_passband_hz(uint32_t hz);
 bool cat_is_ready(void);
 
 #if KX3_PORT_TX_BENCH_ENABLED
-/* Private KX3 transmit gate used only by the bounded hardware acceptance test.
- * begin() pauses normal CAT polling, sends the exact TX; command, and confirms
- * transmit through the preferred TQ; query. end() sends exact RX; and confirms
- * receive the same way. A five
- * second watchdog independently releases the poll loop to keep reasserting RX;
- * if the owner stalls. These calls do not admit arbitrary raw CAT commands. */
-esp_err_t cat_kx3_tx_bench_begin(void);
-/* Digital PCM bench bursts are longer than the three-second calibration tone.
- * This variant starts a two-second fail-safe which the audio owner must renew
- * while it is making forward progress. If it stalls, the poll task reasserts
- * RX within two seconds rather than waiting for an FT8 burst timeout. */
-esp_err_t cat_kx3_tx_bench_begin_stream(uint32_t rf_lo_hz, uint32_t rf_hi_hz);
-/* Slot-aligned form used by the regular FT8/FT4 PCM transmitter. */
-esp_err_t cat_kx3_tx_stream_begin_live(uint32_t rf_lo_hz, uint32_t rf_hi_hz);
+/* The DATA A gate rechecks the radio and cancellation after adapter setup.
+ * Flag pointers are borrowed only for the duration of this synchronous call.
+ * Stream owners renew a two-second watchdog while making forward progress. */
+esp_err_t cat_kx3_tx_pcm_begin(uint32_t dial, uint32_t rf_lo_hz, uint32_t rf_hi_hz,
+                               bool bench, const volatile bool *active,
+                               const volatile bool *cancel);
+esp_err_t cat_kx3_tx_tone_begin(uint32_t dial, bool extended, const volatile bool *stop);
 esp_err_t cat_kx3_tx_bench_stream_heartbeat(void);
-/* RTTY uses IF-confirmed DATA A simplex and polls IF during a streamed over. */
+/* RTTY uses AFSK A simplex and polls IF and DT during a streamed over. */
 bool cat_kx3_rtty_dial_valid(uint32_t dial);
 esp_err_t cat_kx3_rtty_begin(uint32_t lo, uint32_t hi, bool (*still_ready)(void));
 esp_err_t cat_kx3_rtty_heartbeat(uint32_t dial);
@@ -190,6 +183,10 @@ int cat_get_kx3_if_center_hz(void);
  * renderer uses this to rebuild its zoom mixer and discard waterfall rows
  * captured under the previous mapping. */
 bool cat_kx3_afsk_a(void);
+#if KX3_PORT_RECEIVE_ONLY
+bool cat_kx3_dial_fresh(void);
+bool cat_kx3_data_a_fresh(void);
+#endif
 uint32_t cat_get_kx3_if_center_revision(void);
 
 /* Ask the RADIO whether it is in split, and read the answer back. The answer is

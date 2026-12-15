@@ -1,6 +1,7 @@
 // See net_quiet.h.
 
 #include "net_quiet.h"
+#include "util/kx3_tx_quiet.h"
 #include "esp_log.h"
 
 static volatile int s_holds = 0;
@@ -24,4 +25,9 @@ void net_quiet_release(void)
     if (n == 0) ESP_LOGW("net_quiet", "resuming starting new network work");
 }
 
-bool net_quiet_active(void) { return s_holds > 0; }
+bool net_quiet_ota_active(void) { return s_holds > 0; }
+
+bool net_quiet_active(void)
+{
+    return net_quiet_ota_active() || kx3_tx_defer_background();
+}

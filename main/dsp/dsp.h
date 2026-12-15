@@ -91,6 +91,9 @@ bool dsp_transfer_quiet_settled(void);
  */
 esp_err_t dsp_get_spectrum(float *dst);
 
+// Nonblocking snapshot for a dial-centred display. Reject stale captures.
+bool dsp_try_get_recent_spectrum(float *dst, uint32_t dial_hz, int64_t since_us);
+
 /* Spectrum-mutex take failures since the previous call, then reset. `pub` is
  * FFT frames computed and dropped because the publish could not get the lock;
  * `get` is ticks where render_task asked for a spectrum and was refused. Both

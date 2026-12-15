@@ -1,6 +1,11 @@
 #include "esp_app_desc.h"   // #218: bottom-bar "update available"
 #include "ui.h"
 #include "kx3_port.h"
+#include "sstv/microphone.h"
+#if KX3_PORT_RECEIVE_ONLY
+#include "sstv_view.h"
+#include "sstv/receiver.h"
+#endif
 #include "sb_tune.h"        /* T90 SSB auto-tune */
 #include "util/pan_view.h"
 #include "util/kx3_iq_map.h"
@@ -342,6 +347,9 @@ static void update_bandplan_strip(uint32_t freq_hz);
 // pages set their own mode, and a recall fired from the frequency change
 // itself would arrive after theirs and override it.
 static uint32_t s_band_last_hz[CAT_MAX_BANDS] = {0};
+// The first dial update after leaving SSTV can run with the next page's
+// mode already active. Never save the SSTV sideband against a normal dial.
+static bool s_last_dial_sstv;
 static int64_t  s_band_change_us = 0;     // when the dial last moved to another band
 static char     s_current_mode[8];        // fwd: defined with the top-bar statics
 
@@ -732,6 +740,9 @@ static void band_label_clicked_cb(lv_event_t *e)
     // overlap the FT8 screen's own controls (e.g. the FT8 freq preset
     // popup), which would otherwise win the tap.
     if (ui_mode_get() == UI_MODE_FT8) return;
+#if KX3_PORT_RECEIVE_ONLY
+    if (ui_mode_get() == UI_MODE_SSTV) { sstv_view_frequencies(); return; }
+#endif
     band_popup_open();
 }
 
@@ -968,6 +979,14 @@ static void freq_apply_key(char key, lv_obj_t *target_btn)
                 }
                 return;
             }
+#if KX3_PORT_RECEIVE_ONLY
+            if (s_freq_buf[0] && ui_mode_get() == UI_MODE_SSTV) {
+                uint32_t hz = freq_buf_to_hz(s_freq_buf);
+                freq_popup_close();
+                sstv_view_tune(hz, 0);
+                return;
+            }
+#endif
             if (!KX3_PORT_RECEIVE_ONLY && s_freq_buf[0] && ui_mode_get() == UI_MODE_RTTY) {
                 /* RTTY page: what is typed is the MARK frequency, the same
                  * number Freq shows - see rtty_screen_view_mark_offset_hz(). */
@@ -1660,6 +1679,7 @@ static void bw_preset_cb(lv_event_t *e)
 static void bw_label_long_cb(lv_event_t *e)
 {
     (void)e;
+    if (ui_mode_get() == UI_MODE_SSTV) return;
     char msg[72];
 
     /* ⛔ THE DISPATCH IS THE CW ESTIMATOR'S OWN REFUSAL, not a mode string read
@@ -1922,6 +1942,11 @@ static void mode_preset_cb(lv_event_t *e)
     const char *mode = (const char *)lv_event_get_user_data(e);
     mode_popup_close();
 #if KX3_PORT_RECEIVE_ONLY
+    if (ui_mode_get() == UI_MODE_SSTV) {
+        sstv_view_tune(cat_get_frequency(), !strcmp(mode,"LSB") ? SSTV_LSB :
+                       !strcmp(mode,"USB") ? SSTV_USB : SSTV_DATA);
+        return;
+    }
     esp_err_t err = cat_kx3_set_mode(mode);
     if (err == ESP_OK) ui_update_mode(mode);
     else if (err == ESP_ERR_INVALID_ARG) ui_toast("Unsupported KX3 mode");
@@ -1951,6 +1976,11 @@ static void mode_popup_open(void)
     };
     const char **modes = modes_kx3;
     int n_modes = (int)(sizeof(modes_kx3) / sizeof(modes_kx3[0]));
+    if (ui_mode_get() == UI_MODE_SSTV) {
+        static const char *sstv_modes[] = {"USB", "LSB", "DATA A"};
+        modes = sstv_modes;
+        n_modes = 3;
+    }
 #else
     // AM is only offered once the connected QMX confirms 1_04+ firmware
     // (VN;) - older firmware rejects MD5; with "?;". See
@@ -1994,6 +2024,9 @@ static void mode_popup_open(void)
     lv_obj_set_flex_flow(panel, LV_FLEX_FLOW_COLUMN);
 
     const char *cur_mode = cat_get_mode_str();
+#if KX3_PORT_RECEIVE_ONLY
+    if (ui_mode_get()==UI_MODE_SSTV) cur_mode=sstv_mode_name(sstv_radio_mode());
+#endif
     for (int i = 0; i < n_modes; i++) {
         bool active = (strcmp(cur_mode, modes[i]) == 0);
         lv_obj_t *btn = lv_obj_create(panel);
@@ -2018,7 +2051,7 @@ static void mode_label_clicked_cb(lv_event_t *e)
     (void)e;
     // FT8 dims the whole top bar; the CW page keeps it live but the mode is
     // pinned to CW - a one-entry dropdown is noise, so no popup at all there.
-    if (ui_mode_get() != UI_MODE_PANADAPTER) return;
+    if (ui_mode_get() != UI_MODE_PANADAPTER && ui_mode_get() != UI_MODE_SSTV) return;
     mode_popup_open();
 }
 
@@ -3172,6 +3205,7 @@ static void restore_apply_step(int step)
 
 static void restore_timer_cb(lv_timer_t *t)
 {
+    if (ui_mode_get() == UI_MODE_SSTV) { lv_timer_del(t); return; }
     restore_apply_step(s_restore_step);
     s_restore_step++;
     if (s_restore_step > 2) lv_timer_del(t);
@@ -4634,7 +4668,7 @@ static bool drawer_sec_visible(int id, ui_mode_t mode, bool tune_ok)
         id == DRAWER_SEC_WATERFALL || id == DRAWER_SEC_FLAT ||
         id == DRAWER_SEC_IQ      || id == DRAWER_SEC_IFCAL ||
         id == DRAWER_SEC_TUNESNAP ||
-        id == DRAWER_SEC_CMAP) return !ft8 && !wspr;
+        id == DRAWER_SEC_CMAP) return !ft8 && !wspr && mode != UI_MODE_SSTV;
     return true;
 }
 
@@ -4773,6 +4807,7 @@ void ui_raise_edge_strips(void)
     if (s_right_edge_strip)  lv_obj_move_foreground(s_right_edge_strip);
 }
 static void left_drawer_open(void);   /* the page picker - see its block below */
+static void left_drawer_dismiss(void);
 static void drawer_slider_db_min_cb(lv_event_t *e);
 static void drawer_slider_db_max_cb(lv_event_t *e);
 static void drawer_slider_alpha_cb(lv_event_t *e);
@@ -6271,12 +6306,14 @@ static void qmx_wait_poll_cb(lv_timer_t *t)
     if (s_web_base_mode_req >= 0) {
         ui_mode_t want = (ui_mode_t)s_web_base_mode_req;
         s_web_base_mode_req = -1;
+        if (want == ui_mode_get()) left_drawer_dismiss();
         if (want != ui_mode_get()) {
             /* Named, not guessed: this printed "Panadapter" for a WSPR
              * request, so the log denied a switch that had just happened. */
             ESP_LOGI(TAG, "web requested view: %s",
                      want == UI_MODE_FT8  ? "FT8" :
                      want == UI_MODE_WSPR ? "WSPR" :
+                     want == UI_MODE_SSTV ? "SSTV" :
                      want == UI_MODE_CW   ? "CW" :
                      want == UI_MODE_RTTY ? "RTTY" : "Panadapter");
             // No animation: nobody is looking at the Tab5 when the request came
@@ -9377,6 +9414,8 @@ static void wheel_tune_flush(void)
     if (now - s_wheel_wrote_us < (int64_t)WHEEL_TUNE_WRITE_MS * 1000) return;
     s_wheel_wrote_us = now;
     s_wheel_dirty    = false;
+    // Do not commit the previous page's delayed spectrum wheel movement.
+    if (ui_mode_get() == UI_MODE_SSTV) return;
     // Forced, because this IS a deliberate user write - the rate-limiter exists
     // to stop automatic paths flooding the pipe, and we are doing our own
     // limiting above. Display first-class rather than waiting for the FA poll,
@@ -11058,6 +11097,9 @@ void ui_update_frequency(uint32_t freq_hz)
 {
     // Update per-band session memory and detect band changes.
     {
+        const bool sstv_dial = ui_mode_get() == UI_MODE_SSTV;
+        const bool remember_previous = !sstv_dial && !s_last_dial_sstv;
+        s_last_dial_sstv = sstv_dial;
         int band_count = 0;
         const cat_band_entry_t *bands = cat_get_band_list(&band_count);
         int current_band_idx = -1;
@@ -11091,13 +11133,15 @@ void ui_update_frequency(uint32_t freq_hz)
                                : bands[i].center_hz - s_last_qmx_freq_hz;
                 if (d <= 1500000u && d < bd) { bd = d; s_last_band_idx = i; }
             }
-            if (s_last_band_idx >= 0) s_band_last_hz[s_last_band_idx] = s_last_qmx_freq_hz;
+            if (s_last_band_idx >= 0 && remember_previous)
+                s_band_last_hz[s_last_band_idx] = s_last_qmx_freq_hz;
         }
         // T188: the band being LEFT is stored now, with its last frequency and
         // the mode still in use there - before the new frequency overwrites
         // anything. Once per band change, so NVS sees a handful of writes a day.
         if (current_band_idx != s_last_band_idx) {
-            if (s_last_band_idx >= 0 && s_last_band_idx < band_count && s_band_last_hz[s_last_band_idx]) {
+            if (remember_previous && s_last_band_idx >= 0 &&
+                s_last_band_idx < band_count && s_band_last_hz[s_last_band_idx]) {
                 bool pan = ui_mode_get() == UI_MODE_PANADAPTER;
                 settings_band_mem_set(bands[s_last_band_idx].center_hz, s_band_last_hz[s_last_band_idx],
                                       (pan && band_mem_mode_ok(s_current_mode)) ? s_current_mode : NULL);
@@ -11119,7 +11163,8 @@ void ui_update_frequency(uint32_t freq_hz)
             s_db_restore_center = (current_band_idx >= 0) ? bands[current_band_idx].center_hz : 0;
             s_band_change_us = esp_timer_get_time();
         }
-        if (current_band_idx >= 0) s_band_last_hz[current_band_idx] = freq_hz;
+        if (current_band_idx >= 0 && !sstv_dial)
+            s_band_last_hz[current_band_idx] = freq_hz;
         // Band changed: flush decode list (stale signals from different band)
         if (current_band_idx != s_last_band_idx) {
             s_last_band_idx = current_band_idx;
@@ -11240,6 +11285,26 @@ static const char *band_from_freq(uint32_t freq_hz)
     return NULL;
 }
 
+// Only the SSTV label expands DiGi into a confirmed KX3 submode. Keep the
+// normal mode cache unchanged for the panadapter and band memories.
+static void draw_mode_label(const char *mode)
+{
+    char buf[32];
+#if KX3_PORT_RECEIVE_ONLY
+    bool data_a=ui_mode_get()==UI_MODE_SSTV && !strcmp(mode,"DiGi") &&
+                cat_kx3_data_a_fresh();
+    if (data_a) mode="DATA A";
+#endif
+    snprintf(buf,sizeof(buf),"Mode: %s",mode);
+    if (strcmp(lv_label_get_text(s_mode_label),buf)==0) return;
+#if KX3_PORT_RECEIVE_ONLY
+    // The longer DATA A label needs another 24 px before the BW field.
+    lv_obj_set_x(s_mode_label,data_a ? 164 : 188);
+#endif
+    lv_label_set_text(s_mode_label,buf);
+    lv_obj_invalidate(s_mode_label);
+}
+
 void ui_update_mode(const char *mode)
 {
     // Phase 5.10F: cache for snap-step lookup in touch handler
@@ -11251,7 +11316,7 @@ void ui_update_mode(const char *mode)
         // T188: a mode chosen while STAYING on a band belongs to that band.
         // Not within 3 s of a band change: that is the old band's mode still
         // on the radio, or the recall's own request arriving.
-        if (changed && s_mode_seen && s_last_band_idx >= 0 && band_mem_mode_ok(s_current_mode) &&
+        if (changed && s_mode_seen && !s_last_dial_sstv && s_last_band_idx >= 0 && band_mem_mode_ok(s_current_mode) &&
             ui_mode_get() == UI_MODE_PANADAPTER &&
             esp_timer_get_time() - s_band_change_us > 3000000) {
             int bc = 0;
@@ -11270,8 +11335,7 @@ void ui_update_mode(const char *mode)
     }
     if (!s_mode_label || !mode) return;
     if (display_lock(100)) {
-        char buf[32]; snprintf(buf, sizeof(buf), "Mode: %s", mode); lv_label_set_text(s_mode_label, buf);
-        lv_obj_invalidate(s_mode_label);
+        draw_mode_label(mode);
         display_unlock();
     } else {
         // Do NOT give up - see topbar_reconcile_cb().
@@ -11487,6 +11551,9 @@ static void topbar_reconcile_cb(lv_timer_t *t)
 
 #if KX3_PORT_RECEIVE_ONLY
     reconcile_kx3_bandwidth();
+    // DT can change without another mode notification from IF.
+    if (ui_mode_get()==UI_MODE_SSTV && s_mode_label && s_current_mode[0])
+        draw_mode_label(s_current_mode);
 #endif
     if (!s_topbar_stale) return;
     s_topbar_stale = false;
@@ -11498,13 +11565,7 @@ static void topbar_reconcile_cb(lv_timer_t *t)
             lv_obj_invalidate(s_band_label);
         }
     }
-    if (s_mode_label && s_current_mode[0]) {
-        snprintf(buf, sizeof(buf), "Mode: %s", s_current_mode);
-        if (strcmp(lv_label_get_text(s_mode_label), buf) != 0) {
-            lv_label_set_text(s_mode_label, buf);
-            lv_obj_invalidate(s_mode_label);
-        }
-    }
+    if (s_mode_label && s_current_mode[0]) draw_mode_label(s_current_mode);
 }
 
 /* ⭐ THE ONE OWNER of the top bar's live/inert state, and it takes NO ARGUMENT
@@ -11550,7 +11611,9 @@ static void top_bar_apply_mode(void)
      * not set at the mode transition: a per-mode state applied at the
      * transition is NOT applied on the path that has no transition, and a
      * board that BOOTS into CW has none (the v1.12.1 finding). */
-    const bool inert = owned || (m != UI_MODE_PANADAPTER && !ui_mode_has_left_pane(m));
+    // SSTV has its own fixed span. Leave the panadapter zoom unchanged.
+    const bool inert = owned || sstv_mic_active() || (m != UI_MODE_PANADAPTER && m != UI_MODE_SSTV &&
+                                  !ui_mode_has_left_pane(m));
 
     /* ⭐ FREQ STAYS LIVE ON THE WSPR PAGE, and nothing else does (operator,
      * 2026-09-08: "from the top bar i should not be able to activate any of the
@@ -11562,7 +11625,7 @@ static void top_bar_apply_mode(void)
      * y=200 where the Freq zone lands, and swallowing taps meant for those is
      * why these zones are dropped from hit-testing there at all. WSPR's list
      * starts lower and has nothing underneath. */
-    const bool freq_live = (m == UI_MODE_WSPR) && !owned;
+    const bool freq_live = m == UI_MODE_WSPR && !owned;
 
     /* ⛔ AND MODE IS DEAD ON THE CW PAGE, which is the same rule running the
      * other way. The CW page is a tuning page, so the line above keeps all
@@ -11594,6 +11657,8 @@ static void top_bar_apply_mode(void)
         bool live = !inert || (i == TOPBAR_ZONE_FREQ && freq_live);
         if (i == TOPBAR_ZONE_MODE && mode_dead) live = false;
         if (i == TOPBAR_ZONE_BW && bw_dead) live = false;
+        const bool hide_zoom = i == TOPBAR_ZONE_ZOOM && m == UI_MODE_SSTV;
+        if (hide_zoom) live = false;
 
         /* The LABELS are clickable in their own right, with 90-110 px click
          * halos (ext_click_area, so they are hittable on glass) that between
@@ -11602,7 +11667,8 @@ static void top_bar_apply_mode(void)
          * and with a mouse the pointer went green right across a bar where
          * nothing was available (operator, v1.8.0). */
         if (labels[i]) {
-            lv_obj_set_style_text_opa(labels[i], live ? LV_OPA_COVER : LV_OPA_30, 0);
+            lv_obj_set_style_text_opa(labels[i], hide_zoom ? LV_OPA_TRANSP :
+                                      (live ? LV_OPA_COVER : LV_OPA_30), 0);
             if (live) lv_obj_add_flag(labels[i], LV_OBJ_FLAG_CLICKABLE);
             else      lv_obj_clear_flag(labels[i], LV_OBJ_FLAG_CLICKABLE);
         }
@@ -12205,7 +12271,7 @@ static inline int db_to_y(float db)
 #define FLAT_RANGE_DB         30.0f
 static float *s_flat_smooth = NULL;
 static float *s_flat_floor  = NULL;
-static bool   s_flat_ready  = false;
+static bool   s_flat_reset_requested = true;
 static bool   s_flat_mode   = true;  /* TODO: drawer toggle + NVS */
 
 // Pick round gridline values inside the current dB range, highest first (index 0
@@ -13187,7 +13253,7 @@ void ui_push_spectrum(const float *bins, int n_bins)
         dsp_set_zoom(s_zoom_factor, s_pan_offset_bins,
                      ui_get_if_bin_shift(DSP_FFT_SIZE));
         wf_clear_all();
-        render_waterfall_floor_reset();
+        ui_flat_mode_reset();
         ESP_LOGI(TAG, "KX3 I/Q mapping changed: waterfall reset (rev %lu, IF %d Hz)",
                  (unsigned long)if_mapping_now, ui_get_if_offset_hz());
     }
@@ -13527,6 +13593,20 @@ void ui_push_spectrum(const float *bins, int n_bins)
         center_bin = ((ui_get_if_bin_shift(N) + s_pan_offset_bins) % N + N) % N;
     }
 
+#if KX3_PORT_RECEIVE_ONLY
+    /* A different zoom FFT or viewport gives the bins new meanings. */
+    static uint8_t floor_view;
+    static float floor_zoom;
+    static bool floor_zoom_fft;
+    uint8_t view = ui_view_seq8();
+    if (view != floor_view || floor_zoom != s_zoom_factor ||
+        floor_zoom_fft != (zoom_spec != NULL)) {
+        floor_view = view;
+        floor_zoom = s_zoom_factor;
+        floor_zoom_fft = zoom_spec != NULL;
+        ui_flat_mode_reset();
+    }
+#endif
     /* Phase 5.12: per-bin floor + smooth update, once per frame */
     if (s_flat_mode) {
         if (!s_flat_smooth) {
@@ -13535,12 +13615,13 @@ void ui_push_spectrum(const float *bins, int n_bins)
             if (!s_flat_smooth || !s_flat_floor) s_flat_mode = false;
         }
         if (s_flat_mode) {
-            if (!s_flat_ready) {
+            /* Only this display-locked draw owns the arrays. A request during
+             * seeding remains queued for the next good frame. */
+            if (__atomic_exchange_n(&s_flat_reset_requested, false, __ATOMIC_RELAXED)) {
                 float sum = 0.0f;
                 for (int b = 0; b < n_bins; b++) { s_flat_smooth[b] = use_bins[b]; sum += use_bins[b]; }
                 float avg = sum / (float)n_bins;
                 for (int b = 0; b < n_bins; b++) s_flat_floor[b] = avg;
-                s_flat_ready = true;
             } else {
                 for (int b = 0; b < n_bins; b++) {
                     s_flat_smooth[b] += FLAT_SMOOTH_ALPHA * (use_bins[b] - s_flat_smooth[b]);
@@ -16307,7 +16388,7 @@ static void bottom_edge_swipe_cb(lv_event_t *e)
             else radio_tune_error(err);
         } else if (be_decided == 1 && s_bottom_edge_swipe_start_y >= 0 &&
                    s_bottom_edge_swipe_start_y - (int)p.y >= EDGE_SWIPE_MIN_DY &&
-                   ui_mode_get() != UI_MODE_WSPR) {
+                   ui_mode_get() != UI_MODE_WSPR && ui_mode_get() != UI_MODE_SSTV) {
             /* Memory channels recall a frequency AND a mode, which on the WSPR
              * page would silently take the radio off its WSPR dial mid-cycle -
              * and the capture would be half one band and half another. The
@@ -20101,23 +20182,8 @@ static void drawer_build(void)
         lv_obj_align(s_slider_wf_contrast, LV_ALIGN_TOP_LEFT, 0, 144);
         lv_obj_add_event_cb(s_slider_wf_contrast, drawer_slider_wf_contrast_cb, LV_EVENT_VALUE_CHANGED, NULL);
 
-        // The "Adaptive floor" slider USED TO BE HERE and was removed in v1.8.3.
-        // It could not change anything: audio.c re-seeds the per-bin floor ~17
-        // times a second, so floor_arr[bin] and floor_global are always equal and
-        // the blend has nothing to blend (TODO #114). It was already dropped from
-        // the web settings form for that reason; Samuel W7STF then asked why the
-        // waterfall has so many handles, which is the argument for taking it off
-        // the Tab5 too - a control that invites tuning something that is not
-        // running is worse than a missing one.
-        //
-        // The SETTING is deliberately still alive: stored in NVS, carried in the
-        // config export, and still accepted by /api/settings. So this block comes
-        // straight back the day the floor tracker does. Do not delete
-        // settings_set_wf_floor_blend() or render_waterfall_set_floor_blend() -
-        // main.c applies the stored value at boot and webserver.c still sets it.
-        //
-        // Everything below moved UP 80 px with it, and the section height and the
-        // `y +=` at the end of the block moved with them (they must always).
+        // Keep the upstream layout without an adaptive floor slider. KX3
+        // still applies the saved blend from NVS or /api/settings.
 
         // FFT window
         lv_obj_t *win_lbl = lv_label_create(sec);
@@ -21208,14 +21274,14 @@ bool ui_get_flat_mode(void)
 // (re)start, so a stale floor from before a QMX power cycle doesn't linger.
 void ui_flat_mode_reset(void)
 {
-    s_flat_ready = false;
+    __atomic_store_n(&s_flat_reset_requested, true, __ATOMIC_RELAXED);
     render_waterfall_floor_reset();
 }
 
 void ui_set_flat_mode(bool on)
 {
     s_flat_mode  = on;
-    s_flat_ready = false;  /* re-seed floor on next draw */
+    __atomic_store_n(&s_flat_reset_requested, true, __ATOMIC_RELAXED);
     if (s_switch_flat) {
         if (on) lv_obj_add_state(s_switch_flat, LV_STATE_CHECKED);
         else    lv_obj_remove_state(s_switch_flat, LV_STATE_CHECKED);
@@ -22906,6 +22972,13 @@ void ui_apply_saved_mode_view(void)
 {
     ESP_LOGI(TAG, "restore: last_ui_mode from NVS = %u", (unsigned)s_saved_ui_mode);
     if (restore_declined("the view")) return;
+#if KX3_PORT_RECEIVE_ONLY
+    if (sstv_mic_active() || s_saved_ui_mode == UI_MODE_SSTV) {
+        // The SSTV receiver waits for a fresh CAT dial before choosing the mode.
+        ui_set_base_mode(UI_MODE_SSTV, false);
+        return;
+    }
+#endif
 
     /* CW page restore. Merged from feat/cw-page 2026-09-10 and SPLIT to match
      * the two halves this function became upstream: the panadapter widgets are
@@ -23111,7 +23184,7 @@ static void show_panadapter_widgets_instant(void)
  * not made. (Operator, 2026-08-28.) */
 static void apply_edge_grips_for_mode(ui_mode_t m)
 {
-    const bool wspr = (m == UI_MODE_WSPR);
+    const bool wspr = (m == UI_MODE_WSPR || m == UI_MODE_SSTV);
     if (s_burger_btn) {
         lv_obj_clear_flag(s_burger_btn, LV_OBJ_FLAG_HIDDEN);
         lv_obj_move_foreground(s_burger_btn);
@@ -23131,6 +23204,7 @@ static const char *mode_name(ui_mode_t m)
 {
     return m == UI_MODE_FT8  ? "FT8"
          : m == UI_MODE_WSPR ? "WSPR"
+         : m == UI_MODE_SSTV ? "SSTV"
          : m == UI_MODE_CW   ? "CW"
          : m == UI_MODE_RTTY ? "RTTY"
                              : "Panadapter";
@@ -23139,11 +23213,19 @@ static const char *mode_name(ui_mode_t m)
 static void ui_set_base_mode(ui_mode_t next, bool animate)
 {
     ui_mode_t cur = ui_mode_get();
+    left_drawer_dismiss();
     if (next == cur) return;
+#if KX3_PORT_RECEIVE_ONLY
+    if (sstv_mic_active() && cur == UI_MODE_SSTV && sstv_view_visible()) {
+        ui_toast("Use Return to KX3 to end the mic test");
+        return;
+    }
+#endif
     // CW transitions are instant: the CW page shares the panadapter's live
     // widgets as its backdrop, so there is nothing meaningful to slide. The
     // animated path below stays exactly as it was for the P<->FT8 pair.
     if (ui_mode_has_left_pane(cur) || ui_mode_has_left_pane(next)) animate = false;
+    if (cur == UI_MODE_SSTV || next == UI_MODE_SSTV) animate = false;
     /* ⛔ CHOOSING THE PAGE IS WHAT ENABLES IT. wspr_en began life as a master
      * unlock for a page that was not finished (default off, plus the hidden
      * unlock in ota_modal.c). Once WSPR has a button in the left drawer and a
@@ -23181,7 +23263,7 @@ static void ui_set_base_mode(ui_mode_t next, bool animate)
              mode_name(cur), mode_name(next), animate ? "" : " (instant)");
     ui_mode_set(next);
     s_user_chose_mode = true;
-    settings_set_last_ui_mode((uint8_t)next);
+    if (!sstv_mic_active()) settings_set_last_ui_mode((uint8_t)next);
     /* Both overlay pages dim the panadapter's top-bar controls; only FT8 wants
      * the drawer's FT8 sections. */
     top_bar_apply_mode();
@@ -23197,6 +23279,14 @@ static void ui_set_base_mode(ui_mode_t next, bool animate)
      * is a trap - leaving WSPR would have run the Panadapter branch and saved
      * the WSPR page's state into s_ft8_snapshot, corrupting where FT8 resumes.
      * Doing it by the mode we are actually leaving cannot make that mistake. */
+#if KX3_PORT_RECEIVE_ONLY
+    if (cur == UI_MODE_SSTV) {
+        s_topbar_stale=true; // Restore the ordinary DiGi label even if MD did not change.
+        mode_popup_close();
+        if (!s_freq_picker_cb) freq_popup_close();
+        sstv_view_hide();
+    } else
+#endif
     if (cur == UI_MODE_CW) {
         ui_save_snapshot(&s_cw_snapshot);
         /* The CW page is always mode CW - never let a drifted radio mode be
@@ -23248,6 +23338,28 @@ static void ui_set_base_mode(ui_mode_t next, bool animate)
 
     lv_obj_t *ft8 = ft8_screen_view_get_container();
 
+#if KX3_PORT_RECEIVE_ONLY
+    if (next == UI_MODE_SSTV) {
+        s_last_dial_sstv=true;
+        s_wheel_dirty=false;
+        band_popup_close();
+        mode_popup_close();
+        if (!s_freq_picker_cb) freq_popup_close();
+        hide_panadapter_widgets_instant();
+        if (ft8) { ft8_screen_view_hide(); lv_obj_set_x(ft8, 0); }
+        spots_lane_set_visible(false);
+        if (!sstv_view_show()) {
+            ui_set_base_mode(UI_MODE_PANADAPTER, false);
+            ui_toast("Insufficient memory for SSTV");
+            return;
+        }
+        apply_edge_grips_for_mode(next);
+        if (s_left_edge_strip) lv_obj_move_foreground(s_left_edge_strip);
+        if (s_left_edge_grip) lv_obj_move_foreground(s_left_edge_grip);
+        if (s_right_edge_strip) lv_obj_move_foreground(s_right_edge_strip);
+        return;
+    }
+#endif
     if (next == UI_MODE_WSPR) {
         /* Instant, not animated. At ~13 fps a 220 ms slide is three frames -
          * two discrete snapshots, which reads as a flicker rather than motion.
@@ -23535,7 +23647,7 @@ static void ui_set_base_mode(ui_mode_t next, bool animate)
          * Only when arriving from an overlay page - an ordinary tune or zoom
          * has its own clear rules in wf_track_viewport(), and this must not
          * add a fourth clear site to that set. */
-        if (cur == UI_MODE_WSPR || cur == UI_MODE_FT8) {
+        if (cur == UI_MODE_WSPR || cur == UI_MODE_FT8 || cur == UI_MODE_SSTV) {
             ESP_LOGW(TAG, "wf clear: entering Panadapter from %s", mode_name(cur));
             wf_clear_all();
         }
@@ -23669,6 +23781,18 @@ static void left_drawer_anim_x_cb(void *obj, int32_t v)
     lv_obj_set_x((lv_obj_t *)obj, v);
 }
 
+// A web request can arrive while the physical page picker is open or moving.
+// Remove both layers before creating a new page between the two status bars.
+static void left_drawer_dismiss(void)
+{
+    if (!s_left_drawer) return;
+    lv_anim_delete(s_left_drawer, left_drawer_anim_x_cb);
+    lv_obj_add_flag(s_left_drawer_scrim, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_left_drawer, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_x(s_left_drawer, -s_ld_w);
+    s_left_drawer_open = false;
+}
+
 /* One callback for every button; the destination rides in user_data.
  * ui_mode_t in the low bits, the FT8 sub-mode in the high bits, so there is
  * one handler and no per-button copies to drift apart. */
@@ -23679,8 +23803,6 @@ static void left_drawer_btn_cb(lv_event_t *e)
     uintptr_t dest = (uintptr_t)lv_event_get_user_data(e);
     ui_mode_t m    = (ui_mode_t)(dest & 0xFF);
     int       sub  = (int)(dest >> 8);
-
-    left_drawer_close();
 
     /* Raise the page first, then ask for the sub-mode - the same order
      * set_screen uses in webserver.c, and for the same reason: the preset
@@ -23738,7 +23860,7 @@ static lv_obj_t *left_drawer_add_btn(lv_obj_t *parent, int y, const char *txt,
 /* Door order is the operator's: MODE: RTTY directly under MODE: CW
  * (2026-11-12). Named indices, so the CW gate in left_drawer_layout() and the
  * build below cannot drift apart when a door moves. */
-enum { LD_I_PAN, LD_I_CW, LD_I_RTTY, LD_I_FT8, LD_I_FT4, LD_I_JS8, LD_I_WSPR, LD_N };
+enum { LD_I_PAN, LD_I_CW, LD_I_RTTY, LD_I_FT8, LD_I_FT4, LD_I_JS8, LD_I_WSPR, LD_I_SSTV, LD_N };
 static const char *LD_LABELS[LD_N] = {
     [LD_I_PAN]  = "PANADAPTER",
     [LD_I_CW]   = "MODE: CW",
@@ -23747,6 +23869,7 @@ static const char *LD_LABELS[LD_N] = {
     [LD_I_FT4]  = "MODE: FT4",
     [LD_I_JS8]  = "MODE: JS8",
     [LD_I_WSPR] = "MODE: WSPR",
+    [LD_I_SSTV] = "MODE: SSTV",
 };
 
 /* The buttons in LD_LABELS order, so the layout pass below can reach them.
@@ -23775,6 +23898,7 @@ static void left_drawer_layout(void)
         /* LD_I_CW is MODE: CW - gated (default ON since v1.24.0). Everything else is a
          * finished page and always has a door. */
         show[i] = (i == LD_I_CW) ? settings_get_cw_page_en() : true;
+        if (i == LD_I_SSTV) show[i] = KX3_PORT_RECEIVE_ONLY;
         if (show[i]) n_show++;
     }
 
@@ -23897,6 +24021,10 @@ static void left_drawer_build(void)
     /* _TEXT for the same reason CW uses it - see the constants. */
     s_ld_btn[LD_I_WSPR] = left_drawer_add_btn(s_left_drawer, y, LD_LABELS[LD_I_WSPR], UI_COLOR_MODE_WSPR_TEXT,
                         LD_DEST(UI_MODE_WSPR, 0xFF));
+#if KX3_PORT_RECEIVE_ONLY
+    s_ld_btn[LD_I_SSTV] = left_drawer_add_btn(s_left_drawer, y, LD_LABELS[LD_I_SSTV],
+                        0x54DFC8, LD_DEST(UI_MODE_SSTV, 0xFF));
+#endif
     left_drawer_layout();
 }
 
@@ -23908,6 +24036,8 @@ static void left_drawer_open(void)
      * closed over /api/cmd while this drawer already exists. */
     left_drawer_layout();
 
+    lv_anim_delete(s_left_drawer, left_drawer_anim_x_cb);
+    lv_obj_clear_flag(s_left_drawer, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(s_left_drawer_scrim, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(s_left_drawer_scrim);
     lv_obj_move_foreground(s_left_drawer);

@@ -15,6 +15,7 @@
 
 #include "psk_rx.h"
 #include "net/net_quiet.h"
+#include "util/kx3_tx_quiet.h"
 #include "audio/rx_audio.h"
 #include "net/bg_feed_gate.h"
 #include "storage/settings.h"
@@ -462,6 +463,11 @@ static void psk_rx_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(500));
             if (s_refresh_req) break;
         }
+        // Keep an explicit refresh pending until we can start the fetch.
+        while (kx3_tx_defer_background()) {
+            s_hold = "FT8 transmission";
+            vTaskDelay(pdMS_TO_TICKS(500));
+        }
         bool asked = s_refresh_req;
         s_refresh_req = false;
 
@@ -477,7 +483,7 @@ static void psk_rx_task(void *arg)
         // Also not while RX audio is on (2026-09-20) - the single largest
         // periodic allocation on the device is exactly what audio needs the
         // room back from.
-        if (net_quiet_active())        { s_hold = "a firmware update is running"; continue; }
+        if (net_quiet_ota_active())    { s_hold = "a firmware update is running"; continue; }
         if (bg_feed_gate_active())     { s_hold = "a full-screen page is open on the Tab5"; continue; }
         if (rx_audio_holds_off_feeds()) { s_hold = "RX audio is on (Tab5 speaker or web audio)"; continue; }
         s_hold = NULL;

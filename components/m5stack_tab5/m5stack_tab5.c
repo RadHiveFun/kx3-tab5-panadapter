@@ -698,7 +698,7 @@ void bsp_reset_tp()
 #define GPIO_SDMMC_D3  (GPIO_NUM_42)  // CS (was SDIO D3)
 
 #define BSP_SD_SPI_HOST SPI2_HOST  // dedicated SPI bus -- not shared with anything else on this board
-#define BSP_SD_SPI_FREQ_KHZ 10000  // 10 MHz (default is 20); see max_freq_khz note in bsp_sdcard_init
+#define BSP_SD_SPI_FREQ_KHZ 4000  // TF card only. Wi-Fi uses the separate SDIO controller.
 
 static sdmmc_card_t* card;
 
@@ -751,7 +751,7 @@ esp_err_t bsp_sdcard_init(char* mount_point, size_t max_files)
     // integrity (trace length, weak pull-ups, or a marginal card) rather than a
     // software fault. The background mirror writes are small and infrequent, so
     // clock rate is worth nothing here and reliability is worth everything.
-    // Drop to 4000 if 0x108 is still seen.
+    // KX3 dev.17 still saw invalid responses (0x108) at 10 MHz during SSTV.
     host.max_freq_khz = BSP_SD_SPI_FREQ_KHZ;
 
     sd_pwr_ctrl_ldo_config_t ldo_config = {

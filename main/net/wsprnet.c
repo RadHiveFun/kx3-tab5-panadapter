@@ -53,6 +53,7 @@
 #include "storage/settings.h"
 #include "util/psram_task.h"
 #include "net/net_quiet.h"
+#include "util/kx3_tx_quiet.h"
 
 static const char *TAG = "wsprnet";
 
@@ -246,6 +247,7 @@ static void wsprnet_task(void *arg)
     (void)arg;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(PERIOD_MS));
+        while (kx3_tx_defer_background()) vTaskDelay(pdMS_TO_TICKS(500));
 
         if (!s_work_mtx ||
             xSemaphoreTake(s_work_mtx, pdMS_TO_TICKS(5000)) != pdTRUE) continue;
@@ -273,6 +275,7 @@ static void wsprnet_task(void *arg)
                 /* Oldest first, so a truncated batch leaves the NEWEST for
                  * next time rather than stranding the oldest forever. */
                 for (int i = n - 1; i >= 0; i--) {
+                    if (net_quiet_active()) break;   // unsent spots stay pending
                     if (build_query(s_work.q, sizeof(s_work.q),
                                     &s_work.sp[i], &s_work.cfg) <= 0) continue;
                     if (!post_one(s_work.q)) break;   /* stop on first failure */

@@ -1,4 +1,5 @@
 #include "diag_log.h"
+#include "util/kx3_tx_quiet.h"
 #include "esp_attr.h"   // EXT_RAM_BSS_ATTR
 
 #include <string.h>
@@ -415,8 +416,15 @@ static void diag_persist_task(void *arg)
     int  fail_streak = 0;
 
     for (;;) {
+        // Logging continues into the RAM ring. Keep the flash guard
+        // available for QSO writes while the FT8 stream is sensitive.
+        while (kx3_tx_defer_background()) vTaskDelay(pdMS_TO_TICKS(250));
         bool wrote = false;
         spiffs_guard_take();
+        if (kx3_tx_defer_background()) {
+            spiffs_guard_give();
+            continue;
+        }
         // diag_log_persist_drop() (QSO log rotation at the wall) may have
         // closed the file; reopen it, or wait for the next tick.
         if (!s_pf) {
@@ -425,7 +433,7 @@ static void diag_persist_task(void *arg)
             s_pbytes = (p3 > 0) ? (size_t)p3 : 0;
             if (!s_pf) { spiffs_guard_give(); vTaskDelay(pdMS_TO_TICKS(DIAG_FLASH_FLUSH_MS)); continue; }
         }
-        for (;;) {
+        while (!kx3_tx_defer_background()) {
             uint64_t next = s_flash_cursor;
             size_t got = diag_log_read_from(s_flash_cursor, buf, sizeof(buf), &next);
             if (got == 0) break;
@@ -600,7 +608,7 @@ static void diag_persist_task(void *arg)
             }
         }
         spiffs_guard_give();
-        vTaskDelay(pdMS_TO_TICKS(DIAG_FLASH_FLUSH_MS));
+        if (!kx3_tx_defer_background()) vTaskDelay(pdMS_TO_TICKS(DIAG_FLASH_FLUSH_MS));
     }
 }
 

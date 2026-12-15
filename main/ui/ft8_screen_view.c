@@ -43,6 +43,9 @@
 #include "ft8_status.h"
 #include "ft8_test.h"   // ft8_op_mode_set() - FT8/FT4 sub-mode flag
 #include "kx3_port.h"
+#if KX3_PORT_RECEIVE_ONLY
+#include "util/kx3_tx_quiet.h"
+#endif
 #include "ft8_greylist.h"
 #include "js8_page.h"
 #include "js8_chat.h"
@@ -1611,6 +1614,10 @@ static void t_refresh_cb(lv_timer_t *t)
 {
     (void)t;
     if (!s_refresh_pending) return;
+#if KX3_PORT_RECEIVE_ONLY
+    // Preserve the pending rebuild so changes coalesce into one pass after TX.
+    if (kx3_tx_quiet_active()) return;
+#endif
     // Don't reorder/reposition rows while the user is drag-selecting one —
     // the row under their finger must stay put until they lift.
     if (s_in_selection_mode) return;
@@ -1631,6 +1638,17 @@ static void t_slotbar_cb(lv_timer_t *t)
     (void)t;
     if (!s_bar_slot) return;
     if (!s_container || lv_obj_has_flag(s_container, LV_OBJ_FLAG_HIDDEN)) return;
+#if KX3_PORT_RECEIVE_ONLY
+    // Show TX red immediately, then redraw at 2 Hz. Resume at the first RX tick.
+    static int64_t next_tx_bar_us;
+    if (kx3_tx_quiet_active()) {
+        int64_t now_us = esp_timer_get_time();
+        if (now_us < next_tx_bar_us) return;
+        next_tx_bar_us = now_us + 500000;
+    } else {
+        next_tx_bar_us = 0;
+    }
+#endif
     struct timeval tv;
     gettimeofday(&tv, NULL);
     int period_ms = ft8_op_mode_slot_ms();
@@ -2693,6 +2711,15 @@ static void t_clock_cb(lv_timer_t *t)
         // The bar's value AND colour are owned by t_slotbar_cb (fast tick) so
         // it glides smoothly and can show TX-red without this 1 Hz tick fighting it.
     }
+    // Paint the current station and tone once on TX entry. Keep the clock,
+    // web actions, live TX state and abort controls on their normal cadence.
+    bool refresh_rx = true;
+#if KX3_PORT_RECEIVE_ONLY
+    static bool was_quiet;
+    const bool quiet = kx3_tx_quiet_active();
+    refresh_rx = !quiet || !was_quiet;
+    was_quiet = quiet;
+#endif
     /* #302: the SAME grouped form as the top bar and the preset list.
        This used to print "14.074 MHz", where the dot is a decimal point
        and so is correct in either convention - which meant it did not
@@ -2700,13 +2727,13 @@ static void t_clock_cb(lv_timer_t *t)
        top bar that had. Consistency across the screen is the point of
        the setting, so it follows the style like everything else.
        Every 1 Hz, which also counts down the band-hop line. */
-    preset_button_paint(cat_get_frequency());
+    if (refresh_rx) preset_button_paint(cat_get_frequency());
 
     // ADIF-log/Pileup dual-purpose button: swap label + colour to make an
     // active pileup impossible to miss. adif_or_pileup_btn_cb() re-checks the
     // count itself at tap time, so this is purely cosmetic - it can never
     // cause a tap to open the wrong modal.
-    if (s_btn_adif) {
+    if (refresh_rx && s_btn_adif) {
         static bool s_was_pileup = false;
         bool has_pileup = ft8_pileup_count() > 0;
         lv_obj_t *lbl = lv_obj_get_child(s_btn_adif, 0);
@@ -2729,7 +2756,7 @@ static void t_clock_cb(lv_timer_t *t)
     // Hold shows as an amber border (the picker's own "your tone" colour): with
     // hold on the number is a promise, with it off it's a starting point, and
     // that difference is worth seeing without opening the picker.
-    if (s_btn_tx_tone && s_lbl_tx_tone) {
+    if (refresh_rx && s_btn_tx_tone && s_lbl_tx_tone) {
         int tone = ft8_qso_get_tx_tone_hz();
         if (tone <= 0) tone = ft8_tx_get_tone_hz();
         if (tone <= 0) tone = ft8_tx_get_tone_pref_hz();
@@ -2744,7 +2771,7 @@ static void t_clock_cb(lv_timer_t *t)
     // from, so the strip and the button can never show different pictures.
     // Reached only when the FT8 view is visible (guard at the top of this
     // callback), so the panadapter never pays for the occupancy snapshot.
-    mini_paint();
+    if (refresh_rx) mini_paint();
 
     // Status / TX / QSO indicator — always visible.
     // Priority: ACTIVE (red) > ARMED (amber) > QSO state (cyan) > ft8_status (dim white).

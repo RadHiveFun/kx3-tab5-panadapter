@@ -6,6 +6,7 @@
     {"title": "FT8, FT4, JS8 and WSPR", "path": "kx3/digital.md", "level": 0},
     {"title": "CW receive and sending", "path": "kx3/cw.md", "level": 0},
     {"title": "RTTY", "path": "kx3/rtty.md", "level": 0},
+    {"title": "SSTV receive", "path": "kx3/sstv.md", "level": 0},
     {"title": "Browser, network and time", "path": "kx3/network.md", "level": 0},
     {"title": "Logs and microSD", "path": "kx3/logging.md", "level": 0},
     {"title": "Troubleshooting", "path": "kx3/troubleshooting.md", "level": 0}

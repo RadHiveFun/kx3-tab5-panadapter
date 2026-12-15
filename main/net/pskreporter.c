@@ -22,6 +22,7 @@
 #include "storage/settings.h"
 #include "wifi/wifi.h"
 #include "util/psram_task.h"
+#include "util/kx3_tx_quiet.h"
 
 #include <string.h>
 #include <time.h>
@@ -294,6 +295,8 @@ static void psk_task(void *arg)
     while (1) {
         // Randomized 5-min cadence anchored to task start, per the spec.
         vTaskDelay(pdMS_TO_TICKS((SEND_PERIOD_S + (esp_random() % SEND_JITTER_S)) * 1000));
+        // Leave the entire batch queued until USB audio has drained.
+        while (kx3_tx_defer_background()) vTaskDelay(pdMS_TO_TICKS(500));
 
         qmx_settings_t s;
         settings_load_all(&s);

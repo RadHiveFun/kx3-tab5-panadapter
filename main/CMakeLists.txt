@@ -1,6 +1,13 @@
 idf_component_register(
     SRCS
         "main.c"
+        "sstv/decoder.c"
+        "sstv/album.c"
+        "sstv/pictures.c"
+        "sstv/channels.c"
+        "sstv/microphone.c"
+        "sstv/receiver.c"
+        "ui/sstv_view.c"
         "cw_decode.c"
         "rtty_baudot.c"
         "rtty_demod.c"

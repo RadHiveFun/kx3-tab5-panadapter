@@ -64,6 +64,7 @@ typedef enum {
     HELP_KX3_CW,
     HELP_KX3_JS8,
     HELP_KX3_RTTY,
+    HELP_KX3_SSTV,
 
     HELP_TOPIC_COUNT
 } help_topic_t;

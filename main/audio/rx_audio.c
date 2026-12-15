@@ -183,7 +183,7 @@ static rxaud_mode_t mode_from_cat_str(const char *m)
  * that knows the list. */
 /* From rx_audio.h, so the harness measures the SAME factors the firmware
  * runs. The local names are kept because the whole file reads them. */
-#define RX_DECIM_D_NARROW RX_AUDIO_DECIM_D_NARROW  // CW, CW-R, USB, LSB - keeps the 78 Hz transition
+#define RX_DECIM_D_NARROW RX_AUDIO_DECIM_D_NARROW  // CW and narrow sidebands
 /* AM - 10800 Hz stage-1 cutoff, a 24 kHz internal rate. ✅ WAS 4, RAISED TO
  * 2 ON 2026-10-15 so the width list can reach 10.0 kHz (the HF legal maximum
  * for amateur AM) and 20.0 kHz (a shortwave broadcaster's full audio). The
@@ -191,11 +191,10 @@ static rxaud_mode_t mode_from_cat_str(const char *m)
  * -0.62 dB at 10000, -3.07 dB at 10500 (test/am_demod_harness.c). D=4 carried
  * neither: it is already -2.40 dB at 5000.
  *
- * ⛔ THIS IS WHY D IS PER-MODE. CW and SSB must stay at 8 - D=4 everywhere
+ * CW must stay at 8 - D=4 everywhere
  * brought back the 2026-09-04 CW bleed-through, because the stage-1 transition
  * widens from 78 Hz to 155 Hz and a 50 Hz CW filter cares enormously. At D=2
- * it would be wider still. AM pays the CPU for its own width and nothing
- * else does. */
+ * it would be wider still. */
 #define RX_DECIM_D_AM      RX_AUDIO_DECIM_D_AM        // AM up to 9.6 kHz RF
 #define RX_DECIM_D_AM_WIDE RX_AUDIO_DECIM_D_AM_WIDE   // measured, NOT selectable - see decim_for_mode()
 /* ⛔ THERE IS NO D_MIN, AND THE BUFFERS DO NOT NEED ONE. This used to define
@@ -210,17 +209,18 @@ static rxaud_mode_t mode_from_cat_str(const char *m)
  * set_decim_factor(), read everywhere else. */
 static int s_decim_d = RX_DECIM_D_NARROW;
 
-/* Which D a mode wants. The ONLY place the mapping lives.
- *
- * ⛔ IT TAKES THE WIDTH, because in AM the answer depends on it. D=2 costs
- * the whole of core 1's idle (see rx_audio.h) and buys bandwidth only the
- * two widest settings use, so an operator listening to a 6 kHz AM signal
- * pays nothing for the existence of the 20 kHz one.
- *
- * half_bw_hz is ignored outside AM - CW and SSB are always D=8, whatever
- * filter is in force. */
-static inline int decim_for_mode(rxaud_mode_t m, int half_bw_hz)
+/* Leave transition room below Nyquist after the final audible remix. */
+#define KX3_MONITOR_EDGE_HZ(d) (DSP_SAMPLE_RATE_HZ / (d) * 45 / 100)
+static inline int decim_for_mode(rxaud_mode_t m, int center_hz, int half_bw_hz)
 {
+#if KX3_PORT_RECEIVE_ONLY
+    if (m == RXAUD_MODE_SSB || m == RXAUD_MODE_SSB_L) {
+        int upper = abs(center_hz) + half_bw_hz;
+        return upper > KX3_MONITOR_EDGE_HZ(RX_DECIM_D_NARROW)
+                   ? RX_DECIM_D_AM : RX_DECIM_D_NARROW;
+    }
+#endif
+    (void)center_hz;
     if (m != RXAUD_MODE_AM) return RX_DECIM_D_NARROW;
     /* ⛔ ALWAYS D=4 NOW. This used to pick D=2 above
      * RX_AUDIO_AM_D4_MAX_HALF_BW_HZ, for the 10.0 and 20.0 kHz widths. Those
@@ -1302,7 +1302,7 @@ static void retune(int center_hz, int half_bw_hz, int if_offset_hz, rxaud_mode_t
 {
     /* D FIRST: everything below is computed against fs/D, so the factor has to
      * be in force before any of it is designed. */
-    set_decim_factor(decim_for_mode(mode, half_bw_hz));
+    set_decim_factor(decim_for_mode(mode, center_hz, half_bw_hz));
 
     float fs = (float)DSP_SAMPLE_RATE_HZ;
     float fs_dec = fs / (float)s_decim_d;   // NCO2/pre run on the decimated stream
@@ -1603,6 +1603,13 @@ static void filter_params_for_mode(rxaud_mode_t mode, int *center_hz, int *half_
         if (w == 0) w = SSB_DEF_WIDTH_HZ;
         int low  = SSB_LOW_HZ;
         int high = SSB_LOW_HZ + (int)w;
+#if KX3_PORT_RECEIVE_ONLY
+        /* Bound only the audible monitor. 6 kHz RF would otherwise reach
+         * 6200 Hz at the 12 kHz remix. D=2 exhausted core 1 on the Tab5.
+         * The spectrum, CAT bandwidth, I/Q stream and decoders stay full width. */
+        if (high > KX3_MONITOR_EDGE_HZ(RX_DECIM_D_AM))
+            high = KX3_MONITOR_EDGE_HZ(RX_DECIM_D_AM);
+#endif
         *center_hz = (low + high) / 2;
         *half_bw_hz = (high - low) / 2;
         // LSB is the mirror of USB about the dial: same width, negative
@@ -1967,7 +1974,7 @@ static void rx_audio_task(void *arg)
          * modes happen to use different widths, so it would work by luck and
          * break the first time they did not. Taken BEFORE retune(), because
          * retune() is what applies the new D. */
-        bool decim_changed = (decim_for_mode(mode, want_half_bw) != s_decim_d);
+        bool decim_changed = (decim_for_mode(mode, want_center, want_half_bw) != s_decim_d);
         static int cal_prev = INT32_MIN;
         bool cal_changed = (want_cal != cal_prev);
         if (mode != mode_prev || want_center != s_center_hz ||

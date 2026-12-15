@@ -5,6 +5,7 @@
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "kx3_port.h"
+#include "sstv/microphone.h"
 #include "ft8_test.h"
 #include "esp_heap_caps.h"
 #include "esp_timer.h"   // mem_ledger settling marks
@@ -241,6 +242,9 @@ void app_main(void)
     }
 
     settings_init();
+#if KX3_PORT_RECEIVE_ONLY
+    sstv_mic_boot();
+#endif
     // Unattended transmission must never be the state the device powers up in.
     // If auto-answer was left on at shutdown it used to be on at boot and would
     // start answering CQs within a cycle or two - before the operator had
@@ -524,7 +528,7 @@ void app_main(void)
      * Switching back needs a restart, which settings_set_rx_source() says
      * and every surface that offers the choice repeats.
      */
-    const bool rx_src_real = rx_source_is_real(settings_get_rx_source());
+    const bool rx_src_real = sstv_mic_active() || rx_source_is_real(settings_get_rx_source());
     if (!rx_src_real) {
         rx_audio_preopen();
         MEM_LEDGER("rx_audio_preopen (I2S)");
@@ -548,7 +552,7 @@ void app_main(void)
         usb_replug_watchdog_start();
     } else {
         ESP_LOGW(TAG, "RX source is %s - NO USB host, NO CAT, NO RX audio out",
-                 rx_source_str(settings_get_rx_source()));
+                 sstv_mic_active() ? "SSTV mic" : rx_source_str(settings_get_rx_source()));
     }
 
     ESP_ERROR_CHECK(audio_init());
@@ -558,6 +562,11 @@ void app_main(void)
      * producer. A failure here is logged and left: the board still boots,
      * with a dead spectrum and a log line saying why, which beats a crash
      * loop on a unit whose operator cannot see a console. */
+#if KX3_PORT_RECEIVE_ONLY
+    if (sstv_mic_active()) {
+        sstv_mic_open();
+    } else
+#endif
     if (rx_src_real && line_in_start() != ESP_OK)
         ESP_LOGE(TAG, "line input failed to start - no samples this session");
     iq_balance_set_enabled(cfg->iq_enabled);

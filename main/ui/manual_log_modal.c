@@ -73,6 +73,7 @@ static const char *radio_mode(void)
      * and "DiGi" is not an ADIF mode - LoTW rejects the record. The page says
      * what is being sent, so the log says RTTY. */
     if (ui_mode_get() == UI_MODE_RTTY) return "RTTY";
+    if (ui_mode_get() == UI_MODE_SSTV) return "SSTV";
     const char *m = cat_get_mode_str();
     return (m && m[0]) ? m : "";
 }

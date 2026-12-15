@@ -400,7 +400,7 @@ int wspr_tx_pick_tone_hz(void)
 static void run_burst(const wspr_tx_request_t *req)
 {
 #if KX3_PORT_WSPR_TX_ENABLED
-    s_abort_requested = false;
+    if (s_abort_requested) return;
     s_burst_sim = sim_active();
 
     if (s_burst_sim || req->armed_in_sim) {
@@ -440,7 +440,9 @@ static void run_burst(const wspr_tx_request_t *req)
                       " write=%" PRIu32 " watchdog=%" PRIu32,
                  pcm.frames_sent, pcm.total_frames, pcm.write_errors,
                  pcm.watchdog_errors);
-        if (!s_abort_requested)
+        if (pcm.rx_unconfirmed)
+            ui_toast_ms("KX3 RX unconfirmed - waiting for CAT recovery", 10000);
+        else if (!s_abort_requested)
             ui_toast_ms("WSPR transmission stopped: check KX3 CAT and USB audio.",
                         10000);
     }
@@ -848,7 +850,11 @@ static void wspr_tx_worker_task(void *arg)
     // Wait for the next even-minute boundary, checking for a disarm every
     // WSPR_TX_WAIT_POLL_MS so cancelling doesn't take up to 120 s to notice.
     for (;;) {
-        if (s_disarm_requested) {
+        if (s_disarm_requested
+#if KX3_PORT_WSPR_TX_ENABLED
+            || s_abort_requested
+#endif
+        ) {
             ESP_LOGI(TAG, "WSPR TX disarmed before the slot boundary");
             lock();
             s_state = WSPR_TX_IDLE;
@@ -901,6 +907,17 @@ static void wspr_tx_worker_task(void *arg)
     }
 
     lock();
+#if KX3_PORT_WSPR_TX_ENABLED
+    /* STOP/disarm may arrive during the final delay to the slot offset. */
+    if (s_disarm_requested || s_abort_requested) {
+        s_state = WSPR_TX_IDLE;
+        s_disarm_requested = false;
+        unlock();
+        release_mode_after_burst();
+        psram_task_park();
+        return;
+    }
+#endif
     s_state = WSPR_TX_ACTIVE;
     unlock();
 
@@ -1089,6 +1106,9 @@ bool wspr_tx_arm(const wspr_tx_request_t *req, char *out_err, size_t out_err_len
     }
     s_armed = *req;
     s_armed.armed_in_sim = sim_active();   /* checked in run_burst(), as ft8_tx.c */
+#if KX3_PORT_WSPR_TX_ENABLED
+    s_abort_requested = false;
+#endif
     s_state = WSPR_TX_ARMED;
     s_disarm_requested = false;
     unlock();

@@ -2,6 +2,7 @@
 
 #include "audio.h"
 #include "ft8/constants.h"
+#include "ft8_slot_gate.h"
 
 /* Explicit mapping: a newly added upstream mode must never silently transmit
  * FT8 audio. Encoding, slot timing and USB waveform must agree. */
@@ -19,17 +20,15 @@ static inline bool kx3_ftx_protocol(ftx_protocol_t protocol,
     }
 }
 
-/* A late JS8 arm must wait for the next slot instead of being consumed by
+/* A late arm must wait for the next slot instead of being consumed by
  * the executor's last-moment refusal. Submode changes can also leave the RX
  * loop briefly carrying a boundary from the previous protocol's grid. */
 static inline bool kx3_ftx_slot_fits(ftx_protocol_t protocol,
                                      int64_t slot_start_ms, int64_t now_ms)
 {
-    if (!ftx_protocol_is_js8(protocol)) return true;
     const int period_ms = ftx_protocol_slot_ms(protocol);
     if (slot_start_ms % period_ms != 0 || now_ms < slot_start_ms) return false;
     const int64_t nominal = slot_start_ms + ftx_protocol_start_delay_ms(protocol);
     const int64_t start = now_ms > nominal ? now_ms : nominal;
-    return start + FT8_NN * ftx_protocol_symbol_period_us(protocol) / 1000 + 500
-           <= slot_start_ms + period_ms;
+    return start - slot_start_ms <= ft8_gate_reply_window_ms(protocol);
 }

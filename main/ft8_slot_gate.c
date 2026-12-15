@@ -1,5 +1,8 @@
 /* See ft8_slot_gate.h for why this is portable and what it is guarding. */
 #include "ft8_slot_gate.h"
+#ifdef ESP_PLATFORM
+#include "kx3_port.h"
+#endif
 
 int ft8_gate_slot_ms(ftx_protocol_t protocol)
 {
@@ -17,6 +20,13 @@ int ft8_gate_burst_ms(ftx_protocol_t protocol)
 int ft8_gate_reply_window_ms(ftx_protocol_t protocol)
 {
     int w = ft8_gate_slot_ms(protocol) - ft8_gate_burst_ms(protocol) - FT8_GATE_MARGIN_MS;
+#if defined(KX3_PORT_FT8_TX_ENABLED) && KX3_PORT_FT8_TX_ENABLED
+    // The KX3 must confirm CAT, play and drain USB audio, then return to RX.
+    // A 12.64 s FT8 message took up to 13.63 s on the bench. Reserve
+    // 1.1 s for this same transport in FT8, FT4 and every JS8 speed,
+    // in addition to the common guard. Hold and launch use this window.
+    w -= 1100;
+#endif
     return w < 0 ? 0 : w;
 }
 

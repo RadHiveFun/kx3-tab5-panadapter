@@ -326,6 +326,14 @@ static int kx3_next_code(void *arg)
     return code;
 }
 
+static bool kx3_over_running(const volatile void *context)
+{
+    const volatile int64_t *started_us = context;
+    return kx3_page_active() && cat_kx3_tx_bench_active() &&
+           cat_kx3_rtty_dial_valid(s_dial) &&
+           esp_timer_get_time() - *started_us < RTTY_TX_MAX_S * 1000000LL;
+}
+
 static void kx3_over_task(void *unused)
 {
     (void)unused;
@@ -366,37 +374,68 @@ static void kx3_over_task(void *unused)
     portENTER_CRITICAL(&s_mux);
     s_st.centre_hz = (int)lroundf(kx3_rtty_audio_hz(s_mark_pitch, s_centre));
     portEXIT_CRITICAL(&s_mux);
-    while (!pcm.done && kx3_page_active()) {
-        if (esp_timer_get_time() - t0 >= RTTY_TX_MAX_S * 1000000LL) {
-            snprintf(err, sizeof err, "RTTY transmit time limit");
-            break;
+    const audio_tx_stream_t stream = { .running = kx3_over_running, .context = &t0 };
+    unsigned end_blocks = 0;
+    for (;;) {
+        if (!kx3_over_running(&t0)) goto interrupted;
+        if (blocks % 50 == 0) {
+            if (cat_kx3_rtty_heartbeat(s_dial) != ESP_OK) {
+                snprintf(err, sizeof err, "KX3 transmit state or frequency changed");
+                goto finish;
+            }
+            // STOP or the time limit may have arrived during the CAT check.
+            if (!kx3_over_running(&t0)) goto interrupted;
         }
-        if (!cat_kx3_rtty_dial_valid(s_dial) || !cat_kx3_tx_bench_active() ||
-            (blocks % 50 == 0 && cat_kx3_rtty_heartbeat(s_dial) != ESP_OK)) {
-            snprintf(err, sizeof err, "KX3 transmit state or frequency changed");
-            break;
+
+        int completed = -1;
+        size_t n = pcm.done ? 0 :
+            kx3_rtty_pcm_render(&pcm, kx3_next_code, &idle_max, block,
+                                KX3_RTTY_BLOCK, &completed);
+        if (pcm.done && !end_blocks) {
+            // The encoder already supplied the 200 ms MARK tail. It may
+            // finish on a partial block, or return zero on an exact edge.
+            unsigned data_blocks = blocks + (n != 0);
+            end_blocks = data_blocks + audio_tx_pad_blocks(data_blocks) + 4;
         }
-        int completed;
-        size_t n = kx3_rtty_pcm_render(&pcm, kx3_next_code, &idle_max, block,
-                                       KX3_RTTY_BLOCK, &completed);
-        if (n && audio_tx_write_frames(block, n, 50) != ESP_OK) {
-            snprintf(err, sizeof err, "USB playback interrupted");
-            break;
+        if (n < KX3_RTTY_BLOCK)
+            memset(block + 2 * n, 0, (KX3_RTTY_BLOCK - n) * 2 * sizeof(*block));
+
+        // Guard every transfer containing tones. Only the final full
+        // transfer of silence may start with an empty USB queue.
+        if (audio_tx_submits_transfer(blocks)) {
+            bool continuous = blocks >= 4 && (!end_blocks || blocks + 1 < end_blocks);
+            if (!audio_tx_usb_wait(&stream, continuous, false)) goto interrupted;
         }
+        if (!kx3_over_running(&t0) ||
+            audio_tx_write_frames(block, KX3_RTTY_BLOCK, 10) != ESP_OK) goto interrupted;
         if (completed >= 0) record_sent_code(&echo, completed, t0);
         ++blocks;
-        vTaskDelayUntil(&wake, pdMS_TO_TICKS(10));
+        if (blocks == end_blocks) {
+            if (!audio_tx_usb_wait(&stream, false, true)) goto interrupted;
+            goto finish;
+        }
+        if (s_stop) goto finish;
+        const unsigned gap = audio_tx_pacing_ms(blocks);
+        if (gap) vTaskDelayUntil(&wake, pdMS_TO_TICKS(gap));
     }
-    if (!pcm.done && !s_stop && !*err)
-        snprintf(err, sizeof err, "RTTY page or USB playback became unavailable");
+
+interrupted:
+    // STOP, a lost transfer or a failed radio check bypasses padding and drain.
+    if (!s_stop) {
+        const char *reason = "USB playback interrupted";
+        if (esp_timer_get_time() - t0 >= RTTY_TX_MAX_S * 1000000LL)
+            reason = "RTTY transmit time limit";
+        else if (!kx3_page_active())
+            reason = "RTTY page or USB playback became unavailable";
+        else if (!kx3_over_running(&t0))
+            reason = "KX3 transmit state or frequency changed";
+        snprintf(err, sizeof err, "%s", reason);
+    }
 finish:
     portENTER_CRITICAL(&s_mux);
     s_accepting = false;
     portEXIT_CRITICAL(&s_mux);
     if (keyed) {
-        memset(block, 0, sizeof block);
-        /* Finish with silence; STOP requests RX without waiting for a tail. */
-        audio_tx_write_frames(block, KX3_RTTY_BLOCK, 20);
         if (cat_kx3_tx_bench_end() != ESP_OK)
             snprintf(err, sizeof err, "KX3 RX confirmation pending");
     }

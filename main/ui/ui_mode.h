@@ -31,6 +31,7 @@ typedef enum {
     /* RTTY page (R006, branch qmx-panadapter-rtty): like CW, the panadapter
      * keeps running underneath and only the LVGL overlay differs. */
     UI_MODE_RTTY       = 4,
+    UI_MODE_SSTV       = 5,
 } ui_mode_t;
 
 /* Pages that put a CW_PANE_W pane on the left of a LIVE panadapter (CW, RTTY):

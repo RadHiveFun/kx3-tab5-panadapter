@@ -127,9 +127,43 @@ typedef struct {
     uint32_t frames_sent;
     uint32_t blocks_sent;
     uint32_t late_blocks;
+    uint32_t max_late_us;
+    uint32_t max_submit_gap_us;
+    uint32_t peak_pending;
+    uint32_t queue_empty;
     uint32_t write_errors;
     uint32_t watchdog_errors;
+    bool rx_unconfirmed;  /* Last burst finished without positive CAT RX readback. */
 } audio_tx_digital_stats_t;
+
+/* Regular FT8/FT4/JS8 and RTTY use 10 ms blocks at 48 kHz. The calling
+ * task owns playback and the context until the last transfer completes.
+ * Check its own STOP and radio guards outside the USB driver locks. */
+typedef struct {
+    bool (*running)(const volatile void *context);
+    const volatile void *context;
+    audio_tx_digital_stats_t *stats;  /* optional for interactive RTTY */
+} audio_tx_stream_t;
+
+bool audio_tx_usb_wait(const audio_tx_stream_t *stream, bool expect_audio, bool drain);
+
+static inline bool audio_tx_submits_transfer(unsigned blocks_sent)
+{
+    return blocks_sent % 4U == 3U;
+}
+
+static inline unsigned audio_tx_pad_blocks(unsigned blocks_sent)
+{
+    return (4U - blocks_sent % 4U) % 4U;
+}
+
+/* Submit the first 40 ms at +30 ms, prime two more immediately, then
+ * settle into the 10 ms cadence with the fourth transfer at +80 ms. */
+static inline unsigned audio_tx_pacing_ms(unsigned blocks_sent)
+{
+    if (blocks_sent >= 4 && blocks_sent < 12) return 0;
+    return blocks_sent == 12 ? 20 : 10;
+}
 
 /* Bench waveform retained for hardware diagnostics. It sends the fixed, valid
  * message "CQ K1ABC FN20" through the same canonical continuous-phase GFSK

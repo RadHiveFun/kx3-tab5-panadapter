@@ -1,4 +1,5 @@
 #include "cpu_stats.h"
+#include "util/kx3_tx_quiet.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -36,6 +37,7 @@ static void cpu_stats_task(void *arg)
 
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(CPU_STATS_PERIOD_MS));
+        while (kx3_tx_defer_background()) vTaskDelay(pdMS_TO_TICKS(500));
         // A single TCB field read per core (short critical section, no
         // walks). Run-time counters are esp_timer µs.
         uint32_t i0 = (uint32_t)ulTaskGetIdleRunTimeCounterForCore(0);

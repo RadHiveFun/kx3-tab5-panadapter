@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 set(IDF_TARGET esp32p4)
-set(PROJECT_VER "v2.3.0")
+set(PROJECT_VER "v2.3.1-dev.21")
 include("$ENV{IDF_PATH}/tools/cmake/project.cmake")
 if(NOT "$ENV{IDF_VERSION}" STREQUAL "5.5.5")
     message(FATAL_ERROR "Select ESP-IDF v5.5.5 for this Tab5 release.")

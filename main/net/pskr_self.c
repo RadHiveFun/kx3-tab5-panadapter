@@ -321,17 +321,13 @@ static void watchdog_task(void *arg)
     int  backoff_ms = 2000;
 
     for (;;) {
-        // Tears down an already-running session too, not just the initial
-        // wait before the loop - this is the standing MQTT client task
-        // (esp-mqtt's own xTaskCreate() has no PSRAM option), so it is
-        // exactly the feed RX audio needs the room back from (2026-09-20).
-        // rx_audio_holds_off_feeds(), not net_quiet: that flag is OTA-only
-        // again, see net_quiet.h's 2026-09-20 note - this is a direct check
-        // because this feed's standing task is heavy enough to matter on its own.
-        bool want = settings_get_spotmap_en() && !net_quiet_active() && !rx_audio_holds_off_feeds();
+        // OTA and RX audio need the memory back. During FT8, defer new
+        // connections and subscription changes but keep the live client.
+        bool want = settings_get_spotmap_en() && !net_quiet_ota_active() && !rx_audio_holds_off_feeds();
 
         if (want && !started) {
-            if (!staggered) { vTaskDelay(pdMS_TO_TICKS(8000)); staggered = true; }
+            if (!staggered) { vTaskDelay(pdMS_TO_TICKS(8000)); staggered = true; continue; }
+            if (net_quiet_active()) { vTaskDelay(pdMS_TO_TICKS(1000)); continue; }
             if (!client_create()) {
                 ESP_LOGW(TAG, "esp_mqtt_client_init failed - retrying in %d ms", backoff_ms);
                 vTaskDelay(pdMS_TO_TICKS(backoff_ms));
@@ -364,7 +360,7 @@ static void watchdog_task(void *arg)
 
         vTaskDelay(pdMS_TO_TICKS(5000));
 
-        if (!started || !s_connected) continue;
+        if (!started || !s_connected || net_quiet_active()) continue;
         char my_call[16];
         settings_get_my_callsign(my_call, sizeof(my_call));
         char call[16];

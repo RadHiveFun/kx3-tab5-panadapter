@@ -15,6 +15,9 @@
 #include <limits.h>        /* UINT_MAX, for the push-spacing min */
 #include "render_waterfall.h"
 #include "cat.h"            /* cat_radio_transmitting - T129 */
+#if KX3_PORT_RECEIVE_ONLY
+#include "util/kx3_tx_quiet.h"
+#endif
 #include <string.h>
 
 static const char *TAG = "render";
@@ -401,6 +404,7 @@ static void render_task(void *arg)
          * search. CW stays: that page shows the spectrum. */
         const ui_mode_t mode_now = ui_mode_get();
         bool pan_visible = (mode_now != UI_MODE_FT8) && (mode_now != UI_MODE_WSPR)
+                        && (mode_now != UI_MODE_SSTV)
                            && !ui_any_overlay_active() && !ui_get_server_mode()
                            && !ui_mode_holds_tx_spectrum(mode_now);
         bool have_spectrum = false;
@@ -500,6 +504,11 @@ static void render_task(void *arg)
             }
         }
 
+#if KX3_PORT_RECEIVE_ONLY
+        // The FT8 canvases are hidden and CAT polling is held during TX.
+        // Repainting the cached RX meter would only invalidate the header.
+        if (mode_now == UI_MODE_FT8 && kx3_tx_quiet_active()) continue;
+#endif
         // Phase 5.10D: sample S-meter at ~5 Hz from spectrum peak around VFO.
         // Runs in BOTH modes (dsp keeps publishing a spectrum every ~10 FFT
         // iterations while FT8 captures, and dsp_get_peak_dbm_around_vfo()

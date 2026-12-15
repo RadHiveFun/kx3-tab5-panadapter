@@ -50,17 +50,31 @@ Replace `PORT` with your Tab5 port. Reserve the factory command for a blank devi
 
 Firmware SHA-256: `679a0497f7ce0f280ddcc99f708a066e77737fda76e2f030018033fcc943abcc`.
 
+## Receive SSTV pictures
+
+The development build automatically detects **15 SSTV receive formats** including Robot 36 and 72, Martin M1 and M2, Scottie S1, S2 and DX, Wraase SC2-180, and PD50, PD90, PD120, PD160, PD180, PD240 and PD290.
+
+Open **MODE: SSTV**, then tap **SSTV frequencies** or **Band**. Start with 14.230 MHz on 20 m. When you open the page or choose a frequency, the Tab5 selects DATA A (USB, 4.0 kHz) at 10 MHz and above, or LSB below 10 MHz. Tap **Mode** to override the selection or save a favourite with its own mode. The Tab5 displays the picture from the next image header, even with Wi-Fi off, the speaker muted and no microSD card.
+
+Watch the live spectrum under the header for SSTV activity. It covers 6 kHz on each side of the dial and highlights the expected tone range for the selected sideband. With a mounted TF (microSD) card the Tab5 automatically saves complete pictures as full-resolution BMP files. Tap **Gallery** to browse them offline. In the browser, choose **Radio → Switch to SSTV** and use **Save PNG** with or without a card. See the [SSTV guide](docs/kx3-manual/kx3/sstv.md) for details.
+
+For a phone test, tap **Mic test** on the Tab5, then **Restart?**. Wait for **Internal mic** and play a complete Robot 36 picture through your phone speaker. Save the picture before returning to the KX3. The test lasts one boot and leaves the saved input unchanged.
+
 ## Build from source in VS Code
+
+The source builds **v2.3.1-dev.21**. During FT8, FT4, JS8 and RTTY transmissions the Tab5 queues extra USB audio and defers background work to reduce interruptions. If the audio queue runs dry during a message, the Tab5 requests a return to receive. The precompiled v2.3.0 download above is unchanged.
+
+If a TF card save fails, the Tab5 keeps up to four complete SSTV pictures in RAM and retries automatically while powered on. Wait for **Saved to TF card** before restarting.
 
 1. Open the folder containing this README and the top-level `CMakeLists.txt` using **File → Open Folder**.
 2. Install the recommended **ESP-IDF** extension by Espressif. Run **ESP-IDF: Open ESP-IDF Installation Manager** to install **v5.5.5** with the **ESP32-P4** tools, then **ESP-IDF: Select Current ESP-IDF Version** to select it. The build also uses Git, including when working from a ZIP.
 3. Run **ESP-IDF: Build Your Project** from the Command Palette. The first build downloads the pinned dependencies and prepares the patched components in the build directory. You can build with the Tab5 disconnected.
 4. To install your build on an existing KX3 installation, run **ESP-IDF: Execute Custom Task**. For a blank Tab5, select its programming port and run **ESP-IDF: Flash Your Project**.
 
-The build writes the application to `build-v2.3.0/qmx_panadapter.bin`. The filename comes from the upstream project. The equivalent command in an ESP-IDF Terminal is:
+The build writes the application to `build-v2.3.1/qmx_panadapter.bin`. The filename comes from the upstream project. To build in an ESP-IDF Terminal, run
 
 ```sh
-idf.py -B build-v2.3.0 build
+idf.py -B build-v2.3.1 build
 ```
 
 ## Using the panadapter
@@ -74,3 +88,5 @@ The spectrum shows the current signal levels. The waterfall below it shows how t
 This firmware adapts the [QMX Panadapter](https://github.com/SteffenLav/qmx-panadapter) by Steffen Lav (OZ1LAV) for the Elecraft KX3. See the [project license](LICENSE) and the license files included with the bundled components.
 
 The browser uses Forge v1.3.1 to read LoTW certificates. [Forge license and copyright notice](main/net/www/FORGE-LICENSE.txt)
+
+The Robot 36 microphone decoder adapts timing and color detection from Amberwave and Android Robot36. [Source references and license notices](third_party/sstv/NOTICE.txt)

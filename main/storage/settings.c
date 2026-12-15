@@ -1,4 +1,5 @@
 #include "settings.h"
+#include "util/kx3_tx_quiet.h"
 #include "kx3_port.h"
 #include "kx3_spur_filter.h"
 #include "util/format_freq.h"   // #302: g_freq_style, applied on set
@@ -768,7 +769,10 @@ static void flush_task(void *arg)
         if (xSemaphoreTake(s_mutex, portMAX_DELAY) == pdTRUE) {
             if (dirty_any(&s_dirty)) {
                 TickType_t age = xTaskGetTickCount() - s_last_change_tick;
-                if (age >= pdMS_TO_TICKS(DEBOUNCE_MS)) {
+                // Leave ordinary changes dirty during FT8. settings_flush()
+                // sets the tick to zero to request a flush before restart.
+                if (age >= pdMS_TO_TICKS(DEBOUNCE_MS) &&
+                    (s_last_change_tick == 0 || !kx3_tx_defer_background())) {
                     dirty_local = s_dirty;
                     *snap = s_pending;
                     dirty_clear_all(&s_dirty);

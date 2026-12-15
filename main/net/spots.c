@@ -17,6 +17,7 @@
 #include "spots.h"
 #include "util/mem_ledger.h"   // DMA-pool bracket, 2026-10-04
 #include "net/net_quiet.h"
+#include "util/kx3_tx_quiet.h"
 #include "net/bg_feed_gate.h"
 #include "spot_sig.h"         // spot_sig_for() - the ADIF SIG for a reference
 #include "wifi.h"             // wifi_is_connected
@@ -1136,6 +1137,7 @@ static void spots_task(void *arg)
         // 500 ms granularity so a refresh request (band change, source just
         // switched on) is acted on promptly.
         vTaskDelay(pdMS_TO_TICKS(500));
+        if (kx3_tx_defer_background()) continue;  // preserve refresh and skip the settings snapshot
         bool forced = s_refresh_req;
         if (forced) {
             s_refresh_req = false;

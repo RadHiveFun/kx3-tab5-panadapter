@@ -143,6 +143,25 @@
      space under the MODE: WSPR". An fr track with no item in it is not a track
      that takes no room. */
   #wspr-card    { grid-row: 3 / 9; }
+  #sstv-wrap { grid-row: 3 / 9; min-height:0; min-width:0; flex-direction:column; background:#0d141f; }
+  #sstv-scope { position:relative; flex:none; height:clamp(80px,15vh,150px); background:#040e16;
+    border-bottom:1px solid #284051; }
+  #sstv-trace { display:block; width:100%; height:100%; }
+  #sstv-wait { position:absolute; inset:0; text-align:center; align-content:center; color:#a7bcd0; }
+  #sstv-body { display:flex; flex:1; min-height:0; overflow:auto; align-items:safe center;
+    justify-content:safe center; gap:clamp(16px,4vw,64px); padding:16px; }
+  #sstv-controls { color:#e8f1fb; width:min(100%,320px); line-height:1.6; }
+  #sstv-status { color:#54dfc8; font-size:1.35em; font-weight:bold; }
+  #sstv-progress { width:100%; accent-color:#54dfc8; }
+  #sstv-controls p { color:#aabbcc; }
+  #sstv-controls button { padding:10px 18px; margin-right:10px; border:0; border-radius:6px;
+    background:#204f56; color:#e8f1fb; cursor:pointer; font:inherit; }
+  #sstv-controls button:disabled { opacity:0.5; cursor:default; }
+  #sstv-picture { width:min(60%,720px); max-height:100%; object-fit:contain; background:#000; }
+  @media (max-width:760px) {
+    #sstv-body { flex-direction:column; justify-content:flex-start; }
+    #sstv-picture { width:100%; max-height:55vh; flex:none; }
+  }
   #bot          { grid-row: 9; }
   /* Replaces the spec/freqaxis/handle/wf block (rows 3-6) when in FT8 mode. */
   #ft8-notice   { grid-row: 3 / 7; }
@@ -240,6 +259,12 @@
     flex-direction: column; overflow: hidden;
   }
   .dropdown.open { display: flex; }
+  #dd-band.sstv-menu { max-height:calc(100vh - 64px); overflow-y:auto; padding:6px;
+    max-width:calc(100vw - 24px); color:#aabbcc; }
+  #dd-band.sstv-menu > div { display:flex; flex-wrap:wrap; border-bottom:1px solid #38465a; }
+  #dd-band.sstv-menu button { padding:0.65rem; flex-shrink:0; }
+  #dd-band.sstv-menu > button { white-space:pre-wrap; }
+  #dd-band.sstv-menu .sstv-store { color:#54dfc8; border-top:1px solid #38465a; }
   .dropdown button {
     background: none; border: none; color: #c0c0c0;
     font-family: inherit; font-size: 0.85rem;
@@ -1394,6 +1419,25 @@
   </div>
 
   <div id="mode-banner" style="display:none"></div>
+  <section id="sstv-wrap" style="display:none" aria-label="SSTV receiver">
+    <div id="sstv-scope" hidden>
+      <canvas id="sstv-trace" aria-label="Live KX3 spectrum, 6 kHz either side of the dial"></canvas>
+      <div id="sstv-wait">Waiting for KX3 spectrum</div>
+    </div>
+    <div id="sstv-body">
+    <div id="sstv-controls">
+      <div id="sstv-status" role="status">Listening for VIS</div>
+      <p id="sstv-info"></p>
+      <progress id="sstv-progress" max="1" value="0" aria-label="Image received"></progress>
+      <p id="sstv-input"></p>
+      <p><button id="sstv-frequencies" disabled>SSTV frequencies</button></p>
+      <button id="sstv-save" disabled>Save PNG</button>
+      <button id="sstv-clear">Clear</button>
+      <p>Receive only. Save your image before switching pages or receiving another picture.</p>
+    </div>
+    <canvas id="sstv-picture" width="640" height="496" aria-label="Received SSTV image"></canvas>
+    </div>
+  </section>
 
   <div id="spec-wrap"><canvas id="spec" width="1024" height="200"></canvas><div class="tune-overlay" id="spec-overlay"></div><div id="spec-wait" hidden>Waiting for the spectrum from the Tab5&hellip;</div></div>
 
@@ -1889,6 +1933,7 @@
         <a href="#" class="screen-to" data-screen="panadapter" style="color:#FFFFFF" title="Show the spectrum and waterfall on the Tab5">Switch to Panadapter</a>
         <a href="#" class="screen-to" data-screen="cw" style="color:#5CB4F0" title="Open the CW page on the Tab5">Switch to CW</a>
         <a href="#" class="screen-to" data-screen="rtty" style="color:#E08AE0" title="Open the RTTY page on the Tab5">Switch to RTTY</a>
+        <a href="#" class="screen-to" data-screen="sstv" id="sstv-link" style="display:none;color:#54dfc8">Switch to SSTV</a>
         <a href="#" class="screen-to" data-screen="ft8" style="color:#FFD700" title="Open the FT8 page on the Tab5 and select FT8">Switch to FT8</a>
         <a href="#" class="screen-to" data-screen="ft4" style="color:#FF6A00" title="Open the FT8 page on the Tab5 and select FT4">Switch to FT4</a>
         <a href="#" class="screen-to" data-screen="js8" style="color:#E040FB" title="Open the FT8 page on the Tab5 and select JS8">Switch to JS8</a>
@@ -2544,6 +2589,8 @@ function productName() { return isKx3Port ? "KX3 Panadapter" : "QMX+ Panadapter"
    controls that require QMX-only hardware remain absent. */
 function applyKx3PortUi(on) {
   isKx3Port = !!on;
+  const sstvLink = document.getElementById("sstv-link");
+  if (sstvLink) sstvLink.style.display = on ? "" : "none";
   if (!isKx3Port) return;
   document.title = productName();
 
@@ -4591,6 +4638,233 @@ function cmdRefusalHide() {
   if (x) x.addEventListener("click", cmdRefusalHide);
 })();
 
+// Each response contains only the next RGB565 rows of the current image.
+let sstvSession = 0;
+let sstvRadio = null, sstvMenuRequest = 0;
+let sstvTrace = null;
+function clearSstvTrace() {
+  if (sstvTrace) document.getElementById("sstv-trace").width=0;
+  sstvTrace=null;
+  document.getElementById("sstv-wait").hidden=false;
+}
+// The radio sends fixed-span, IF-corrected bins. Never draw them into the
+// panadapter or the received picture (Save PNG must stay at native size).
+function drawSstvTrace(buf) {
+  if (lastScreen!=="sstv" || !sstvRadio || sstvRadio.mic || document.hidden) return;
+  const now=Date.now();
+  if (buf.length!==263 || ![1,2,6].includes(buf[1])) {
+    if (sstvTrace && now-sstvTrace.time>500) clearSstvTrace();
+    return;
+  }
+  const dial=new DataView(buf.buffer,buf.byteOffset,buf.byteLength).getUint32(2,true);
+  if (!dial) return;
+  const canvas=document.getElementById("sstv-trace");
+  const w=canvas.clientWidth, h=canvas.clientHeight;
+  if (!w || h<32) return;
+  const dpr=Math.min(2,window.devicePixelRatio || 1);
+  if (canvas.width!==Math.round(w*dpr) || canvas.height!==Math.round(h*dpr)) {
+    canvas.width=Math.round(w*dpr); canvas.height=Math.round(h*dpr);
+  }
+  const mode=buf[1], raw=buf.subarray(6);
+  if (!sstvTrace || dial!==sstvTrace.dial || mode!==sstvTrace.mode || now-sstvTrace.time>500) {
+    sstvTrace={dial,mode,bins:new Uint8Array(raw)};
+  } else {
+    const bins=sstvTrace.bins;
+    for (let i=0;i<bins.length;i++) bins[i]=Math.round((3*raw[i]+2*bins[i])/5);
+  }
+  sstvTrace.time=now;
+  document.getElementById("sstv-wait").hidden=true;
+  const ctx=canvas.getContext("2d"), bottom=h-22;
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.clearRect(0,0,w,h);
+  const x1=w*(0.5+(mode===1?-2300:1200)/12000), x2=x1+w*1100/12000;
+  ctx.fillStyle="#0d3944"; ctx.fillRect(x1,0,x2-x1,bottom);
+  ctx.fillStyle="#299085";
+  for (const x of [x1,x2]) ctx.fillRect(x,0,1,bottom);
+  ctx.font="13px ui-monospace,monospace"; ctx.textAlign="center";
+  for (let i=1;i<=3;i++) {
+    ctx.fillStyle="#203344"; ctx.fillRect(0,Math.round(i*bottom/4),w,1);
+  }
+  for (let i=-2;i<=2;i++) {
+    const x=Math.round(w*(3+i)/6);
+    ctx.fillStyle=i?"#284051":"#ffb947"; ctx.fillRect(x,0,1,bottom);
+    ctx.fillStyle=i?"#a7bcd0":"#ffb947";
+    if (!i || w>=620 || (w>=310 && Math.abs(i)===2))
+      ctx.fillText(fmtHz(dial+i*2000).replace(" Hz",""),x,h-5);
+  }
+  ctx.beginPath();
+  sstvTrace.bins.forEach((v,i)=>{
+    const x=i*w/256, y=bottom-2-(bottom-4)*v/255;
+    if (i) ctx.lineTo(x,y); else ctx.moveTo(x,y);
+  });
+  ctx.strokeStyle="#54dfc8"; ctx.lineWidth=1.7; ctx.stroke();
+  ctx.lineTo(w,bottom); ctx.lineTo(0,bottom); ctx.closePath();
+  ctx.fillStyle="rgba(54,190,173,.14)"; ctx.fill();
+  countSpectrumFrame();
+}
+const sstvModeName = {1:"LSB", 2:"USB", 6:"DATA A"};
+function sstvLabel(hz, mode) {
+  return (hz/1e6).toFixed(6)+" MHz "+(sstvModeName[mode] || "");
+}
+async function sstvTune(hz, mode=0, modeOnly=false) {
+  const state = sstvRadio;
+  if (lastScreen !== "sstv" || !state || state.mic || !state.frame) {
+    cmdRefusalShow({error:"Wait for the KX3 input on the SSTV page."});
+    return;
+  }
+  if (state.receiving && !window.confirm("Stop this picture at "+state.rows+" of "+state.height+
+        " rows and tune to "+sstvLabel(hz,mode).trim()+"?")) return;
+  const result = await sendCmd({action:"sstv_tune", hz, mode, frame:state.frame,
+                                confirm:state.receiving, mode_only:modeOnly});
+  if (!result) cmdRefusalShow({error:"Could not confirm tuning. Check the KX3 dial."});
+}
+
+async function sstvBandMenu(dd) {
+  const key = ++sstvMenuRequest, session = sstvSession;
+  const active = () => session===sstvSession && key===sstvMenuRequest &&
+                       lastScreen==="sstv" && openDd==="band";
+  dd.classList.add("sstv-menu");
+  if (!sstvRadio || sstvRadio.mic) {
+    dd.textContent = "Waiting for the KX3 input";
+    return;
+  }
+  dd.textContent = "Loading frequencies…";
+  try {
+    const response = await fetch("/api/sstv?bands=1",{cache:"no-store"});
+    if (!response.ok) throw Error();
+    const {hz,mode,lists} = await response.json();
+    if (!active()) return;
+    function button(parent,text,onClick,selected=false) {
+      const b=document.createElement("button");
+      b.textContent=text;
+      if (selected) b.classList.add("active");
+      b.onclick=e=>{ e.stopPropagation(); if (active()) return onClick(); };
+      parent.appendChild(b);
+      return b;
+    }
+    function show(group) {
+      dd.innerHTML="";
+      const tabs=document.createElement("div");
+      dd.appendChild(tabs);
+      ["Presets","Favourites","Normal bands"].forEach((name,i)=>
+        button(tabs,name,()=>show(i),group===i));
+      for (const [band,freq,side] of lists[group]) {
+        button(dd,band+" m   "+sstvLabel(freq,side),()=>{
+          closeAllDropdowns();
+          sstvTune(freq,side);
+        },freq===hz && mode===side);
+      }
+      if (!lists[group].length) button(dd,group===1 ? "No saved favourites" : "Waiting for bands",()=>{}).disabled=true;
+      if (mode && hz) button(dd,"Save "+sstvLabel(hz,mode)+" as favourite",async()=>{
+        const reply=await sendCmd({action:"sstv_save",hz,mode});
+        if (!active()) return;
+        if (reply && reply.ok) {
+          dd.textContent="Favourite saved";
+          setTimeout(()=>{if(active()) closeAllDropdowns();},950);
+        } else if (!reply) cmdRefusalShow({error:"Could not confirm the favourite."});
+      }).classList.add("sstv-store");
+      dd.scrollTop=0;
+      positionDropdown("pill-band","dd-band");
+    }
+    show(0);
+  } catch (e) {
+    if (active()) dd.textContent="Could not load frequencies. Reopen Band.";
+  }
+}
+
+function sstvScreen(active) {
+  const key = ++sstvSession;
+  sstvRadio = null;
+  const el = id => document.getElementById("sstv-" + id);
+  clearSstvTrace();
+  el("scope").hidden=true;
+  el("wrap").style.display = active ? "flex" : "none";
+  if (!active) return;
+  const canvas = el("picture"), ctx = canvas.getContext("2d");
+  let frame = 0, row = 0;
+  canvas.width = 640;
+  canvas.height = 496;
+  el("progress").value = 0;
+  el("info").textContent = "";
+  el("status").textContent = "Connecting";
+  el("frequencies").disabled = true;
+  el("frequencies").onclick = () => toggleDropdown("band");
+  el("save").disabled = true;
+  el("clear").onclick = () => sendCmd({ action: "sstv_clear" });
+  el("save").onclick = () => {
+    const link = document.createElement("a");
+    link.download = "SSTV-" + new Date().toISOString().replace(/[:.]/g,"-") + ".png";
+    link.href = canvas.toDataURL("image/png");
+    link.click();
+  };
+  async function next() {
+    if (key !== sstvSession) return;
+    let delay = 400;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 6000);
+    try {
+      const response = await fetch("/api/sstv?frame=" + frame + "&row=" + row,
+                                  {cache:"no-store", signal:controller.signal});
+      if (!response.ok) throw Error("SSTV unavailable");
+      const meta = (response.headers.get("X-SSTV") || "").split("|");
+      const data = new DataView(await response.arrayBuffer());
+      if (key !== sstvSession) return;
+      const [id, first, w, h, rows, hz] = meta.slice(0,6).map(Number);
+      const n = w ? data.byteLength/(2*w) : 0;
+      if (meta.length !== 8 || ![id,first,w,h,rows,hz,n].every(Number.isInteger) ||
+          !((w===320 && (h===240 || h===256)) || (w===640 && h===496) ||
+            (w===512 && h===400) || (w===800 && h===616) ||
+            (!w && !h && !data.byteLength)) ||
+          first !== (id===frame ? row : 0) || n>32 || first+n>rows || rows>h)
+        throw Error("Invalid SSTV rows");
+      if (id !== frame) {
+        canvas.width = w || 640;
+        canvas.height = h || 496;
+        frame = id;
+        row = 0;
+      }
+      if (n) {
+        const img = ctx.createImageData(w,n);
+        for (let k=0; k<w*n; k++) {
+          const rgb = data.getUint16(k*2,true);
+          img.data[k*4]   = (rgb>>>11)*255/31;
+          img.data[k*4+1] = ((rgb>>>5)&63)*255/63;
+          img.data[k*4+2] = (rgb&31)*255/31;
+          img.data[k*4+3] = 255;
+        }
+        ctx.putImageData(img,0,row);
+        row += n;
+      }
+      el("status").textContent = meta[7];
+      const mic=response.headers.get("X-SSTV-Input")==="mic";
+      el("scope").hidden=mic;
+      if (mic) clearSstvTrace();
+      sstvRadio={frame:id, mic, receiving:meta[7]==="Receiving", rows, height:h};
+      el("frequencies").disabled = mic || !id;
+      el("input").textContent = mic
+        ? "Internal mic active. Play SSTV audio near the Tab5. Return to the KX3 from the Tab5 screen."
+        : "Tune the KX3 with Band or enter a dial frequency. SSTV selects DATA A (USB, 4 kHz) on upper bands and LSB below 10 MHz.";
+      el("info").textContent = h ? meta[6]+" · "+w+" × "+h+" · "+(hz>0?"+":"")+hz+" Hz · "+row+"/"+h+" rows"
+                                : "Robot 36/72 · Martin M1/M2 · Scottie S1/S2/DX · Wraase SC2-180 · PD50/90/120/160/180/240/290";
+      el("progress").value = h ? row/h : 0;
+      el("save").disabled = !row;
+      if (row < rows) delay = 25;
+    } catch (e) {
+      if (key !== sstvSession) return;
+      el("status").textContent = "Reconnecting";
+      clearSstvTrace();
+      sstvRadio=null;
+      el("frequencies").disabled=true;
+      frame = row = 0;
+      delay = 1500;
+    } finally {
+      clearTimeout(timeout);
+    }
+    if (key === sstvSession) setTimeout(next, delay);
+  }
+  next();
+}
+
 async function sendCmd(payload, opts) {
   // Returns the parsed reply, or null. It used to await the fetch and throw the
   // body away, which made every refusal invisible: /api/cmd answers an unknown
@@ -5677,14 +5951,7 @@ const SET_FIELDS = [
    [["0","Off - tune exactly where I tap"],["250","250 Hz"],["500","500 Hz"],["1000","1 kHz"]]],
   ["Display & waterfall", "display.wf_black_db",    "num", "Waterfall black level (dB)", "dB above the floor that turns black; default 9"],
   ["Display & waterfall", "display.wf_contrast_db", "num", "Waterfall contrast (dB)", "dB span filling the colour ramp; default 45"],
-  /* NO "Adaptive floor (%)" ROW, DELIBERATELY. It cross-fades between a global noise
-     floor and a per-bin one, and the per-bin floor is re-seeded many times a second
-     (audio.c, on every gap in the USB audio stream), so the two are always the same
-     value and the control does nothing. A setting that cannot change anything is worse
-     than a missing one - it invites the operator to tune something that is not there.
-     The value is still stored, still exported, and /api/settings still accepts it, so
-     the day audio.c's reset is fixed this row comes back and works. See TODO #114 and
-     CLAUDE.md, "The per-bin adaptive noise floor HAS NEVER RUN". */
+  /* Keep the upstream form layout. KX3 uses the saved floor blend from /api/settings. */
   ["Display & waterfall", "display.wf_window",      "sel", "FFT window", "",
      [["0","Blackman-Harris"],["1","Hann"],["2","Nuttall"]]],
   /* The radio's own synthesizer puts a comb of spurs into the IQ stream at some
@@ -8931,6 +9198,8 @@ function renderCqParity(v, fromDevice) {
 
 function buildBandDropdown() {
   const dd = document.getElementById("dd-band");
+  if (lastScreen === "sstv") { sstvBandMenu(dd); return; }
+  dd.classList.remove("sstv-menu");
   dd.innerHTML = "";
   /* ⭐ ON THE WSPR PAGE THE PILL PICKS A WSPR BAND. set_band is refused there
      (wspr_owns_the_dial() - W5JSS's 20 m pick put the radio on FT8 while WSPR
@@ -8998,7 +9267,8 @@ function qmxFwAtLeast(major, minor, patch) {
 }
 
 function buildModeDropdown() {
-  const modes = isKx3Port
+  const sstv = lastScreen === "sstv";
+  const modes = sstv ? ["USB","LSB","DATA A"] : isKx3Port
     ? ["USB", "LSB", "CW", "CW-R", "DiGi", "DiGi-R", "AM", "FM"]
     : ["USB", "LSB", "CW", "DiGi"];
   if (!isKx3Port && qmxFwAtLeast(1, 4, 0)) modes.push("AM");
@@ -9011,6 +9281,7 @@ function buildModeDropdown() {
     btn.onclick = (e) => {
       e.stopPropagation();
       closeAllDropdowns();
+      if (sstv) { sstvTune(lastFreqHz, {"USB":2,"LSB":1,"DATA A":6}[m], true); return; }
       sendCmd({ action: "set_mode", mode: m });
     };
     dd.appendChild(btn);
@@ -9125,7 +9396,7 @@ function buildZoomDropdown() {
 function rebuildOpenDropdown() {
   if (!openDd) return;
   if (ddPressActive) return;   // don't destroy the button under an in-progress click
-  if (openDd === "band") buildBandDropdown();
+  if (openDd === "band" && lastScreen!=="sstv") buildBandDropdown();
   if (openDd === "mode") buildModeDropdown();
   if (openDd === "bw")   buildBwDropdown();
   if (openDd === "zoom") buildZoomDropdown();
@@ -9295,7 +9566,8 @@ async function tick() {
         pb.style.color      = on ? "#000"    : "";
         pb.style.borderColor= on ? "#ffc02a" : "";
       } }
-    lastMode       = s.mode        || "USB";
+    lastMode       = s.screen === "sstv" && s.kx3_data_submode === 0 &&
+                     (s.mode || "").toUpperCase()==="DIGI" ? "DATA A" : s.mode || "USB";
     nrPaint();           // which NR runs, and whether the notch does, follows the mode
     updateKeyerPill();   // CW-only, so it has to follow the mode it reads
     updateCwTx(s);       // CW page TX panel - absent from s.cw_tx when not on that screen
@@ -9372,6 +9644,14 @@ async function tick() {
       const isWspr = (screen === "wspr");
       const isCw   = (screen === "cw");
       const isRtty = (screen === "rtty");
+      const isSstv = (screen === "sstv");
+      if (isSstv || wasScreen==="sstv") closeAllDropdowns();
+      if (isSstv || wasScreen==="sstv") {
+        resetStreamPaint();
+        frameCount=0; lastFpsAt=performance.now();
+        if (isSstv) fpsEl.textContent="SSTV";
+      }
+      sstvScreen(isSstv);
       {
         const cwTx = document.getElementById("cw-tx-wrap");
         if (cwTx) cwTx.style.display = isCw ? "" : "none";
@@ -9384,10 +9664,9 @@ async function tick() {
         if (isRtty) rttyPoll();
         updateKeyerPill();   /* CW-only AND not on RTTY - follows the screen too */
       }
-      /* The spectrum and waterfall belong to the panadapter and to nothing
-         else: neither decode page produces them, so both hide for FT8 and for
-         WSPR alike. One rule for the page - show what the Tab5 is showing. */
-      const noPan = isFt8 || isWspr;
+      /* SSTV draws its own read-only strip. Keep the panadapter and all of
+         its drag, retune and zoom targets hidden on the decoder pages. */
+      const noPan = isFt8 || isWspr || isSstv;
       /* Band/Mode/BW/Zoom/Tune belong to the panadapter's idea of the radio;
          on the WSPR page that page owns the dial, and Zoom/Tune have nothing
          to act on either - spec-wrap/wf-wrap are hidden on this same screen
@@ -9434,9 +9713,9 @@ async function tick() {
           band:     isFt8,
           mode:     isFt8 || isWspr || isCw || isRtty,
           bw:       isFt8 || isWspr || isRtty,
-          zoom:     isFt8 || isWspr,
-          zerobeat: isFt8 || isWspr || isRtty,
-          rit:      isFt8 || isWspr || isRtty,
+          zoom:     noPan,
+          zerobeat: noPan || isRtty,
+          rit:      noPan || isRtty,
         };
         for (const id in TOP_PILL_HIDDEN) {
           const pill = document.getElementById("pill-" + id);
@@ -9483,7 +9762,7 @@ async function tick() {
          may have band-hopped meanwhile. The Tab5 clears its own canvas on the
          same transition (ui.c, "wf clear: entering Panadapter from ...").
          Both surfaces, one rule, or they disagree about what is on the air. */
-      if (!noPan && (wasScreen === "ft8" || wasScreen === "wspr")) {
+      if (!noPan && (wasScreen === "ft8" || wasScreen === "wspr" || wasScreen === "sstv")) {
         wfctx.fillStyle = "#000";
         wfctx.fillRect(0, 0, wfPxW, wfPxH);
       }
@@ -9528,7 +9807,7 @@ async function tick() {
          underneath it (Randy N4OPI, groups.io 2026-11-06, screenshot showing
          CW frequency/BW/ticker live under a frozen "FT8 mode" chip). Clear it
          on the way out instead of waiting on that race. */
-      if (!isFt8 && !isWspr && (wasScreen === "ft8" || wasScreen === "wspr")) {
+      if (!noPan && (wasScreen === "ft8" || wasScreen === "wspr" || wasScreen === "sstv")) {
         fpsEl.textContent = "connecting";
       }
     }
@@ -9550,6 +9829,7 @@ async function tick() {
          ccd435ca; this is the same fix on the same words, because two surfaces
          wording it differently is how an operator decides neither is right. */
       const want = screen === "wspr" ? "MODE: WSPR"
+                 : screen === "sstv" ? "MODE: SSTV"
                  : screen === "cw"   ? "MODE: CW"
                  : screen === "rtty" ? "MODE: RTTY"
                  : screen === "ft8"  ? (ft8Proto() === "JS8"
@@ -9946,6 +10226,7 @@ async function tick() {
     if (s.flat_mode !== undefined && Date.now() >= flatPendingUntil &&
         specFlatten !== !!s.flat_mode) {
       specFlatten = !!s.flat_mode;
+      specFloorReady = specSmoothReady = false;
       updateFlatBtn();
     }
     if (firstStatus) firstStatus = false;
@@ -9960,7 +10241,7 @@ async function tick() {
        lastFreqHz already equals s.freq_hz whenever no gesture is running. */
     rttyMarkOff = (typeof s.rtty_mark_off === "number") ? s.rtty_mark_off : null;
     paintVfo(fmtHz(shownHz(lastFreqHz)));
-    document.getElementById("mode").textContent = s.mode || "--";
+    document.getElementById("mode").textContent = lastScreen==="sstv" && s.mode ? lastMode : s.mode || "--";
     document.getElementById("band").textContent = s.band || "--";
     /* The band the OUTPUT POWER ladder belongs to. Its levels are that band's
        own calibration sweep, so a band change invalidates them - re-fetch
@@ -11316,6 +11597,7 @@ function bwPillClick(e) {
 })();
 
 async function zeroBeatClick() {
+  if (lastScreen==="sstv") return;
   const val = document.getElementById("zerobeat");
   if (!val) return;
   const was = ZB_GLYPH;
@@ -11355,7 +11637,7 @@ function updateRitParkPill() {
   const canPark    = !!lastRitHz;
   const canRestore = !canPark && !!lastRitParkedHz;
   /* Never on a decode page: RIT itself is hidden there (TOP_PILL_HIDDEN). */
-  const decodePage = lastScreen === "ft8" || lastScreen === "wspr";
+  const decodePage = lastScreen === "ft8" || lastScreen === "wspr" || lastScreen === "sstv";
   pill.style.display = (!decodePage && (canPark || canRestore)) ? "" : "none";
   if (!canPark && !canRestore) return;
   const hz = canPark ? lastRitHz : lastRitParkedHz;
@@ -12344,6 +12626,7 @@ const FRAME_TYPE_AUDIO = 0x03;
    the binaural CW split is on (webserver_ws.c WS_FRAME_TYPE_AUDIO_ST). */
 const FRAME_TYPE_AUDIO_ST = 0x04;
 const FRAME_TYPE_TX_HOLD = 0x05;
+const FRAME_TYPE_SSTV = 0x06;
 const AUDIO_HDR_LEN = 6;
 let wsDisplaced = false;
 /* When the current socket opened, and the last few close codes - see ws.onclose. */
@@ -12353,6 +12636,7 @@ let wsOpenedAt = 0;
 let lastSpecFrameAt = 0;
 const SPEC_WAIT_MS = 2000;   /* a live stream sends several frames a second */
 setInterval(() => {
+  if (sstvTrace && Date.now()-sstvTrace.time>1000) clearSstvTrace();
   const el = document.getElementById("spec-wait");
   if (!el) return;
   /* Only when nothing has come for a while: a short gap is not worth a flash
@@ -12418,13 +12702,9 @@ const SPEC_FLOOR_DOWN_ALPHA = 0.08;
    These were five separate literals sprinkled through this file (2.55, 76.5, 15.3,
    and "(db + 130) * 255 / 100" twice) - which is precisely how a scale change goes
    half-applied and every dB figure in the UI quietly becomes wrong. */
-/* ⚠ ONE SWITCH FOR BOTH RENDERERS. false = mirror what the Tab5 actually does
-   (re-seed the noise floor every frame); true = the converging per-bin floor that
-   both were DESIGNED around. It is false because the Tab5 re-seeds 17 times a second
-   and so has never run the design - see the long note above drawSpectrumFlat(). Flip
-   this the day audio.c's reset is fixed, and the "Adaptive floor" setting starts
-   meaning something on both screens at the same time. */
-const FLOOR_TRACKING = false;
+/* The KX3 keeps its floor between USB batches. The QMX still uses each frame
+   as its own reference. Product identity arrives after page load. */
+let lastFloorFrameAt = null;
 
 const WS_DB_MIN = -150, WS_DB_MAX = -30;
 const WS_COUNTS_PER_DB = 255 / (WS_DB_MAX - WS_DB_MIN);
@@ -12447,6 +12727,7 @@ function setFlatten(v) {
      held off for a moment so it cannot answer with the pre-change value and
      flip the button back under the operator. */
   specFlatten = v;
+  specFloorReady = specSmoothReady = false;
   flatPendingUntil = Date.now() + 2500;
   updateFlatBtn();
   fetch("/api/settings", {
@@ -13780,9 +14061,7 @@ function drawPassbandEdges(sctx, W, H) {
 }
 
 function drawSpectrumFlat(bytes) {
-  if (FLOOR_TRACKING) {
-    /* The DESIGNED behaviour: a per-bin floor that converges. Unreachable while the
-       device re-seeds 17 times a second - flip FLOOR_TRACKING with audio.c's reset. */
+  if (isKx3Port) {
     if (!specSmoothReady) {
       for (let i = 0; i < SPEC_W; i++) specSmooth[i] = bytes[i];
       specSmoothReady = true;
@@ -13791,13 +14070,15 @@ function drawSpectrumFlat(bytes) {
       for (let i = 0; i < SPEC_W; i++) specSmooth[i] += a * (bytes[i] - specSmooth[i]);
     }
     if (!specFloorReady) {
-      const m = median256(bytes);
-      for (let i = 0; i < SPEC_W; i++) specFloor[i] = m;
+      let sum = 0;
+      for (let i = 0; i < SPEC_W; i++) sum += bytes[i];
+      specFloor.fill(sum / SPEC_W);
       specFloorReady = true;
-    }
-    for (let i = 0; i < SPEC_W; i++) {
-      const d = specSmooth[i] - specFloor[i];
-      specFloor[i] += (d > 0 ? SPEC_FLOOR_UP_ALPHA : SPEC_FLOOR_DOWN_ALPHA) * d;
+    } else {
+      for (let i = 0; i < SPEC_W; i++) {
+        const d = specSmooth[i] - specFloor[i];
+        specFloor[i] += (d > 0 ? SPEC_FLOOR_UP_ALPHA : SPEC_FLOOR_DOWN_ALPHA) * d;
+      }
     }
   } else {
     /* What the Tab5 actually shows: value as-is (its second EMA never accumulates),
@@ -14205,6 +14486,14 @@ let specStage1Ready = false;
 let specEmaReseed = false;
 
 function applyDeviceEma(bytes) {
+  if (isKx3Port) {
+    const now = performance.now();
+    if (lastFloorFrameAt === null || now - lastFloorFrameAt >= 500 || specEmaReseed) {
+      specFloorReady = specSmoothReady = wfFloorReady = false;
+      specStage1Ready = false;
+    }
+    lastFloorFrameAt = now;
+  }
   if (!specStage1Ready || specEmaReseed) {
     specEmaReseed = false;
     for (let i = 0; i < SPEC_W; i++) specStage1[i] = bytes[i];
@@ -14239,11 +14528,7 @@ function drawWaterfall(bytes, rows = 1) {
   if (dt > 0.5)   dt = 0.5;
   const alphaFor = (tc) => 1 - Math.exp(-dt / tc);
 
-  /* Re-seed to the frame's median unless the converging tracker is switched on -
-     render_waterfall_floor_reset() lands here 17 times a second on the device, so
-     floor_arr is always the median and the per-bin term (and the blend control with
-     it) never gets to differ from the global one. */
-  if (!wfFloorReady || !FLOOR_TRACKING) {
+  if (!wfFloorReady || !isKx3Port) {
     const m = median256(bytes);
     for (let i = 0; i < SPEC_W; i++) {
       wfFloorArr[i] = m;
@@ -14257,13 +14542,9 @@ function drawWaterfall(bytes, rows = 1) {
   /* Fast decay briefly after (re)init so a fresh connection settles in seconds
      instead of a minute, then slow - signals must not be absorbed into the floor. */
   const aSmooth  = alphaFor(WF_SMOOTH_TC_S); // per SECOND, matching render.c - see above
-  /* With the floor re-seeded every frame there is nothing accumulating, so the single
-     update step that follows has to use the device's PER-TICK alpha (0.05), not an
-     alpha derived from elapsed time - at 10 fps that came out 0.14 and quietly cut
-     the effective contrast by about 9 %. The time constants are correct only when
-     FLOOR_TRACKING is on and the value really does build up over seconds. */
-  const aAttack  = FLOOR_TRACKING ? alphaFor(WF_FLOOR_ATTACK_TC_S) : 0.05;
-  const aDecay   = FLOOR_TRACKING
+  /* The KX3 tracker accumulates over real time. Keep the QMX single-step gain. */
+  const aAttack  = isKx3Port ? alphaFor(WF_FLOOR_ATTACK_TC_S) : 0.05;
+  const aDecay   = isKx3Port
       ? alphaFor(wfWarmupLeft > 0 ? WF_FLOOR_FAST_TC_S : WF_FLOOR_SLOW_TC_S)
       : 0.05;
   if (wfWarmupLeft > 0) wfWarmupLeft -= dt;
@@ -16226,6 +16507,9 @@ function renderSpectrumFrame(buf) {
     // Hold only the latest measured row; the animation clock paces scrolling.
     streamLatestPayload = payload;
     overlayTuneCursor();
+    countSpectrumFrame();
+}
+function countSpectrumFrame() {
     frameCount++;
     const now=performance.now();
     if (now-lastFpsAt>=1000) {
@@ -16249,6 +16533,8 @@ function connectWs() {
     const buf=new Uint8Array(ev.data);
     if (buf.length && buf[0]===FRAME_TYPE_TAKEOVER) { wsTakenOver(); return; }
     if (buf.length && (buf[0]===FRAME_TYPE_AUDIO || buf[0]===FRAME_TYPE_AUDIO_ST)) { audioFrame(buf); return; }
+    if (buf[0]===FRAME_TYPE_SSTV) { drawSstvTrace(buf); return; }
+    if (lastScreen==="sstv") return;
     handleSpectrumMessage(buf);
   };
   ws.onclose=(ev)=>{
@@ -16309,6 +16595,7 @@ const WHEEL_SETTLE_MS = 120;
 let wheelTimer     = null;
 function handleWheel(e) {
   e.preventDefault();
+  if (lastScreen==="sstv") return;
   if (!lastFreqHz) return;
   const m = (lastMode || "").toUpperCase();
   /* ⛔ THE WHEEL HAD ITS OWN LADDER, which is why fixing tuneSnapHz() alone
@@ -16351,6 +16638,7 @@ function handleWheel(e) {
   if (wheelTimer) clearTimeout(wheelTimer);
   wheelTimer = setTimeout(() => {
     wheelTimer = null;
+    if (lastScreen==="sstv") return;
     sendCmd({ action: "set_freq", hz: lastFreqHz });
     /* Re-armed from the COMMIT, not from the last click: the poll that must be
        ignored is the one racing this request, and it has not happened yet. */
@@ -16395,7 +16683,9 @@ document.getElementById("wf-overlay").addEventListener("wheel",  handleWheel, { 
   }
   function commit() {
     const hz = parseInt(buf, 10);
-    if (hz > 0 && !isKx3Port && lastScreen === "rtty") {
+    if (hz > 0 && lastScreen === "sstv") {
+      sstvTune(hz);
+    } else if (hz > 0 && !isKx3Port && lastScreen === "rtty") {
       /* RTTY page: the typed number is the MARK, as on the Tab5 keypad. */
       sendCmd({ action: "rtty", mark_hz: hz });
       paintVfo(fmtHz(hz));

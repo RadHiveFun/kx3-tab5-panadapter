@@ -1,5 +1,8 @@
 #include "cat.h"
 #include "cat_keying_cmds.h"
+#if KX3_PORT_RECEIVE_ONLY
+#include "sstv/receiver.h"
+#endif
 #include "tx_band_guard.h"
 #include "tx_subnet.h"      /* T206 - the TX interlock, consulted before the band guard */
 #include "cw_txq.h"
@@ -272,6 +275,8 @@ static volatile int s_kx3_rit_offset_hz = 0;
 static volatile int s_kx3_data_submode = CAT_KX3_UNKNOWN;
 static volatile uint32_t s_kx3_dt_ms;
 static volatile uint32_t s_kx3_dt_dial;
+/* Only complete, validated replies advance these. TQ cannot substitute for IF. */
+static uint32_t s_kx3_if_seq, s_kx3_dt_seq;
 #define KX3_REQUEST_AFSK_A 10  /* queue value, distinct from CAT mode digits */
 
 static portMUX_TYPE s_kx3_pending_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -1348,6 +1353,21 @@ void cat_sidetone_mirror_from_af_gain(uint16_t ag)
 int cat_get_cw_offset_hz(void) { return s_cw_offset_hz; }
 int cat_get_kx3_if_center_hz(void) { return s_kx3_if_center_hz; }
 bool cat_kx3_afsk_a(void) { return s_last_mode_digit == '6' && s_kx3_data_submode == 1; }
+#if KX3_PORT_RECEIVE_ONLY
+bool cat_kx3_dial_fresh(void)
+{
+    int64_t reply=s_kx3_if_seen_us;
+    return s_cdc_dev && s_cat_ready && !s_user_paused && !s_poll_paused &&
+           reply && esp_timer_get_time()-reply<1500000;
+}
+
+bool cat_kx3_data_a_fresh(void)
+{
+    return s_last_mode_digit=='6' && s_kx3_data_submode==0 &&
+           s_last_freq_hz && s_last_freq_hz==s_kx3_dt_dial &&
+           (uint32_t)(esp_timer_get_time()/1000)-s_kx3_dt_ms<1500;
+}
+#endif
 uint32_t cat_get_kx3_if_center_revision(void) { return s_kx3_if_center_revision; }
 bool cat_qmx_gps_source_internal(void) { return s_qmx_gps_source_internal; }
 bool cat_qmx_gps_source_known(void)    { return s_qmx_gps_source_known; }
@@ -1852,11 +1872,53 @@ static bool kx3_confirm_tx_state(cdc_acm_dev_hdl_t dev, bool want_tx)
     return false;
 }
 
+typedef struct {
+    uint32_t dial;
+    const volatile bool *active;
+    const volatile bool *cancel;
+} kx3_pcm_guard_t;
+
+static bool kx3_pcm_permitted(const kx3_pcm_guard_t *guard)
+{
+    return (!guard->active || *guard->active) && (!guard->cancel || !*guard->cancel) &&
+           s_cat_ready && !s_user_paused && !s_force_rx_pending && !s_kx3_transmitting &&
+           !s_kx3_split_or_xit && guard->dial && s_last_freq_hz == guard->dial &&
+           s_last_mode_digit == '6' && s_kx3_data_submode == 0 &&
+           s_kx3_pending_freq_hz == CAT_KX3_UNKNOWN &&
+           s_kx3_pending_mode_digit == CAT_KX3_UNKNOWN &&
+           s_kx3_pending_rit_hz == CAT_KX3_UNKNOWN;
+}
+
+/* Normal polling is held here. Ask again after the amplifier settles so the
+ * band check applies to the dial that will actually be used. A missing reply
+ * skips this slot. Keep the wait bounded and STOP responsive throughout. */
+static bool kx3_pcm_confirm_dial(cdc_acm_dev_hdl_t dev, const kx3_pcm_guard_t *guard)
+{
+    if (!kx3_pcm_permitted(guard) || s_cdc_dev != dev) return false;
+    uint32_t prior_if = __atomic_load_n(&s_kx3_if_seq, __ATOMIC_ACQUIRE);
+    if (cat_usb_tx_unfiltered(dev, (const uint8_t *)"IF;", 3, 100) != ESP_OK ||
+        s_cdc_dev != dev) return false;
+    uint32_t prior_dt = __atomic_load_n(&s_kx3_dt_seq, __ATOMIC_ACQUIRE);
+    if (cat_usb_tx_unfiltered(dev, (const uint8_t *)"DT;", 3, 100) != ESP_OK)
+        return false;
+    for (int i = 0; i < 15; ++i) {
+        if (__atomic_load_n(&s_kx3_if_seq, __ATOMIC_ACQUIRE) != prior_if &&
+            __atomic_load_n(&s_kx3_dt_seq, __ATOMIC_ACQUIRE) != prior_dt)
+            return s_kx3_dt_dial == guard->dial && s_cdc_dev == dev &&
+                   s_kx3_tx_bench_active && kx3_pcm_permitted(guard);
+        if (s_cdc_dev != dev || !s_kx3_tx_bench_active || !kx3_pcm_permitted(guard))
+            return false;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    return false;
+}
+
 static esp_err_t kx3_tx_bench_begin_with_watchdog(int64_t watchdog_us,
                                                   uint32_t drain_ms,
                                                   const char *owner,
                                                   uint32_t rf_lo_hz, uint32_t rf_hi_hz,
-                                                  bool (*still_ready)(void))
+                                                  bool (*still_ready)(void),
+                                                  const kx3_pcm_guard_t *pcm)
 {
     char band_err[160];
     if (!tx_band_guard_allows(rf_lo_hz, rf_hi_hz, "KX3 USB PCM",
@@ -1869,7 +1931,12 @@ static esp_err_t kx3_tx_bench_begin_with_watchdog(int64_t watchdog_us,
         return ESP_ERR_INVALID_STATE;
     }
 
+    if (pcm && !kx3_pcm_permitted(pcm)) {
+        if (s_kx3_split_or_xit) ui_toast_ms("KX3 TX held: turn off SPLIT and XIT", 5000);
+        return ESP_ERR_INVALID_STATE;
+    }
     cdc_acm_dev_hdl_t dev = s_cdc_dev;
+    bool key_attempted = false;
     taskENTER_CRITICAL(&s_kx3_pending_mux);
     bool cw_busy = cat_kx3_cw_busy();
     bool busy = cw_busy || s_kx3_tx_bench_active;
@@ -1884,11 +1951,13 @@ static esp_err_t kx3_tx_bench_begin_with_watchdog(int64_t watchdog_us,
      * uses a short drain: CAT replies are tiny at 38400 baud, while delaying a
      * full 600 ms would make an otherwise valid FT8/FT4 message undecodable. */
     vTaskDelay(pdMS_TO_TICKS(drain_ms));
-    if (s_cdc_dev != dev) goto failed;
+    if (s_cdc_dev != dev || (pcm && !kx3_pcm_permitted(pcm))) goto failed;
 
     if (bridge_prepare_tx(dev)!=ESP_OK) goto failed;
     if (still_ready && !still_ready()) goto failed;
+    if (pcm && !kx3_pcm_confirm_dial(dev, pcm)) goto failed;
 
+    key_attempted = true;
     esp_err_t err = cat_usb_tx_unfiltered(
         dev, (const uint8_t *)"TX;", 3, 200);
     if (err != ESP_OK || !kx3_confirm_tx_state(dev, true)) goto failed;
@@ -1904,6 +1973,15 @@ static esp_err_t kx3_tx_bench_begin_with_watchdog(int64_t watchdog_us,
     return ESP_OK;
 
 failed:
+    if (!key_attempted) {
+        /* No key command left this gate. Release our reservation without
+         * unkeying a radio the operator might have keyed independently. */
+        bridge_release_tx(dev);
+        s_kx3_tx_bench_active = false;
+        cat_poll_release(CAT_HOLD_TX_BURST);
+        ESP_LOGW(TAG, "KX3 TX cancelled or radio state unconfirmed before keying");
+        return ESP_ERR_INVALID_STATE;
+    }
     if (dev && s_cdc_dev == dev) {
         cat_usb_tx_unfiltered(dev, (const uint8_t *)"RX;", 3, 200);
     }
@@ -1915,23 +1993,23 @@ failed:
     return ESP_FAIL;
 }
 
-esp_err_t cat_kx3_tx_bench_begin(void)
+esp_err_t cat_kx3_tx_tone_begin(uint32_t dial, bool extended, const volatile bool *stop)
 {
+    const kx3_pcm_guard_t guard = {dial, NULL, stop};
     return kx3_tx_bench_begin_with_watchdog(
-        KX3_TX_BENCH_WATCHDOG_US, 600, "5 s fixed",
-        cat_get_frequency() + 1000U, cat_get_frequency() + 1000U, NULL);
+        extended ? KX3_TX_STREAM_WATCHDOG_US : KX3_TX_BENCH_WATCHDOG_US,
+        600, "calibration", dial + 1000U, dial + 1000U, NULL, &guard);
 }
 
-esp_err_t cat_kx3_tx_bench_begin_stream(uint32_t rf_lo_hz, uint32_t rf_hi_hz)
+esp_err_t cat_kx3_tx_pcm_begin(uint32_t dial, uint32_t rf_lo_hz, uint32_t rf_hi_hz,
+                               bool bench, const volatile bool *active,
+                               const volatile bool *cancel)
 {
+    if (!active) return ESP_ERR_INVALID_ARG;
+    const kx3_pcm_guard_t guard = {dial, active, cancel};
     return kx3_tx_bench_begin_with_watchdog(
-        KX3_TX_STREAM_WATCHDOG_US, 600, "2 s renewable stream", rf_lo_hz, rf_hi_hz, NULL);
-}
-
-esp_err_t cat_kx3_tx_stream_begin_live(uint32_t rf_lo_hz, uint32_t rf_hi_hz)
-{
-    return kx3_tx_bench_begin_with_watchdog(
-        KX3_TX_STREAM_WATCHDOG_US, 20, "slot-aligned PCM stream", rf_lo_hz, rf_hi_hz, NULL);
+        KX3_TX_STREAM_WATCHDOG_US, bench ? 600 : 20, "PCM stream",
+        rf_lo_hz, rf_hi_hz, NULL, &guard);
 }
 
 bool cat_kx3_rtty_dial_valid(uint32_t dial)
@@ -1949,7 +2027,7 @@ esp_err_t cat_kx3_rtty_begin(uint32_t lo, uint32_t hi, bool (*still_ready)(void)
 {
     if (!still_ready || !still_ready()) return ESP_ERR_INVALID_STATE;
     return kx3_tx_bench_begin_with_watchdog(KX3_TX_STREAM_WATCHDOG_US, 20,
-                                             "RTTY", lo, hi, still_ready);
+                                             "RTTY", lo, hi, still_ready, NULL);
 }
 
 esp_err_t cat_kx3_rtty_heartbeat(uint32_t dial)
@@ -2357,6 +2435,7 @@ static void process_cat_message(const char *msg, size_t len)
         s_kx3_data_submode = msg[2] - '0';
         s_kx3_dt_ms = meter_now;
         s_kx3_dt_dial = s_last_freq_hz;
+        __atomic_add_fetch(&s_kx3_dt_seq, 1U, __ATOMIC_RELEASE);
         return;
     }
 #endif
@@ -2459,6 +2538,7 @@ static void process_cat_message(const char *msg, size_t len)
         }
 #if KX3_PORT_RECEIVE_ONLY
         s_kx3_if_seen_us = esp_timer_get_time();
+        __atomic_add_fetch(&s_kx3_if_seq, 1U, __ATOMIC_RELEASE);
         if (!kx3_cw_mode(mode_digit)) {
             s_kx3_tb_seen_us = 0;
             s_sidetone_vol = -1;
@@ -4122,9 +4202,21 @@ static bool kx3_send_one_pending(cdc_acm_dev_hdl_t dev)
     }
     taskEXIT_CRITICAL(&s_kx3_pending_mux);
 
-    if (kind == KX3_SET_NONE) return false;
+    if (kind == KX3_SET_NONE) {
+        // An SSTV selection owns no ordinary pending slot. A readback
+        // timeout, TX or leaving the page must not leave a delayed write.
+        if (ui_mode_get()!=UI_MODE_SSTV || s_kx3_cw_owned || s_force_rx_pending)
+            return false;
+        sstv_step_t step=sstv_rx_poll_tune(s_kx3_if_seen_us,&value);
+        if (step==SSTV_TUNE_FA && kx3_frequency_valid((uint32_t)value)) kind=KX3_SET_FREQ;
+        else if (step==SSTV_TUNE_MD && sstv_mode_supported(value)) kind=KX3_SET_MODE;
+        else if (step==SSTV_TUNE_BW && value==SSTV_DATA_BW_HZ && cat_kx3_data_a_fresh())
+            kind=KX3_SET_BW;
+        else return false;
+    }
     if ((kind == KX3_SET_FREQ || kind == KX3_SET_MODE || kind == KX3_SET_RIT) &&
         (s_kx3_cw_owned || s_force_rx_pending)) {
+        if (!slot) return true;
         taskENTER_CRITICAL(&s_kx3_pending_mux);
         if (*slot == CAT_KX3_UNKNOWN)
             *slot = kind == KX3_SET_RIT ? value + 10000 : value;
@@ -4230,6 +4322,7 @@ static bool kx3_send_one_pending(cdc_acm_dev_hdl_t dev)
             if (rit_err != ESP_OK) {
                 ESP_LOGW(TAG, "KX3 RIT clear failed: %s (0x%x)",
                          rit_clear[i], rit_err);
+                if (!slot) return true;
                 taskENTER_CRITICAL(&s_kx3_pending_mux);
                 if (*slot == CAT_KX3_UNKNOWN) *slot = value;
                 taskEXIT_CRITICAL(&s_kx3_pending_mux);
@@ -4240,6 +4333,10 @@ static bool kx3_send_one_pending(cdc_acm_dev_hdl_t dev)
         ESP_LOGI(TAG, "KX3 RIT cleared before VFO retune");
     }
 
+    if (!slot && (ui_mode_get()!=UI_MODE_SSTV || cat_kx3_rx_blocked_by_tx())) return true;
+    // The source band's BW cannot confirm the destination's DATA A filter.
+    if (!slot && (kind==KX3_SET_FREQ || kind==KX3_SET_MODE || kind==KX3_SET_BW))
+        s_kx3_bandwidth_hz = CAT_KX3_UNKNOWN;
     if (kind == KX3_SET_MODE) s_kx3_dt_dial = 0;
     /* A digital preset can cross bands without changing mode. Wait for the
      * destination VFO's filter before declaring its FT8 setup complete. */
@@ -4250,6 +4347,7 @@ static bool kx3_send_one_pending(cdc_acm_dev_hdl_t dev)
         dev, (const uint8_t *)command, strlen(command), 200);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "KX3 receiver SET failed: %s (0x%x)", command, err);
+        if (!slot) return true;
         taskENTER_CRITICAL(&s_kx3_pending_mux);
         if (*slot == CAT_KX3_UNKNOWN)
             *slot = kind == KX3_SET_RIT ? value + 10000 : value;

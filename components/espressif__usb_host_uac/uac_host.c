@@ -169,6 +169,9 @@ typedef struct uac_interface {
     usb_transfer_t **free_xfer_list;           /*!< Pointer to free transfer list */
     // variable only change by app operation, protected by mutex
     SemaphoreHandle_t state_mutex;             /*!< UAC device state mutex */
+    esp_err_t tx_error;                       /*!< Sticky OUT failure guarded by ringbuf_mutex */
+    bool tx_require_previous;
+    TickType_t tx_first_tick, tx_queued_ticks;
     SemaphoreHandle_t ringbuf_mutex;           /*!< UAC ringbuffer mutex */
     uac_iface_state_t state;                   /*!< Interface state */
     uint32_t flags;                            /*!< Interface flags */
@@ -1440,94 +1443,120 @@ static void stream_rx_xfer_done(usb_transfer_t *in_xfer)
     uac_host_user_interface_callback(iface, UAC_HOST_DEVICE_EVENT_TRANSFER_ERROR);
 }
 
-static void stream_tx_xfer_submit(usb_transfer_t *out_xfer)
+// Serialise dequeue + submission across application writes and USB completions.
+// Only an unaccepted submission can be retried. A partial completion has
+// already reached the device and must never be replayed as a whole.
+static esp_err_t stream_tx_pump(uac_iface_t *iface, usb_transfer_t *completed)
 {
-    uac_iface_t *iface = out_xfer->context;
-    assert(iface);
-
-    // Prevent other threads from manipulating the ring buffer when calling the `uac_host_device_write` function.
+    bool notify_done = false;
+    bool notify_error = false;
+    const char *stage = "completion";
+    int packet = -1;
     xSemaphoreTake(iface->ringbuf_mutex, portMAX_DELAY);
-    size_t data_len = _ring_buffer_get_len(iface->ringbuf);
-    if (data_len >= iface->packet_size * iface->packet_num) {
-        data_len = iface->packet_size * iface->packet_num;
-        size_t actual_num_bytes = 0;
-        _ring_buffer_pop(iface->ringbuf, out_xfer->data_buffer, data_len, &actual_num_bytes, 0);
-        if (unlikely(actual_num_bytes != data_len)) {
-            ESP_LOGW(TAG, "TX Ringbuffer pop %d bytes, but requested %d bytes", actual_num_bytes, data_len);
-        }
+    if (iface->state != UAC_INTERFACE_STATE_ACTIVE) {
         xSemaphoreGive(iface->ringbuf_mutex);
+        return ESP_ERR_INVALID_STATE;
+    }
 
-        // Relaunch transfer, as the pipe state may change
-        // the transfer may fail eg. the device is disconnected or the pipe is suspended
-        // the data in ringbuffer will be dropped without notify user
-        usb_host_transfer_submit(out_xfer);
-        data_len = _ring_buffer_get_len(iface->ringbuf);
-        if (data_len <= iface->ringbuf_threshold) {
-            // Notify user send done
-            uac_host_user_interface_callback(iface, UAC_HOST_DEVICE_EVENT_TX_DONE);
+    const size_t block = iface->packet_size * iface->packet_num;
+    esp_err_t err = iface->tx_error;
+    if (completed) {
+        int i = 0;
+        while (i < iface->xfer_num && iface->xfer_list[i] != completed) ++i;
+        if (i == iface->xfer_num) {
+            // A cancellation from an old, suspended stream.
+            xSemaphoreGive(iface->ringbuf_mutex);
+            return ESP_ERR_INVALID_STATE;
         }
-    } else {
-        xSemaphoreGive(iface->ringbuf_mutex);
-        // add the transfer to free list
-        UAC_ENTER_CRITICAL();
-        for (int i = 0; i < iface->xfer_num; i++) {
-            if (iface->xfer_list[i] == out_xfer) {
-                iface->free_xfer_list[i] = out_xfer;
-                iface->xfer_list[i] = NULL;
+        iface->xfer_list[i] = NULL;
+        iface->free_xfer_list[i] = completed;
+        if (err == ESP_OK) {
+            if (completed->status != USB_TRANSFER_STATUS_COMPLETED) err = ESP_FAIL;
+            // ESP-IDF reports an overall completion even for skipped ISO packets.
+            for (int j = 0; err == ESP_OK && j < iface->packet_num; ++j) {
+                if (completed->isoc_packet_desc[j].status != USB_TRANSFER_STATUS_COMPLETED ||
+                    completed->isoc_packet_desc[j].actual_num_bytes !=
+                    completed->isoc_packet_desc[j].num_bytes) {
+                    packet = j;
+                    err = ESP_FAIL;
+                }
+            }
+            if (completed->actual_num_bytes != completed->num_bytes) err = ESP_FAIL;
+        }
+    }
+
+    for (int i = 0; err == ESP_OK && i < iface->xfer_num; ++i) {
+        usb_transfer_t *xfer = iface->free_xfer_list[i];
+        if (!xfer) continue;
+        if (_ring_buffer_get_len(iface->ringbuf) < block) break;
+        stage = "ring read";
+        size_t copied = 0;
+        err = _ring_buffer_pop(iface->ringbuf, xfer->data_buffer, block, &copied, 0);
+        if (err != ESP_OK || copied != block) {
+            err = ESP_FAIL;
+            break;
+        }
+
+        // A completion can run after the sender sampled queue depth, or a
+        // delayed callback can still occupy a slot after its audio is over.
+        // Check again under the pump lock, immediately before handing off.
+        TickType_t now = xTaskGetTickCount();
+        if (iface->tx_require_previous) {
+            bool queued = false;
+            for (int j = 0; j < iface->xfer_num; ++j) {
+                if (iface->xfer_list[j]) { queued = true; break; }
+            }
+            // KX3 full speed uses one packet per USB frame. Allow for the
+            // first frame's scheduling lead and tick quantization.
+            if (!queued || (TickType_t)(now - iface->tx_first_tick) >=
+                           iface->tx_queued_ticks + pdMS_TO_TICKS(5)) {
+                stage = "continuity";
+                err = ESP_ERR_TIMEOUT;
                 break;
             }
+        } else {
+            iface->tx_first_tick = now;
+            iface->tx_queued_ticks = 0;
         }
-        UAC_EXIT_CRITICAL();
-        // Notify user send done
+        stage = "submission";
+        err = usb_host_transfer_submit(xfer);
+        if (err == ESP_FAIL || err == ESP_ERR_TIMEOUT || err == ESP_ERR_NO_MEM) {
+            // One immediate retry of the same bytes. Never enqueue a later
+            // block first, spin on a broken pipe or retry an in-flight URB.
+            err = usb_host_transfer_submit(xfer);
+        }
+        if (err == ESP_OK || err == ESP_ERR_NOT_FINISHED) {
+            iface->free_xfer_list[i] = NULL;
+            iface->xfer_list[i] = xfer;
+        }
+        if (err == ESP_OK) {
+            iface->tx_queued_ticks += pdMS_TO_TICKS(iface->packet_num);
+            notify_done = true;
+        }
+    }
+
+    if (err != ESP_OK && iface->tx_error == ESP_OK) {
+        // Keep the failure visible to the writer even if it occurred in the
+        // completion task. Never continue a digital frame after a lost block.
+        iface->tx_error = err;
+        notify_error = true;
+    }
+    notify_done = err == ESP_OK && (notify_done || completed) &&
+                  _ring_buffer_get_len(iface->ringbuf) <= iface->ringbuf_threshold;
+    xSemaphoreGive(iface->ringbuf_mutex);
+    if (notify_error) {
+        ESP_LOGE(TAG, "USB audio OUT stopped at %s (packet %d): %s",
+                 stage, packet, esp_err_to_name(err));
+        uac_host_user_interface_callback(iface, UAC_HOST_DEVICE_EVENT_TRANSFER_ERROR);
+    } else if (notify_done) {
         uac_host_user_interface_callback(iface, UAC_HOST_DEVICE_EVENT_TX_DONE);
     }
+    return err;
 }
 
-/**
- * @brief UAC OUT Transfer complete callback
- *
- * @param[in] transfer  Pointer to transfer data structure
- */
 static void stream_tx_xfer_done(usb_transfer_t *out_xfer)
 {
-    assert(out_xfer);
-
-    uac_iface_t *iface = out_xfer->context;
-    assert(iface);
-
-    // If the iface is not active, cancel the transfer
-    if (iface->state != UAC_INTERFACE_STATE_ACTIVE) {
-        out_xfer->status = USB_TRANSFER_STATUS_CANCELED;
-    }
-
-    switch (out_xfer->status) {
-    case USB_TRANSFER_STATUS_COMPLETED: {
-        // Submit the next transfer
-        stream_tx_xfer_submit(out_xfer);
-        return;
-    }
-    case USB_TRANSFER_STATUS_NO_DEVICE:
-    case USB_TRANSFER_STATUS_CANCELED:
-        // User is notified about device disconnection from usb_event_cb
-        // No need to do anything
-        return;
-    default:
-        // Any other error, add the transfer to free list
-        UAC_ENTER_CRITICAL();
-        for (int i = 0; i < iface->xfer_num; i++) {
-            if (iface->xfer_list[i] == out_xfer) {
-                iface->free_xfer_list[i] = out_xfer;
-                iface->xfer_list[i] = NULL;
-                break;
-            }
-        }
-        UAC_EXIT_CRITICAL();
-        break;
-    }
-
-    ESP_LOGE(TAG, "Transfer failed, status %d", out_xfer->status);
-    // Notify user about transfer or any other error
-    uac_host_user_interface_callback(iface, UAC_HOST_DEVICE_EVENT_TRANSFER_ERROR);
+    (void)stream_tx_pump(out_xfer->context, out_xfer);
 }
 
 /**
@@ -1543,7 +1572,10 @@ static esp_err_t uac_host_interface_suspend(uac_iface_t *iface)
     UAC_RETURN_ON_INVALID_ARG(iface->free_xfer_list);
     UAC_RETURN_ON_FALSE(is_interface_in_list(iface), ESP_ERR_NOT_FOUND, "Interface handle not found");
     UAC_RETURN_ON_FALSE((UAC_INTERFACE_STATE_ACTIVE == iface->state), ESP_ERR_INVALID_STATE, "Interface wrong state");
+    // Wait for a running OUT submission before stopping its endpoint.
+    xSemaphoreTake(iface->ringbuf_mutex, portMAX_DELAY);
     iface->state = UAC_INTERFACE_STATE_SUSPENDING;
+    xSemaphoreGive(iface->ringbuf_mutex);
 
     // Set Interface alternate setting to 0
     usb_setup_packet_t usb_request;
@@ -1650,7 +1682,8 @@ static esp_err_t uac_host_interface_resume(uac_iface_t *iface)
         }
     } else if (iface->dev_info.type == UAC_STREAM_TX) {
         assert(!(iface->iface_alt[iface->cur_alt].ep_addr & USB_B_ENDPOINT_ADDRESS_EP_DIR_MASK));
-        // for TX, we submit the first transfer with data 0 to make the speaker quiet
+        iface->tx_error = ESP_OK;
+        iface->tx_require_previous = false;
         for (int i = 0; i < iface->xfer_num; i++) {
             assert(iface->free_xfer_list[i]);
             iface->free_xfer_list[i]->device_handle = iface->parent->dev_hdl;
@@ -2765,57 +2798,80 @@ esp_err_t uac_host_device_read(uac_host_device_handle_t uac_dev_handle, uint8_t 
     return ESP_OK;
 }
 
+esp_err_t uac_host_device_tx_begin(uac_host_device_handle_t uac_dev_handle)
+{
+    uac_iface_t *iface = get_iface_by_handle(uac_dev_handle);
+    UAC_RETURN_ON_INVALID_ARG(iface);
+    UAC_RETURN_ON_ERROR(uac_host_interface_try_lock(iface, DEFAULT_CTRL_XFER_TIMEOUT_MS), "Unable to lock UAC Interface");
+    esp_err_t err = ESP_OK;
+    xSemaphoreTake(iface->ringbuf_mutex, portMAX_DELAY);
+    if (iface->state != UAC_INTERFACE_STATE_ACTIVE || iface->dev_info.type != UAC_STREAM_TX) {
+        err = ESP_ERR_INVALID_STATE;
+    } else {
+        for (int i = 0; i < iface->xfer_num; ++i) {
+            if (iface->xfer_list[i]) {
+                err = ESP_ERR_NOT_FINISHED;
+                break;
+            }
+        }
+        if (err == ESP_OK) {
+            // A stopped sender can leave a partial transfer. Never key the
+            // next message with bytes left over from the preceding one.
+            _ring_buffer_flush(iface->ringbuf);
+            iface->tx_error = ESP_OK;
+            iface->tx_require_previous = false;
+        }
+    }
+    xSemaphoreGive(iface->ringbuf_mutex);
+    uac_host_interface_unlock(iface);
+    return err;
+}
+
+esp_err_t uac_host_device_tx_window(uac_host_device_handle_t uac_dev_handle, unsigned *pending, bool require_previous)
+{
+    UAC_RETURN_ON_INVALID_ARG(pending);
+    *pending = 0;
+    uac_iface_t *iface = get_iface_by_handle(uac_dev_handle);
+    UAC_RETURN_ON_INVALID_ARG(iface);
+    UAC_RETURN_ON_ERROR(uac_host_interface_try_lock(iface, 10), "Unable to lock UAC Interface");
+    if (xSemaphoreTake(iface->ringbuf_mutex, pdMS_TO_TICKS(10)) != pdTRUE) {
+        uac_host_interface_unlock(iface);
+        return ESP_ERR_TIMEOUT;
+    }
+    esp_err_t err = ESP_ERR_INVALID_STATE;
+    if (iface->state == UAC_INTERFACE_STATE_ACTIVE && iface->dev_info.type == UAC_STREAM_TX) {
+        err = iface->tx_error;
+        iface->tx_require_previous = require_previous;
+        for (int i = 0; i < iface->xfer_num; ++i) {
+            if (iface->xfer_list[i]) ++*pending;
+        }
+    }
+    xSemaphoreGive(iface->ringbuf_mutex);
+    uac_host_interface_unlock(iface);
+    return err;
+}
+
 esp_err_t uac_host_device_write(uac_host_device_handle_t uac_dev_handle, uint8_t *data, uint32_t size, uint32_t timeout)
 {
     uac_iface_t *iface = get_iface_by_handle(uac_dev_handle);
     UAC_RETURN_ON_INVALID_ARG(iface);
     UAC_RETURN_ON_INVALID_ARG(data);
-
-    // Only guarantee the data is written to the ringbuffer, in the case
-    // 1. the interface is active when the write is called
-    // Data will not be sent to the device and dropped in any of the following cases:
-    // 1. the pipe state changed to inactive during or after the ringbuffer write
-    // 2. the pipe state changed to inactive during continuous transfer submit
-    UAC_RETURN_ON_ERROR(uac_host_interface_try_lock(iface, DEFAULT_CTRL_XFER_TIMEOUT_MS), "Unable to lock UAC Interface");
-    if (UAC_INTERFACE_STATE_ACTIVE != iface->state) {
+    // A stream write must not wait for the full control-transfer timeout.
+    const uint32_t lock_ms = timeout < pdMS_TO_TICKS(DEFAULT_CTRL_XFER_TIMEOUT_MS)
+                           ? pdTICKS_TO_MS(timeout) : DEFAULT_CTRL_XFER_TIMEOUT_MS;
+    UAC_RETURN_ON_ERROR(uac_host_interface_try_lock(iface, lock_ms), "Unable to lock UAC Interface");
+    if (iface->state != UAC_INTERFACE_STATE_ACTIVE || iface->dev_info.type != UAC_STREAM_TX) {
         uac_host_interface_unlock(iface);
         return ESP_ERR_INVALID_STATE;
     }
+    xSemaphoreTake(iface->ringbuf_mutex, portMAX_DELAY);
+    esp_err_t err = iface->tx_error;
+    xSemaphoreGive(iface->ringbuf_mutex);
+    // Completions must be able to drain a full ring during a blocking push.
+    if (err == ESP_OK) err = _ring_buffer_push(iface->ringbuf, data, size, timeout);
+    if (err == ESP_OK) err = stream_tx_pump(iface, NULL);
     uac_host_interface_unlock(iface);
-
-    esp_err_t ret = _ring_buffer_push(iface->ringbuf, data, size, timeout);
-
-    if (ESP_OK != ret) {
-        ESP_LOGD(TAG, "TX Ringbuffer write failed");
-        return ret;
-    }
-
-    // We need to submit the transfer if there is free transfer in the list
-    for (int i = 0; i < iface->xfer_num; i++) {
-        UAC_ENTER_CRITICAL();
-        if (iface->free_xfer_list[i]) {
-            size_t data_len = _ring_buffer_get_len(iface->ringbuf);
-            if (data_len == 0) {
-                goto exit_critical;
-            }
-            // if interface state changed to inactive during blocking write
-            // we need to return invalid state to safely exit the write function
-            if (UAC_INTERFACE_STATE_ACTIVE != iface->state) {
-                ret = ESP_ERR_INVALID_STATE;
-                goto exit_critical;
-            }
-            iface->xfer_list[i] = iface->free_xfer_list[i];
-            iface->free_xfer_list[i] = NULL;
-            iface->xfer_list[i]->status = USB_TRANSFER_STATUS_COMPLETED;
-            UAC_EXIT_CRITICAL();
-            stream_tx_xfer_submit(iface->xfer_list[i]);
-            UAC_ENTER_CRITICAL();
-        }
-exit_critical:
-        UAC_EXIT_CRITICAL();
-    }
-
-    return ret;
+    return err;
 }
 
 esp_err_t uac_host_get_device_info(uac_host_device_handle_t uac_dev_handle, uac_host_dev_info_t *uac_dev_info)

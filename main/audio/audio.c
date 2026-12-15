@@ -1,7 +1,9 @@
 #include "audio.h"
+#include "util/kx3_tx_quiet.h"
 #include "kx3_tx_pcm.h"
 #include "cat.h"          // cat_is_ready - the dead-stream watchdog's CAT-alive test
 #include "kx3_port.h"
+#include "sstv/microphone.h"
 #include "ft8/message.h"
 #include "ft8/encode.h"
 #include "ft8/constants.h"
@@ -73,7 +75,8 @@ typedef struct {
 static TaskHandle_t s_audio_task = NULL;
 static QueueHandle_t s_evt_queue = NULL;
 static uac_host_device_handle_t s_uac_dev = NULL;
-static uac_host_device_handle_t s_uac_tx_dev = NULL;
+static _Atomic(uac_host_device_handle_t) s_uac_tx_dev;
+static atomic_uint s_tx_io_users;
 static volatile bool s_tx_test_active = false;
 /* Assembled PCB, 2026-10-18: OUT1 -18 dB with MIC gain10 gives four ALC
  * bars,1W RF and SWR1.0 into20W dummy load at7.074MHz DATA A. Retain the
@@ -83,6 +86,8 @@ static volatile int s_tx_output_db = -18;
 static volatile bool s_tx_keyed_test_active = false;
 static volatile bool s_tx_keyed_test_stop_requested = false;
 static volatile bool s_tx_digital_test_active = false;
+static atomic_bool s_ftx_pcm_active;
+bool kx3_tx_quiet_active(void) { return atomic_load(&s_ftx_pcm_active); }
 static audio_tx_digital_stats_t s_tx_digital_stats;
 static uint8_t s_tx_digital_tones[FT4_NN];
 #endif
@@ -207,7 +212,11 @@ bool audio_kx3_spur_compatible(void)
 // Set when the UAC stream (re)starts; cleared on the first batch of real
 // samples, at which point the flat-spectrum floor is re-seeded so a stale
 // floor from before a QMX power cycle doesn't linger.
-static volatile bool s_flat_reset_pending = false;
+static atomic_bool s_flat_reset_pending = false;
+#if KX3_PORT_RECEIVE_ONLY
+static int64_t s_rx_last_data_us;
+#define KX3_RX_FLOOR_GAP_US 500000  /* tolerate normal USB transfer batching */
+#endif
 
 // Consumer (stub DSP) stats
 // Forward decls
@@ -275,6 +284,7 @@ esp_err_t audio_init(void)
      * Returning here leaves the ring, the IQ-balance state and the heap
      * watchdog exactly as the USB path has them, so line_in.c only has to
      * supply samples. */
+    if (sstv_mic_active()) return ESP_OK;
     if (rx_source_is_real(settings_get_rx_source())) {
         ESP_LOGW(TAG, "RX source is %s - UAC host driver NOT installed",
                  rx_source_str(settings_get_rx_source()));
@@ -453,9 +463,43 @@ uint32_t audio_rx_source_rate_hz(void)
 
 static atomic_bool s_playback_owned;
 
+// Pin only individual driver calls. Disconnect removes the handle first,
+// then waits for current calls without waiting for CAT or the whole message.
+static uac_host_device_handle_t tx_io_begin(void)
+{
+    atomic_fetch_add(&s_tx_io_users, 1);
+    uac_host_device_handle_t dev = atomic_load(&s_uac_tx_dev);
+    if (!dev) atomic_fetch_sub(&s_tx_io_users, 1);
+    return dev;
+}
+
+static void tx_io_end(void)
+{
+    atomic_fetch_sub(&s_tx_io_users, 1);
+}
+
+static uac_host_device_handle_t tx_detach(void)
+{
+    uac_host_device_handle_t dev = atomic_exchange(&s_uac_tx_dev, NULL);
+    if (!dev) return NULL;
+#if KX3_PORT_TX_BENCH_ENABLED
+    s_tx_digital_test_active = false;
+#endif
+    while (atomic_load(&s_tx_io_users)) vTaskDelay(1);
+    return dev;
+}
+
 bool audio_tx_claim_playback(void)
 {
-    return s_uac_tx_dev && !atomic_exchange(&s_playback_owned, true);
+    if (atomic_exchange(&s_playback_owned, true)) return false;
+    uac_host_device_handle_t dev = tx_io_begin();
+    bool ready = dev && uac_host_device_tx_begin(dev) == ESP_OK && dev == s_uac_tx_dev;
+    if (dev) tx_io_end();
+    if (!ready) {
+        atomic_store(&s_playback_owned, false);
+        return false;
+    }
+    return true;
 }
 
 void audio_tx_release_playback(void)
@@ -481,10 +525,11 @@ esp_err_t audio_tx_set_output_db(int db)
     if (atomic_load(&s_playback_owned) || s_tx_keyed_test_active || s_tx_digital_test_active ||
         cat_kx3_is_transmitting()) return ESP_ERR_INVALID_STATE;
 #endif
-    uac_host_device_handle_t dev = s_uac_tx_dev;
+    uac_host_device_handle_t dev = tx_io_begin();
     if (!dev) return ESP_ERR_INVALID_STATE;
 
     esp_err_t err = uac_host_device_set_volume_db(dev, (int16_t)(db * 256));
+    tx_io_end();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "KX3 playback OUT1 level %d dB failed: 0x%x (%s)",
                  db, err, esp_err_to_name(err));
@@ -499,12 +544,14 @@ esp_err_t audio_tx_write_frames(const int16_t *stereo, size_t frames,
                                 uint32_t timeout_ms)
 {
     if (!stereo || frames == 0) return ESP_ERR_INVALID_ARG;
-    uac_host_device_handle_t dev = s_uac_tx_dev;
-    if (!dev) return ESP_ERR_INVALID_STATE;
     if (frames > UINT32_MAX / (sizeof(int16_t) * 2U)) return ESP_ERR_INVALID_SIZE;
-    return uac_host_device_write(dev, (uint8_t *)stereo,
-                                 (uint32_t)(frames * sizeof(int16_t) * 2U),
-                                 pdMS_TO_TICKS(timeout_ms));
+    uac_host_device_handle_t dev = tx_io_begin();
+    if (!dev) return ESP_ERR_INVALID_STATE;
+    esp_err_t err = uac_host_device_write(dev, (uint8_t *)stereo,
+                                          (uint32_t)(frames * sizeof(int16_t) * 2U),
+                                          pdMS_TO_TICKS(timeout_ms));
+    tx_io_end();
+    return err;
 }
 
 bool audio_tx_test_active(void)
@@ -613,9 +660,8 @@ static void audio_tx_keyed_test_task(void *arg)
     }
 
     if (s_tx_keyed_test_stop_requested) goto done;
-    esp_err_t begin_err = extended ? cat_kx3_tx_bench_begin_stream(
-        cat_get_frequency() + 1000U, cat_get_frequency() + 1000U)
-                                   : cat_kx3_tx_bench_begin();
+    esp_err_t begin_err = cat_kx3_tx_tone_begin(cat_get_frequency(), extended,
+                                                &s_tx_keyed_test_stop_requested);
     if (begin_err != ESP_OK) goto done;
 
     TickType_t wake = xTaskGetTickCount();
@@ -639,7 +685,8 @@ static void audio_tx_keyed_test_task(void *arg)
         if (audio_tx_write_frames(silence, 480, 100) != ESP_OK) break;
         vTaskDelay(pdMS_TO_TICKS(10));
     }
-    cat_kx3_tx_bench_end();
+    if (cat_kx3_tx_bench_end() != ESP_OK)
+        ESP_LOGE(TAG, "KX3 calibration: receive confirmation pending");
 
 done:
     s_tx_keyed_test_active = false;
@@ -720,6 +767,47 @@ static bool digital_pcm_protocol(audio_tx_digital_protocol_t protocol,
     return true;
 }
 
+/* One full-speed OUT transfer is four 10 ms writes. Keep at most three
+ * transfers in flight, counting the one playing. Only wait at transfer
+ * boundaries and never hold a driver lock between polls. */
+#if defined(ESP_PLATFORM) && (CONFIG_UAC_NUM_PACKETS_PER_URB != 40 || CONFIG_UAC_NUM_ISOC_URBS < 3)
+#error KX3 USB playback requires 40 packets per transfer and at least three transfers
+#endif
+bool audio_tx_usb_wait(const audio_tx_stream_t *stream, bool expect_audio, bool drain)
+{
+    audio_tx_digital_stats_t *stats = stream->stats;
+    const int64_t deadline = esp_timer_get_time() + (drain ? 180000 : 60000);
+    for (;;) {
+        if (!stream->running(stream->context)) return false;
+        unsigned pending;
+        uac_host_device_handle_t dev = tx_io_begin();
+        if (!dev) break;
+        esp_err_t err = uac_host_device_tx_window(dev, &pending, expect_audio);
+        tx_io_end();
+        if (err != ESP_OK) break;
+        if (stats && pending > stats->peak_pending)
+            stats->peak_pending = pending;
+        if (expect_audio && !pending) {
+            // The preceding tone finished before its successor was ready.
+            // Never restart the isochronous pipe halfway through a message.
+            if (stats) stats->queue_empty++;
+            break;
+        }
+        if (drain ? pending == 0 : pending < 3)
+            return stream->running(stream->context);
+        if (esp_timer_get_time() >= deadline) break;
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+    if (stats) stats->write_errors++;
+    return false;
+}
+
+static bool ftx_stream_running(const volatile void *context)
+{
+    const volatile bool *cancel = context;
+    return s_tx_digital_test_active && !(cancel && *cancel);
+}
+
 static bool audio_tx_digital_run_impl(audio_tx_digital_protocol_t protocol,
                                       const uint8_t *tones, size_t tone_count,
                                       float base_hz, bool bench_prefill,
@@ -736,6 +824,14 @@ static bool audio_tx_digital_run_impl(audio_tx_digital_protocol_t protocol,
     static int16_t silence[480 * 2];
     memset(silence, 0, sizeof(silence));
     bool keyed = false;
+    // All validated FT8, FT4 and JS8 messages share the same USB pacing.
+    // Keep the independent WSPR and fixed bench waveforms on their own cadence.
+    const bool paced = !bench_prefill && protocol != AUDIO_TX_DIGITAL_WSPR;
+    const audio_tx_stream_t stream = {
+        .running = ftx_stream_running, .context = cancel, .stats = &s_tx_digital_stats
+    };
+    unsigned saved_priority = 0;
+    int64_t last_submit_us = 0;
 
     kx3_tx_pcm_t synth;
     if ((pulse_count && !pulse) || !kx3_tx_pcm_init(&synth, pcm_protocol, tones,
@@ -765,13 +861,18 @@ static bool audio_tx_digital_run_impl(audio_tx_digital_protocol_t protocol,
     const uint32_t rf_lo = dial + (uint32_t)floorf(base_hz);
     const uint32_t rf_hi = dial + (uint32_t)ceilf(base_hz +
         synth.max_tone * (float)KX3_AUDIO_SAMPLE_RATE / synth.samples_per_symbol);
-    esp_err_t begin_err = bench_prefill ? cat_kx3_tx_bench_begin_stream(rf_lo, rf_hi)
-                                        : cat_kx3_tx_stream_begin_live(rf_lo, rf_hi);
+    if (paced) atomic_store(&s_ftx_pcm_active, true);
+    esp_err_t begin_err = cat_kx3_tx_pcm_begin(dial, rf_lo, rf_hi, bench_prefill,
+                                               &s_tx_digital_test_active, cancel);
     if (begin_err != ESP_OK) {
-        s_tx_digital_stats.watchdog_errors++;
+        if (begin_err != ESP_ERR_INVALID_STATE) s_tx_digital_stats.watchdog_errors++;
         goto done;
     }
     keyed = true;
+    if (paced) {
+        saved_priority = uxTaskPriorityGet(NULL);
+        if (saved_priority < 4) vTaskPrioritySet(NULL, 4);
+    }
 
     TickType_t wake = xTaskGetTickCount();
     int64_t target_us = esp_timer_get_time();
@@ -779,44 +880,94 @@ static bool audio_tx_digital_run_impl(audio_tx_digital_protocol_t protocol,
            !(cancel && *cancel)) {
         size_t frames = kx3_tx_pcm_render(&synth, pcm, 480);
         if (frames == 0) break;
+        const bool submit = paced && audio_tx_submits_transfer(s_tx_digital_stats.blocks_sent);
+        if (submit && !audio_tx_usb_wait(&stream, s_tx_digital_stats.blocks_sent >= 4, false))
+            goto done;
+        if (paced && (!s_tx_digital_test_active || (cancel && *cancel))) goto done;
         int64_t now = esp_timer_get_time();
         if (now > target_us + 3000) s_tx_digital_stats.late_blocks++;
-        esp_err_t err = audio_tx_write_frames(pcm, frames, 100);
+        if (now - target_us > s_tx_digital_stats.max_late_us)
+            s_tx_digital_stats.max_late_us = (uint32_t)(now - target_us);
+        esp_err_t err = audio_tx_write_frames(pcm, frames, paced ? 10 : 100);
         if (err != ESP_OK) {
             s_tx_digital_stats.write_errors++;
             ESP_LOGE(TAG, "KX3 %s PCM write stopped at frame %" PRIu32
                           ": 0x%x (%s)",
                      name, s_tx_digital_stats.frames_sent,
                      err, esp_err_to_name(err));
-            break;
+            // A failed stream cannot carry the normal silence tail. Return
+            // to receive immediately and report this write failure once.
+            goto done;
         }
         s_tx_digital_stats.frames_sent += (uint32_t)frames;
         s_tx_digital_stats.blocks_sent++;
+        if (submit) {
+            int64_t sent = esp_timer_get_time();
+            if (last_submit_us && sent - last_submit_us > s_tx_digital_stats.max_submit_gap_us)
+                s_tx_digital_stats.max_submit_gap_us = (uint32_t)(sent - last_submit_us);
+            last_submit_us = sent;
+        }
+        if (paced && (!s_tx_digital_test_active || (cancel && *cancel))) goto done;
 
         if ((s_tx_digital_stats.blocks_sent % 50U) == 0U &&
             cat_kx3_tx_bench_stream_heartbeat() != ESP_OK) {
             s_tx_digital_stats.watchdog_errors++;
+            if (paced) goto done;
             break;
         }
-        target_us += (int64_t)frames * 1000000LL / KX3_AUDIO_SAMPLE_RATE;
-        vTaskDelayUntil(&wake, pdMS_TO_TICKS(10));
+        const unsigned gap = paced ? audio_tx_pacing_ms(s_tx_digital_stats.blocks_sent) : 10;
+        if (!gap) continue;
+        target_us += (int64_t)frames * 1000000LL / KX3_AUDIO_SAMPLE_RATE + (gap - 10) * 1000;
+        vTaskDelayUntil(&wake, pdMS_TO_TICKS(gap));
     }
 
+    if (paced && (!s_tx_digital_test_active || (cancel && *cancel) || !kx3_tx_pcm_done(&synth)))
+        goto done;
     /* Silence is sent while still keyed. Renew once first so cleanup retains
-     * its full two-second safety window even after a complete FT8 burst. */
-    if (keyed) cat_kx3_tx_bench_stream_heartbeat();
-    for (unsigned block = 0; block < 20 && s_uac_tx_dev; ++block) {
-        if (audio_tx_write_frames(silence, 480, 100) != ESP_OK) {
+     * its full two-second safety window even after a complete message. */
+    if (cat_kx3_tx_bench_stream_heartbeat() != ESP_OK) {
+        s_tx_digital_stats.watchdog_errors++;
+        goto done;
+    }
+    // JS8 Fast and Turbo leave two or three 10 ms blocks in the last
+    // transfer. Finish it under the same continuity guard as the tones,
+    // then queue five whole silence transfers. Padding is never message data.
+    const unsigned pad = paced ? audio_tx_pad_blocks(s_tx_digital_stats.blocks_sent) : 0;
+    for (unsigned block = 0; block < pad + 20 && s_uac_tx_dev; ++block) {
+        if (paced && (!s_tx_digital_test_active || (cancel && *cancel))) goto done;
+        const bool submit = paced && audio_tx_submits_transfer(s_tx_digital_stats.blocks_sent + block);
+        if (submit && !audio_tx_usb_wait(&stream, block < pad, false)) goto done;
+        if (audio_tx_write_frames(silence, 480, paced ? 10 : 100) != ESP_OK) {
             s_tx_digital_stats.write_errors++;
+            if (paced) goto done;
             break;
         }
+        if (submit && block < pad) {
+            const int64_t gap_us = esp_timer_get_time() - last_submit_us;
+            if (gap_us > s_tx_digital_stats.max_submit_gap_us)
+                s_tx_digital_stats.max_submit_gap_us = (uint32_t)gap_us;
+        }
+        if (paced && (!s_tx_digital_test_active || (cancel && *cancel))) goto done;
         vTaskDelay(pdMS_TO_TICKS(10));
     }
+    if (paced && !audio_tx_usb_wait(&stream, false, true)) goto done;
 
 done:
-    if (keyed) cat_kx3_tx_bench_end();
+    if (keyed && cat_kx3_tx_bench_end() != ESP_OK) {
+        s_tx_digital_stats.rx_unconfirmed = true;
+        ESP_LOGE(TAG, "KX3 %s: receive confirmation pending", name);
+    }
+    if (paced) {
+        if (keyed && saved_priority < 4) vTaskPrioritySet(NULL, saved_priority);
+        atomic_store(&s_ftx_pcm_active, false);
+        ESP_LOGI(TAG, "KX3 %s OUT peak_pending=%" PRIu32 " empty=%" PRIu32
+                      " max_late_us=%" PRIu32 " max_submit_gap_us=%" PRIu32,
+                 name, s_tx_digital_stats.peak_pending, s_tx_digital_stats.queue_empty,
+                 s_tx_digital_stats.max_late_us, s_tx_digital_stats.max_submit_gap_us);
+    }
     if (pulse) heap_caps_free(pulse);
-    bool complete = keyed && s_tx_digital_test_active && !(cancel && *cancel) &&
+    bool complete = keyed && !s_tx_digital_stats.rx_unconfirmed &&
+                    s_tx_digital_test_active && !(cancel && *cancel) &&
                     s_tx_digital_stats.total_frames > 0 &&
                     s_tx_digital_stats.frames_sent ==
                         s_tx_digital_stats.total_frames &&
@@ -910,7 +1061,7 @@ bool audio_tx_digital_test_start(audio_tx_digital_protocol_t protocol)
 
 void audio_request_reset(void)
 {
-    s_flat_reset_pending = true;
+    atomic_store(&s_flat_reset_pending, true);
 }
 
 static void uac_lib_event_cb(uint8_t addr, uint8_t iface_num,
@@ -946,8 +1097,7 @@ static void uac_dev_event_cb(uac_host_device_handle_t dev_hdl,
         e.kind = AE_TRANSFER_ERROR;
         break;
     case UAC_HOST_DRIVER_EVENT_DISCONNECTED:
-        e.kind = (dev_hdl == s_uac_tx_dev) ? AE_TX_DISCONNECTED
-                                           : AE_RX_DISCONNECTED;
+        e.kind = arg == &s_uac_tx_dev ? AE_TX_DISCONNECTED : AE_RX_DISCONNECTED;
         break;
     default:
         return;
@@ -1154,9 +1304,10 @@ static bool process_rx(void)
                                              sizeof(raw) - s_carry_len,
                                              &bytes_read, to);
         if (err != ESP_OK || bytes_read == 0) {
-            // No data this poll: the QMX may be mid power-cycle. Mark the
-            // flat-spectrum floor for re-seeding once real samples resume.
-            s_flat_reset_pending = true;
+#if !KX3_PORT_RECEIVE_ONLY
+            audio_request_reset();
+#endif
+            // Every healthy KX3 batch ends with a nonblocking empty read.
             return got_data;
         }
 
@@ -1176,20 +1327,32 @@ static bool process_rx(void)
         s_carry_len = rem;
 
         if (pairs == 0) {
-            s_flat_reset_pending = true;
+#if !KX3_PORT_RECEIVE_ONLY
+            audio_request_reset();
+#endif
             return got_data;
         }
         got_data = true;
 
-        if (s_flat_reset_pending) {
-            s_flat_reset_pending = false;
-            ui_flat_mode_reset();
-        }
+        bool reset_floor = atomic_exchange(&s_flat_reset_pending, false);
+#if KX3_PORT_RECEIVE_ONLY
+        int64_t now_us = esp_timer_get_time();
+        if (s_rx_last_data_us && now_us - s_rx_last_data_us >= KX3_RX_FLOOR_GAP_US)
+            reset_floor = true;
+        s_rx_last_data_us = now_us;
+#endif
+        if (reset_floor) ui_flat_mode_reset();
 
         int16_t local_peak_L = s_peak_left;
         int16_t local_peak_R = s_peak_right;
 
-        for (size_t i = 0; i < pairs; i++) {
+        // Drain USB IN on time, retaining frame alignment and the capture
+        // clock. Do not put our own transmit audio into the monitor.
+        const bool ftx_tx = kx3_tx_quiet_active();
+        if (ftx_tx) {
+            memset(decoded, 0, pairs * 2 * sizeof(*decoded));
+        }
+        for (size_t i = 0; !ftx_tx && i < pairs; i++) {
             const uint8_t *p = raw + frame_bytes * i;
             int32_t Ls;
             int32_t Rs;
@@ -1237,7 +1400,7 @@ static bool process_rx(void)
         // decode" claim did not reproduce once isolated from the actual root
         // cause (a priority-6 consumer task preempting fft_task - see
         // rx_audio.c). See memory project_rx_audio_track.md for the A/B.
-        dsp_rxaudio_forward(decoded, pairs);
+        if (!ftx_tx) dsp_rxaudio_forward(decoded, pairs);
         // Loop back for another non-blocking drain read.
     }
 }
@@ -1312,7 +1475,10 @@ static esp_err_t open_and_start(uint8_t addr, uint8_t iface_num)
     s_peak_left = 0;
     s_peak_right = 0;
     s_dropped_this_period = 0;
-    s_flat_reset_pending = true;
+#if KX3_PORT_RECEIVE_ONLY
+    s_rx_last_data_us = 0;
+#endif
+    audio_request_reset();
 
     ESP_LOGI(TAG, "UAC stream started: %lu Hz, %u ch, %u-bit",
              (unsigned long)s_sample_freq, s_channels, s_bit_res);
@@ -1327,9 +1493,10 @@ static esp_err_t open_tx_and_start(uint8_t addr, uint8_t iface_num)
         .buffer_size = 48 * 1024,
         .buffer_threshold = 12 * 1024,
         .callback = uac_dev_event_cb,
-        .callback_arg = NULL,
+        .callback_arg = &s_uac_tx_dev,
     };
-    esp_err_t err = uac_host_device_open(&dev_cfg, &s_uac_tx_dev);
+    uac_host_device_handle_t dev = NULL;
+    esp_err_t err = uac_host_device_open(&dev_cfg, &dev);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "TX device_open(addr=%u iface=%u) failed: 0x%x (%s)",
                  addr, iface_num, err, esp_err_to_name(err));
@@ -1338,15 +1505,14 @@ static esp_err_t open_tx_and_start(uint8_t addr, uint8_t iface_num)
     }
 
     uac_host_dev_alt_param_t alt = {0};
-    err = uac_host_get_device_alt_param(s_uac_tx_dev, 1, &alt);
+    err = uac_host_get_device_alt_param(dev, 1, &alt);
     if (err != ESP_OK || alt.channels != KX3_AUDIO_CHANNELS ||
         alt.bit_resolution != KX3_AUDIO_BITS ||
         alt.sample_freq[0] != KX3_AUDIO_SAMPLE_RATE) {
         ESP_LOGE(TAG, "bridge playback format mismatch: err=0x%x got %lu Hz %u ch %u-bit",
                  err, (unsigned long)alt.sample_freq[0], alt.channels,
                  alt.bit_resolution);
-        uac_host_device_close(s_uac_tx_dev);
-        s_uac_tx_dev = NULL;
+        uac_host_device_close(dev);
         return err == ESP_OK ? ESP_ERR_NOT_SUPPORTED : err;
     }
 
@@ -1356,20 +1522,20 @@ static esp_err_t open_tx_and_start(uint8_t addr, uint8_t iface_num)
         .sample_freq = alt.sample_freq[0],
         .flags = 0,
     };
-    err = uac_host_device_start(s_uac_tx_dev, &stream_cfg);
+    err = uac_host_device_start(dev, &stream_cfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "bridge playback start failed: 0x%x (%s)",
                  err, esp_err_to_name(err));
-        uac_host_device_close(s_uac_tx_dev);
-        s_uac_tx_dev = NULL;
+        uac_host_device_close(dev);
         return err;
     }
     // The bridge boots at its conservative -37 dB OUT1 level. Reapply the
     // session's selected calibration level on every playback reconnect.
-    esp_err_t mute_err = uac_host_device_set_mute(s_uac_tx_dev, false);
+    esp_err_t mute_err = uac_host_device_set_mute(dev, false);
     if (mute_err != ESP_OK && mute_err != ESP_ERR_NOT_SUPPORTED) {
         ESP_LOGW(TAG, "bridge playback USB unmute returned 0x%x", mute_err);
     }
+    atomic_store(&s_uac_tx_dev, dev);
     esp_err_t level_err = audio_tx_set_output_db(s_tx_output_db);
     if (level_err != ESP_OK) {
         ESP_LOGW(TAG, "bridge playback level restore returned 0x%x", level_err);
@@ -1418,10 +1584,12 @@ static void audio_task(void *arg)
                 break;
             case AE_TX_DISCONNECTED:
                 ESP_LOGW(TAG, "UAC playback disconnected, cleaning up");
-                if (s_uac_tx_dev) {
-                    uac_host_device_stop(s_uac_tx_dev);
-                    uac_host_device_close(s_uac_tx_dev);
-                    s_uac_tx_dev = NULL;
+                if (e.handle == s_uac_tx_dev) {
+                    uac_host_device_handle_t detached = tx_detach();
+                    if (detached) {
+                        uac_host_device_stop(detached);
+                        uac_host_device_close(detached);
+                    }
                 }
                 break;
             default:
@@ -1470,13 +1638,12 @@ static void audio_task(void *arg)
 void audio_usb_shutdown(void)
 {
     uac_host_device_handle_t dev = s_uac_dev;
-    uac_host_device_handle_t tx_dev = s_uac_tx_dev;
+    uac_host_device_handle_t tx_dev = tx_detach();
     if (!dev && !tx_dev) {
         ESP_LOGI(TAG, "shutdown: no UAC device open");
         return;
     }
     s_uac_dev = NULL;              // audio_task's next poll sees no device
-    s_uac_tx_dev = NULL;
     vTaskDelay(pdMS_TO_TICKS(30)); // let an in-flight read return
 
     if (dev) {
