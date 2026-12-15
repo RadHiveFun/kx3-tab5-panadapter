@@ -1,4 +1,4 @@
-"""Install a Tab5 build or the packaged v2.3.0 image in the selected app slot."""
+"""Install a Tab5 build or a packaged Tab5 firmware image in the selected app slot."""
 import argparse
 import binascii
 import hashlib

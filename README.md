@@ -23,9 +23,13 @@ For the optional Xiegu XPA125B, **J5 ACC2 sense** connects to the KX3 **ACC2** j
 
 **First receive check.** Start with both devices off and connect the radio cables. Power on the KX3 first and set its menu items **RX I/Q** to **ON** and **RS232** to **38,400 baud**. Connect J1, power on the Tab5, then select **Audio Settings → KX3 sound-card adapter (USB) → Save**. On an active band, look for signals on the waterfall to verify I/Q. Turn the KX3 tuning dial and check that the Tab5 frequency follows to verify CAT.
 
-## Install the precompiled v2.3.0 firmware
+## Install the precompiled firmware
 
-Download the repository ZIP and extract it. It includes [the precompiled ESP32-P4 firmware](firmware/kx3-tab5-v2.3.0.bin). Run the commands below from the extracted folder in a VS Code **ESP-IDF Terminal**. Connect the computer to the Tab5 programming USB port.
+**[Download v2.3.1-dev.21 for Tab5](https://raw.githubusercontent.com/RadHiveFun/kx3-tab5-panadapter/main/firmware/kx3-tab5-v2.3.1-dev.21.bin)** · [Previous version v2.3.0](https://raw.githubusercontent.com/RadHiveFun/kx3-tab5-panadapter/main/firmware/kx3-tab5-v2.3.0.bin)
+
+The latest development build includes SSTV reception and USB transmit audio improvements for FT8, FT4, JS8 and RTTY. Its SHA-256 is `4d532c8ae65ba203110ab4767426887ab87d3bf5daf75c72f7cf7533ac157f03`.
+
+For the firmware and the USB updater together, [download the repository ZIP](https://github.com/RadHiveFun/kx3-tab5-panadapter/archive/refs/heads/main.zip) and extract it. Connect the computer to the Tab5 programming USB port. Run the appropriate command below from the extracted folder in a VS Code **ESP-IDF Terminal**.
 
 | Your Tab5                        | Installation                                                                                                                                                                                |
 | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -35,7 +39,7 @@ Download the repository ZIP and extract it. It includes [the precompiled ESP32-P
 **Update an existing KX3 installation**
 
 ```sh
-python tools/kx3_usb_update.py firmware/kx3-tab5-v2.3.0.bin
+python tools/kx3_usb_update.py firmware/kx3-tab5-v2.3.1-dev.21.bin
 ```
 
 The updater detects a single Espressif programming port. If several are connected, append the Tab5 port name.
@@ -43,12 +47,12 @@ The updater detects a single Espressif programming port. If several are connecte
 **Program a blank Tab5**
 
 ```sh
-python -m esptool --chip esp32p4 --port PORT write_flash 0x0 firmware/kx3-tab5-v2.3.0.bin
+python -m esptool --chip esp32p4 --port PORT write_flash 0x0 firmware/kx3-tab5-v2.3.1-dev.21.bin
 ```
 
 Replace `PORT` with your Tab5 port. Reserve the factory command for a blank device because writing from address zero overwrites the early flash partitions. If download mode is needed, hold the Tab5 power button until the green LED blinks, then release it. Restart the Tab5 normally if its display stays dark after flashing.
 
-Firmware SHA-256: `679a0497f7ce0f280ddcc99f708a066e77737fda76e2f030018033fcc943abcc`.
+To install v2.3.0 instead, use `firmware/kx3-tab5-v2.3.0.bin` in the appropriate command. Its SHA-256 is `679a0497f7ce0f280ddcc99f708a066e77737fda76e2f030018033fcc943abcc`.
 
 ## Receive SSTV pictures
 
@@ -62,7 +66,7 @@ For a phone test, tap **Mic test** on the Tab5, then **Restart?**. Wait for **In
 
 ## Build from source in VS Code
 
-The source builds **v2.3.1-dev.21**. During FT8, FT4, JS8 and RTTY transmissions the Tab5 queues extra USB audio and defers background work to reduce interruptions. If the audio queue runs dry during a message, the Tab5 requests a return to receive. The precompiled v2.3.0 download above is unchanged.
+The source and the latest precompiled firmware are both **v2.3.1-dev.21**. During FT8, FT4, JS8 and RTTY transmissions the Tab5 queues extra USB audio and defers background work to reduce interruptions. If the audio queue runs dry during a message, the Tab5 requests a return to receive.
 
 If a TF card save fails, the Tab5 keeps up to four complete SSTV pictures in RAM and retries automatically while powered on. Wait for **Saved to TF card** before restarting.
 
