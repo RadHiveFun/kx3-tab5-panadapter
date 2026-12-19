@@ -1,8 +1,5 @@
 #include "cat.h"
 #include "cat_keying_cmds.h"
-#if KX3_PORT_RECEIVE_ONLY
-#include "sstv/receiver.h"
-#endif
 #include "tx_band_guard.h"
 #include "tx_subnet.h"      /* T206 - the TX interlock, consulted before the band guard */
 #include "cw_txq.h"
@@ -33,6 +30,7 @@
 #include "ui_mode.h"
 #include "cw_screen_view.h"   // cw_screen_feed_decoded() (TB; RX path)
 #include "diag_log.h"
+#include "cw_speed.h"
 #include "cw_decode.h"   // TB; - the QMX decodes CW itself, we just read it
 #include "settings.h"     // cw_tx_offset_hz - the CW split maintainer reads it live
 #include "kx3_port.h"
@@ -598,6 +596,11 @@ static volatile int s_af_gain = -1;
  * manual 4.5), so a 0 sentinel here would make a real setting
  * indistinguishable from never having asked. */
 static volatile int s_keyer_wpm = -1;
+/* F36: while a keyboard send runs, the radio holds the SEND speed. See
+ * cw_speed.h. Written by the poll task only; s_tb_rx_us says whether the TB
+ * t-field below is recent enough to mean "still keying". */
+static cw_speed_t       s_cw_speed;
+static volatile int64_t s_tb_rx_us = 0;
 // Last RF gain read back via RG;, in dB (the radio's own unit here - unlike AG
 // there is no quarter-dB scaling). -1 = never read. This is the per-band "RF
 // gain (dB)" from the QMX's Band Configuration, 0-99, default 54.
@@ -682,6 +685,10 @@ static bool s_qmx_gps_source_internal = false;
  * them the same is what let us overwrite a GPS radio's clock in the first ~20 s
  * of a session, before the query had landed. See push_to_qmx() in time_sync.c. */
 static bool s_qmx_gps_source_known = false;
+
+/* "USB serial ports" on the radio (1 or 2), read at link-up and set to 2 when
+ * it says 1 - see the link-up step. -1 = not asked, or not reported. */
+static int s_qmx_usb_ports = -1;
 
 /* Position from the last GP reply we understood. 0,0 is a real place in the
  * Atlantic, so "never had one" is a flag, not a magic value. */
@@ -1279,7 +1286,9 @@ void cat_query_keyer_wpm(void)
     s_keyer_query_pending = true;
 }
 
-int cat_get_keyer_wpm(void) { return s_keyer_wpm; }
+/* ⚠ The PADDLE speed, also while the radio is at the send speed (F36) - every
+ * surface that shows or steps "WPM" means the paddle. */
+int cat_get_keyer_wpm(void) { return s_cw_speed.over ? s_cw_speed.key_wpm : s_keyer_wpm; }
 
 void cat_query_af_gain(void)
 {
@@ -1371,6 +1380,7 @@ bool cat_kx3_data_a_fresh(void)
 uint32_t cat_get_kx3_if_center_revision(void) { return s_kx3_if_center_revision; }
 bool cat_qmx_gps_source_internal(void) { return s_qmx_gps_source_internal; }
 bool cat_qmx_gps_source_known(void)    { return s_qmx_gps_source_known; }
+int  cat_qmx_usb_serial_ports(void)    { return s_qmx_usb_ports; }
 const char *cat_get_qmx_fw(void) { return s_qmx_fw; }
 const char *cat_get_qmx_uid(void) { return s_qmx_uid; }
 bool cat_get_iq_mode_confirmed(void) { return s_iq_mode_confirmed; }
@@ -1495,6 +1505,9 @@ bool cat_request_cw_send(const char *text)
                              "KX3 CW", s_kx3_cw_error, sizeof(s_kx3_cw_error))) return false;
 #endif
     if (!text || !text[0]) return true;
+    /* F36: the speed may have been turned on the radio since the last read, and
+     * it is the one to restore. The query goes out before the queue drains. */
+    if (settings_get_cw_send_wpm() && !s_cw_speed.over) s_keyer_query_pending = true;
     portENTER_CRITICAL(&s_cw_send_mux);
 #if KX3_PORT_RECEIVE_ONLY
     if (!cw_txq_busy(&s_cw_txq) && !s_kx3_cw_owned)
@@ -1876,6 +1889,7 @@ typedef struct {
     uint32_t dial;
     const volatile bool *active;
     const volatile bool *cancel;
+    char ssb;  // 0 requires DATA A. Voice explicitly pins USB or LSB.
 } kx3_pcm_guard_t;
 
 static bool kx3_pcm_permitted(const kx3_pcm_guard_t *guard)
@@ -1883,7 +1897,8 @@ static bool kx3_pcm_permitted(const kx3_pcm_guard_t *guard)
     return (!guard->active || *guard->active) && (!guard->cancel || !*guard->cancel) &&
            s_cat_ready && !s_user_paused && !s_force_rx_pending && !s_kx3_transmitting &&
            !s_kx3_split_or_xit && guard->dial && s_last_freq_hz == guard->dial &&
-           s_last_mode_digit == '6' && s_kx3_data_submode == 0 &&
+           (guard->ssb ? s_last_mode_digit == guard->ssb :
+                         s_last_mode_digit == '6' && s_kx3_data_submode == 0) &&
            s_kx3_pending_freq_hz == CAT_KX3_UNKNOWN &&
            s_kx3_pending_mode_digit == CAT_KX3_UNKNOWN &&
            s_kx3_pending_rit_hz == CAT_KX3_UNKNOWN;
@@ -1899,12 +1914,12 @@ static bool kx3_pcm_confirm_dial(cdc_acm_dev_hdl_t dev, const kx3_pcm_guard_t *g
     if (cat_usb_tx_unfiltered(dev, (const uint8_t *)"IF;", 3, 100) != ESP_OK ||
         s_cdc_dev != dev) return false;
     uint32_t prior_dt = __atomic_load_n(&s_kx3_dt_seq, __ATOMIC_ACQUIRE);
-    if (cat_usb_tx_unfiltered(dev, (const uint8_t *)"DT;", 3, 100) != ESP_OK)
+    if (!guard->ssb && cat_usb_tx_unfiltered(dev, (const uint8_t *)"DT;", 3, 100) != ESP_OK)
         return false;
     for (int i = 0; i < 15; ++i) {
         if (__atomic_load_n(&s_kx3_if_seq, __ATOMIC_ACQUIRE) != prior_if &&
-            __atomic_load_n(&s_kx3_dt_seq, __ATOMIC_ACQUIRE) != prior_dt)
-            return s_kx3_dt_dial == guard->dial && s_cdc_dev == dev &&
+            (guard->ssb || __atomic_load_n(&s_kx3_dt_seq, __ATOMIC_ACQUIRE) != prior_dt))
+            return (guard->ssb || s_kx3_dt_dial == guard->dial) && s_cdc_dev == dev &&
                    s_kx3_tx_bench_active && kx3_pcm_permitted(guard);
         if (s_cdc_dev != dev || !s_kx3_tx_bench_active || !kx3_pcm_permitted(guard))
             return false;
@@ -1995,7 +2010,7 @@ failed:
 
 esp_err_t cat_kx3_tx_tone_begin(uint32_t dial, bool extended, const volatile bool *stop)
 {
-    const kx3_pcm_guard_t guard = {dial, NULL, stop};
+    const kx3_pcm_guard_t guard = {dial, NULL, stop, 0};
     return kx3_tx_bench_begin_with_watchdog(
         extended ? KX3_TX_STREAM_WATCHDOG_US : KX3_TX_BENCH_WATCHDOG_US,
         600, "calibration", dial + 1000U, dial + 1000U, NULL, &guard);
@@ -2006,10 +2021,33 @@ esp_err_t cat_kx3_tx_pcm_begin(uint32_t dial, uint32_t rf_lo_hz, uint32_t rf_hi_
                                const volatile bool *cancel)
 {
     if (!active) return ESP_ERR_INVALID_ARG;
-    const kx3_pcm_guard_t guard = {dial, active, cancel};
+    const kx3_pcm_guard_t guard = {dial, active, cancel, 0};
     return kx3_tx_bench_begin_with_watchdog(
         KX3_TX_STREAM_WATCHDOG_US, bench ? 600 : 20, "PCM stream",
         rf_lo_hz, rf_hi_hz, NULL, &guard);
+}
+
+esp_err_t cat_kx3_voice_begin(uint32_t dial, uint32_t lo, uint32_t hi,
+                               const volatile bool *stop)
+{
+    if (!dial || !stop || lo > hi || (lo <= dial && hi >= dial)) return ESP_ERR_INVALID_ARG;
+    const kx3_pcm_guard_t guard = {dial, NULL, stop, hi < dial ? '1' : '2'};
+    return kx3_tx_bench_begin_with_watchdog(KX3_TX_STREAM_WATCHDOG_US, 20,
+        "voice", lo, hi, NULL, &guard);
+}
+
+// Refresh radio status during a long interactive over, while polling is held.
+esp_err_t cat_kx3_media_heartbeat(uint32_t dial, char ssb)
+{
+    if (!s_kx3_transmitting || !s_kx3_tx_bench_active || !s_cdc_dev || !s_cat_ready ||
+        s_kx3_split_or_xit || s_last_freq_hz != dial || !s_kx3_if_seen_us ||
+        esp_timer_get_time() - s_kx3_if_seen_us >= 2000000 ||
+        (ssb ? s_last_mode_digit != ssb : !cat_kx3_data_a_fresh()))
+        return ESP_ERR_INVALID_STATE;
+    if (cat_usb_tx_unfiltered(s_cdc_dev, (const uint8_t *)"IF;", 3, 100) != ESP_OK ||
+        (!ssb && cat_usb_tx_unfiltered(s_cdc_dev, (const uint8_t *)"DT;", 3, 100) != ESP_OK))
+        return ESP_FAIL;
+    return cat_kx3_tx_bench_stream_heartbeat();
 }
 
 bool cat_kx3_rtty_dial_valid(uint32_t dial)
@@ -2228,8 +2266,16 @@ static void handle_cdc_event(const cdc_acm_host_dev_event_data_t *event, void *u
          * did nothing at all, which is the gap. It is not fixed HERE, though -
          * one transient error is not proof of a dead link, and this callback
          * cannot know. The watchdog in poll_task decides, on the only evidence
-         * that settles it: whether bytes are still arriving. */
-        ESP_LOGE(TAG, "CDC-ACM error: %d - watching for RX to stop", event->data.error);
+         * that settles it: whether bytes are still arriving.
+         *
+         * 2026-12-06, CAUSE FOUND: stock in_xfer_cb() returned after the
+         * error and never polled IN again, so receive was dead by
+         * construction. Mark N8MH's radio proved it: 3 queued "Q91" replies
+         * arrived at once on reopen. apply_cdc_acm_in_error_rearm.ps1 now
+         * re-arms the poll right after this callback returns; the watchdog
+         * stays as the backstop for a re-arm that fails or is rate-limited. */
+        ESP_LOGE(TAG, "CDC-ACM error: %d - IN poll re-armed by the driver patch, "
+                      "watchdog still armed", event->data.error);
         break;
     case CDC_ACM_HOST_DEVICE_DISCONNECTED:
         ESP_LOGW(TAG, "KX3 bridge disconnected");
@@ -2698,6 +2744,7 @@ static void process_cat_message(const char *msg, size_t len)
 #endif
         if (cw_n >= 0) {
             s_cw_tx_remaining = tx_pending;
+            s_tb_rx_us = esp_timer_get_time();
             /* The type-ahead queue's only clock: the next chunk goes when this
              * reads empty (cw_txq.h). */
             portENTER_CRITICAL(&s_cw_send_mux);
@@ -2837,6 +2884,13 @@ static void process_cat_message(const char *msg, size_t len)
         bool was_ready = s_cat_ready;
         s_cat_ready = true;
         if (!was_ready) s_keyer_query_pending = true;
+        /* F36: the Tab5 restarted during a send, so the radio is still at the
+         * send speed. The idle path below puts the paddle speed back. */
+        uint8_t ks_restore = was_ready ? 0 : settings_get_cw_ks_restore();
+        if (ks_restore && !s_cw_speed.over) {
+            s_cw_speed = (cw_speed_t){ .over = true, .key_wpm = ks_restore - 1 };
+            ESP_LOGI(TAG, "Keyer speed: restoring %d WPM after a restart", ks_restore - 1);
+        }
         return;
     }
     /* GP response: GPS coordinates + date + time, straight from the receiver
@@ -3132,7 +3186,7 @@ int cat_probe_extra_cdc_ports(void)
 // plain re-sent lines? That decides whether the Tab5 needs a small VT100 parser
 // or can simply paint rows.
 #define TERMPROBE_CAP 1024
-static uint8_t  s_termprobe_buf[TERMPROBE_CAP];
+static EXT_RAM_BSS_ATTR uint8_t  s_termprobe_buf[TERMPROBE_CAP];
 static volatile int s_termprobe_len;
 
 static bool termprobe_rx(const uint8_t *data, size_t len, void *arg)
@@ -3222,7 +3276,19 @@ static esp_err_t try_open_qmx(void)
     };
     err = cdc_acm_host_line_coding_set(s_cdc_dev, &lc);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "line_coding_set failed: 0x%x", err);
+        /* CLOSE what we opened. Until 2026-12-06 this returned with the device
+         * still open: link_task retried every 2 s, every retry found the leaked
+         * entry in the driver's device list and failed "Could not claim
+         * interface", and when the radio was finally unplugged or powered off
+         * that entry still held the freed USB device handle - the next open
+         * walked the list and crashed (Load access fault in usbh_dev_get_info,
+         * cdc_acm_host.c:329, task cat_link). Seen on another radio 2026-12-06: its USB
+         * hung at a WSPR key-down, the reopen got this far, and pulling the
+         * radio's power then rebooted the Tab5. Same code path for a QMX. */
+        ESP_LOGE(TAG, "line_coding_set failed: 0x%x - closing the half-open port", err);
+        cdc_acm_dev_hdl_t dev = s_cdc_dev;
+        s_cdc_dev = NULL;
+        cdc_acm_host_close(dev);
         return err;
     }
 
@@ -4202,18 +4268,7 @@ static bool kx3_send_one_pending(cdc_acm_dev_hdl_t dev)
     }
     taskEXIT_CRITICAL(&s_kx3_pending_mux);
 
-    if (kind == KX3_SET_NONE) {
-        // An SSTV selection owns no ordinary pending slot. A readback
-        // timeout, TX or leaving the page must not leave a delayed write.
-        if (ui_mode_get()!=UI_MODE_SSTV || s_kx3_cw_owned || s_force_rx_pending)
-            return false;
-        sstv_step_t step=sstv_rx_poll_tune(s_kx3_if_seen_us,&value);
-        if (step==SSTV_TUNE_FA && kx3_frequency_valid((uint32_t)value)) kind=KX3_SET_FREQ;
-        else if (step==SSTV_TUNE_MD && sstv_mode_supported(value)) kind=KX3_SET_MODE;
-        else if (step==SSTV_TUNE_BW && value==SSTV_DATA_BW_HZ && cat_kx3_data_a_fresh())
-            kind=KX3_SET_BW;
-        else return false;
-    }
+    if (kind == KX3_SET_NONE) return false;
     if ((kind == KX3_SET_FREQ || kind == KX3_SET_MODE || kind == KX3_SET_RIT) &&
         (s_kx3_cw_owned || s_force_rx_pending)) {
         if (!slot) return true;
@@ -4333,7 +4388,6 @@ static bool kx3_send_one_pending(cdc_acm_dev_hdl_t dev)
         ESP_LOGI(TAG, "KX3 RIT cleared before VFO retune");
     }
 
-    if (!slot && (ui_mode_get()!=UI_MODE_SSTV || cat_kx3_rx_blocked_by_tx())) return true;
     // The source band's BW cannot confirm the destination's DATA A filter.
     if (!slot && (kind==KX3_SET_FREQ || kind==KX3_SET_MODE || kind==KX3_SET_BW))
         s_kx3_bandwidth_hz = CAT_KX3_UNKNOWN;
@@ -4774,6 +4828,13 @@ static void poll_task(void *arg)
         if (ks_p1 != 0) {
             s_pending_keyer_p1 = 0;
             unsigned ks = (unsigned)(ks_p1 - 1);
+            /* F36: during a send, a new paddle speed is what gets restored
+             * afterwards. Writing it now would change the send in progress. */
+            if (s_cw_speed.over) {
+                s_cw_speed.key_wpm = (int)ks;
+                settings_set_cw_ks_restore((uint8_t)(ks > 254 ? 255 : ks + 1));
+                continue;
+            }
             /* 3 digits, the Kenwood TS-480 form this radio emulates and the
              * same shape its AG/RG commands use. */
             char cmd[16];
@@ -5012,6 +5073,45 @@ static void poll_task(void *arg)
         if (cw_profile_apply_pending()) {
             vTaskDelay(pdMS_TO_TICKS(CAT_POLL_INTERVAL_MS));
             continue;
+        }
+        /* F36: the send speed goes to the radio BEFORE the chunk, and the
+         * paddle speed goes back after the last character. */
+        {
+            int64_t now = esp_timer_get_time();
+            portENTER_CRITICAL(&s_cw_send_mux);
+            bool waiting = cw_txq_queued(&s_cw_txq) > 0 && !s_cw_txq.in_flight;
+            bool busy    = cw_txq_busy(&s_cw_txq);
+            portEXIT_CRITICAL(&s_cw_send_mux);
+            if (s_cw_tx_remaining > 0 && now - s_tb_rx_us < 3000000) busy = true;
+            bool was_over = s_cw_speed.over;
+            int ks = waiting
+                ? cw_speed_before_send(&s_cw_speed, s_keyer_wpm, settings_get_cw_send_wpm())
+                : cw_speed_poll(&s_cw_speed, busy, now);
+            if (ks >= 0) {
+                /* Saved before the radio is changed, so a restart in between
+                 * still knows the paddle speed. */
+                if (s_cw_speed.over && !was_over)
+                    settings_set_cw_ks_restore((uint8_t)(s_cw_speed.key_wpm + 1));
+                char cmd[16];
+                int n = snprintf(cmd, sizeof cmd, "KS%03u;", (unsigned)ks);
+                esp_err_t err = cat_tx(cmd, (size_t)n, 200);
+                ESP_LOGI(TAG, "Keyer speed for send -> %s (%s)", cmd, err == ESP_OK ? "ok" : "fail");
+                if (!s_cw_speed.over) {                 /* that was the restore */
+                    if (err == ESP_OK) {
+                        s_keyer_wpm = ks;
+                        settings_set_cw_ks_restore(0);
+                        s_keyer_query_pending = true;
+                    } else {
+                        s_cw_speed.over = true;         /* try again */
+                        s_cw_speed.idle_us = 0;
+                    }
+                } else if (err != ESP_OK && !was_over) {
+                    s_cw_speed.over = false;            /* nothing changed */
+                    settings_set_cw_ks_restore(0);
+                }
+                vTaskDelay(pdMS_TO_TICKS(CAT_POLL_INTERVAL_MS));
+                if (err == ESP_OK) continue;
+            }
         }
         // CW page: drain a staged KY message ("KY <text>;" - the radio does the
         // keying), a keyer-speed set/query, and, while the page is visible,
@@ -5829,6 +5929,45 @@ static void link_task(void *arg)
                     ESP_LOGW(TAG, "Failed to query GPS source: 0x%x", gerr);
                 }
             }
+            /* RADIO MENUS NEED THE SECOND USB SERIAL PORT - SET IT HERE.
+             *
+             * The radio menus (qmx_term.c) run on the QMX's second CDC port,
+             * which exists only with "USB serial ports" = 2, and the radio
+             * ships with 1. The operator (2026-12-06): the panadapter must set
+             * it, not ask the user to. One EEPROM write per radio, ever: it is
+             * written only when the radio answers 1.
+             *
+             * Measured on the operator's QMX 2026-12-06: the write is stored
+             * (read back MM2;) but USB does NOT change - Windows still listed
+             * one port 20 s later. The radio offers the new port only after a
+             * power cycle, so the menus views say that, by this value.
+             *
+             * No MU; after it: the setting matters only at the next USB
+             * enumeration, and MU; drops IQ mode (see the PA-voltage write). */
+            {
+                const char *uq = "MMSystem config|GPS & Ser. ports|USB serial ports;";
+                s_qmx_usb_ports = -1;
+                s_mm_resp_len = 0;
+                if (cat_tx(uq, strlen(uq), 200) == ESP_OK && mm_answer_wait(150)) {
+                    s_qmx_usb_ports = atoi(s_mm_resp + 2);
+                    if (s_qmx_usb_ports == 1) {
+                        const char *uw = "MMSystem config|GPS & Ser. ports|USB serial ports=2;";
+                        cat_tx(uw, strlen(uw), 200);
+                        vTaskDelay(pdMS_TO_TICKS(150));
+                        s_mm_resp_len = 0;
+                        if (cat_tx(uq, strlen(uq), 200) == ESP_OK && mm_answer_wait(150))
+                            s_qmx_usb_ports = atoi(s_mm_resp + 2);
+                        ESP_LOGW(TAG, "USB serial ports was 1 - set to 2 for the radio menus "
+                                      "(read back %d); the radio offers the port after its next "
+                                      "power cycle", s_qmx_usb_ports);
+                    } else {
+                        ESP_LOGI(TAG, "QMX USB serial ports: %d", s_qmx_usb_ports);
+                    }
+                } else {
+                    ESP_LOGI(TAG, "USB serial ports not reported by this firmware");
+                }
+                s_rx_len = 0;
+            }
             // Query band list from QMX band config (up to 16 slots).
             // Right after CAT link-up (especially after a cold QMX power-on)
             // the menu system can take a while to fully populate, so any
@@ -6262,7 +6401,8 @@ static char hamlib_mode_to_digit(const char *mode)
     // for MD never lists 0 as a valid value.
     if (strcmp(buf, "TUNE")   == 0) return '8';
     // Digital soundcard family all map to mode 6 (DiGi/FSK)
-    if (strcmp(buf, "FSK")    == 0 ||
+    if (strcmp(buf, "DATA A") == 0 ||
+        strcmp(buf, "FSK")    == 0 ||
         strcmp(buf, "DIGI")   == 0 ||
         strcmp(buf, "PKTUSB") == 0 ||
         strcmp(buf, "RTTY")   == 0 ||

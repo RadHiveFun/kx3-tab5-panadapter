@@ -67,4 +67,4 @@ offset. CW and CW-R need their correct mode-dependent mapping. A repeating
 comb or a spur is not evidence of a calibration error.
 
 On the RTTY page the heading follows the radio dial. A waterfall tap selects
-the decoder audio centre. See [RTTY](rtty.md) for MARK and centre logging.
+the decoder audio centre. See [RTTY](kx3/rtty.md) for MARK and centre logging.

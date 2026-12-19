@@ -17,6 +17,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "feat/navtex_msg.h"
 
 /* KX3 AFSK A displays the RF MARK on its VFO. Audio increases toward
  * lower RF on LSB. Keep the decoder, waterfall and log in signed RF offsets. */
@@ -80,6 +81,10 @@ void rtty_rx_get_cfg(rtty_rx_cfg_t *c);
  * its next frame. Turning on wakes the audio chain. */
 void rtty_rx_apply(const rtty_rx_cfg_t *c);
 
+/* F06: after psk31_mode_select(): settings for the variant now running. */
+void rtty_rx_reload(void);
+#define RTTY_PSK31_AUDIO_HZ 1500
+
 /* Shorthand kept for the web API's first form. */
 void rtty_rx_set(bool on, int offset_hz, bool reverse);
 
@@ -119,6 +124,9 @@ uint32_t rtty_rx_text_clear_gen(void);
 
 /* Running count of characters ever written - a reader's cursor starts here. */
 uint32_t rtty_rx_text_count(void);
+
+/* F09: the NavTex messages received since boot. Read only. */
+const navtex_log_t *rtty_rx_navtex_log(void);
 
 /* Called by rx_audio_task with RTTY's own front end (rtty_fe_run, NOT the audio
  * path's stage 1 - R023). nco_hz is the RF offset from the dial that sits at

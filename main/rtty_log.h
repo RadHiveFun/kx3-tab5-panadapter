@@ -37,7 +37,10 @@ bool rtty_log_worked_on_band(const char *call, uint32_t freq_hz);
 uint32_t rtty_log_frequency_hz(void);
 uint32_t rtty_log_rf_hz(uint32_t dial, const rtty_rx_status_t *st, bool centre);
 
-/* Write the record: MODE RTTY, the selected frequency, now. NULL or "" fields are
+/* ADIF MODE of the page as it is now: "RTTY", "PSK" (F06) or "OLIVIA" (F08). */
+const char *rtty_log_mode(void);
+
+/* Write the record: MODE rtty_log_mode(), the dial frequency, now. NULL or "" fields are
  * left out. In contest mode it also writes CONTEST_ID, adds the call to the
  * dupe list and advances the serial when stx is the serial. False = not
  * logged (no CAT frequency, or storage full); err says why. */

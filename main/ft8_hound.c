@@ -1,6 +1,7 @@
 // FT8 Hound (DXpedition) decision logic - see ft8_hound.h for the protocol and
 // for why the Fox side is impossible on this radio.
 
+#include "esp_attr.h"   // EXT_RAM_BSS_ATTR
 #include "ft8_hound.h"
 #include "ft8_tx.h"
 #include "ft8_qso.h"          // ft8_qso_state_t - for ft8_hound_hint()
@@ -24,10 +25,10 @@ static bool s_auto_started;
 
 ft8_hound_mode_t ft8_hound_mode(void)
 {
-    qmx_settings_t s;
-    settings_load_all(&s);
-    if (s.hound_mode > (uint8_t)FT8_HOUND_AUTO) return FT8_HOUND_AUTO;
-    return (ft8_hound_mode_t)s.hound_mode;
+    SETTINGS_ON_HEAP(s);
+    settings_load_all(s);
+    if (s->hound_mode > (uint8_t)FT8_HOUND_AUTO) return FT8_HOUND_AUTO;
+    return (ft8_hound_mode_t)s->hound_mode;
 }
 
 // Is this message text a plain CQ (with or without a modifier - "CQ", "CQ DX",
@@ -85,7 +86,7 @@ typedef struct {
     int64_t last_ts;
 } fox_cand_t;
 
-static fox_cand_t s_cands[FOX_CAND_MAX];
+static EXT_RAM_BSS_ATTR fox_cand_t s_cands[FOX_CAND_MAX];
 
 // Note that `de` was heard working `to`. Called for every low-frequency station
 // on every tick; cheap, and only ever grows a tiny table.
@@ -232,9 +233,9 @@ void ft8_hound_tick(int64_t slot_sec)
     if (st != FT8_QSO_IDLE) return;
     s_auto_started = false;
 
-    qmx_settings_t qs;
-    settings_load_all(&qs);
-    if (!qs.my_callsign[0] || !qs.my_grid[0]) return;   // cannot transmit without identity
+    SETTINGS_ON_HEAP(qs);
+    settings_load_all(qs);
+    if (!qs->my_callsign[0] || !qs->my_grid[0]) return;   // cannot transmit without identity
 
     // 11 KB on the stack, which is only safe because this runs on the decode
     // task's 64 KB stack - the same reason ft8_robot_tick() can do it. Do NOT

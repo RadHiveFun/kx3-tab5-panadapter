@@ -88,4 +88,4 @@ Allow a complete two-minute receive interval with accurate time and a steady
 signal. An interrupted or mistimed interval may not decode. Check the selected
 band, antenna and CAT/audio connection before changing decoder settings.
 
-See [Troubleshooting](troubleshooting.md) for no decodes or refused sending.
+See [Troubleshooting](kx3/troubleshooting.md) for no decodes or refused sending.

@@ -12,6 +12,7 @@
 #include "adif_log.h"
 #include "kx3_port.h"
 #include "adif_check.h"
+#include "wsjtx_udp.h"
 
 #include "esp_log.h"
 #include "esp_spiffs.h"
@@ -711,11 +712,15 @@ static void write_record(FILE *f, const adif_qso_t *qso)
     // one.
     {
         const char *mode = qso->mode ? qso->mode : "FT8";
-        if (strcasecmp(mode, "FT4") == 0) {
+        if (strcasecmp(mode, "FT4") == 0 || strcasecmp(mode, "JS8") == 0) {
             write_field(f, "MODE",    "MFSK");
-            write_field(f, "SUBMODE", "FT4");
+            write_field(f, "SUBMODE", mode);
         } else {
             write_field(f, "MODE",    mode);
+            /* F06: PSK31; F37: PSK63 when the caller says so. An old record with
+             * no submode is PSK31. */
+            if (qso->submode && qso->submode[0]) write_field(f, "SUBMODE", qso->submode);
+            else if (strcasecmp(mode, "PSK") == 0) write_field(f, "SUBMODE", "PSK31");
         }
     }
     // An unknown report is OMITTED, never filled in. These used to default to
@@ -1009,6 +1014,7 @@ bool adif_log_record(const adif_qso_t *qso)
              qso->rst_rcvd ? qso->rst_rcvd : "?");
 
     sd_archive_mark_adif_dirty();  // re-mirror the ADIF file to SD if a card is in
+    wsjtx_udp_qso(qso);            // F01: only a QSO that was really written
     return true;
 }
 

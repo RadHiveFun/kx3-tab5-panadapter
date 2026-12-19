@@ -15,9 +15,6 @@
 #include "ui_mode.h"
 #include "kx3_port.h"
 #include "util/kx3_tx_quiet.h"
-#if KX3_PORT_RECEIVE_ONLY
-#include "sstv/spectrum.h"
-#endif
 #include "ui.h"          // ui_pan_view_current - the viewport carried in the frame
 #include "rx_audio.h"    // the demodulated audio this stream carries to the browser
 #include "util/webaudio_codec.h"   // mu-law, shared with test/webaudio_codec_harness.c
@@ -41,7 +38,6 @@
  * pairs as mono at twice the rate. */
 #define WS_FRAME_TYPE_AUDIO_ST  0x04
 #define WS_FRAME_TYPE_TX_HOLD   0x05  // one byte, preserve both receive canvases
-#define WS_FRAME_TYPE_SSTV      0x06  // mode, LE dial Hz, 257 levels from -6 to +6 kHz
 /* ⛔ THE CEILING IS TCP_SND_BUF, AND IT IS 2880 BYTES ON THIS DEVICE.
  *
  * Everything that has ever worked on this socket fits under it: the spectrum
@@ -652,18 +648,6 @@ static esp_err_t ws_uri_handler(httpd_req_t *req)
  * Cached clients that predate it ignore the unknown frame type. */
 static size_t ws_build_spectrum_frame(void)
 {
-#if KX3_PORT_RECEIVE_ONLY
-    if (ui_mode_get()==UI_MODE_SSTV) {
-        _Static_assert(6+SSTV_POINTS<=WS_FRAME_LEN,"SSTV frame space");
-        uint32_t dial;
-        unsigned mode;
-        s_payload[0]=WS_FRAME_TYPE_SSTV;
-        if (!sstv_radio_spectrum(s_spec,s_payload+6,&dial,&mode)) return 1;
-        s_payload[1]=(uint8_t)mode;
-        ws_put_u32(s_payload+2,dial);
-        return 6+SSTV_POINTS;
-    }
-#endif
     if (ui_mode_holds_tx_spectrum(ui_mode_get()) || kx3_tx_quiet_active()) {
         s_payload[0] = WS_FRAME_TYPE_TX_HOLD;
         return 1;

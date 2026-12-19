@@ -21,7 +21,7 @@ firmware queues bounded portions and follows the radio's buffer feedback.
 CW sending does not require the digital-mode USB audio transmitter.
 
 The page retains the shared station/contact and logging controls. See
-[Logs and microSD](logging.md).
+[Logs and microSD](kx3/logging.md).
 
 ## Speed, sidetone and break-in
 

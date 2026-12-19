@@ -15,6 +15,7 @@
 #include "storage/sd_archive.h"
 #include "kx3_port.h"
 #if KX3_PORT_RECEIVE_ONLY
+#include "feat/olivia_mode.h"
 #include "ft8_test.h"  // JS8 shares UI_MODE_FT8; it is a protocol submode.
 #endif
 
@@ -332,7 +333,7 @@ int help_triage_collect(help_triage_row_t *out, int max)
 #if KX3_PORT_RECEIVE_ONLY
     const bool js8 = ft8 && ft8_op_mode_get() == FT8_OP_MODE_JS8;
     const bool own_page = !in_spotmap &&
-        (mode == UI_MODE_CW || js8 || mode == UI_MODE_RTTY || mode == UI_MODE_SSTV);
+        (mode == UI_MODE_CW || js8 || mode == UI_MODE_RTTY);
 #endif
     int n = 0;
 
@@ -369,7 +370,7 @@ int help_triage_collect(help_triage_row_t *out, int max)
             .topic = help_topic_for_current_context(),
             .symptom = mode == UI_MODE_CW ? "How do I receive and send CW?"
                      : js8 ? "How do I receive and send JS8?"
-                     : mode == UI_MODE_SSTV ? "How do I receive and save an SSTV picture?"
+                     : mode == UI_MODE_RTTY && rtty_variant() == RTTY_VAR_SSTV ? "How do I receive and save an SSTV picture?"
                                            : "How do I tune and decode RTTY?",
             .flagged = false
         };
@@ -385,8 +386,8 @@ help_topic_t help_topic_for_current_context(void)
     if (ui_mode_get() == UI_MODE_CW) return HELP_KX3_CW;
     if (ui_mode_get() == UI_MODE_FT8 && ft8_op_mode_get() == FT8_OP_MODE_JS8)
         return HELP_KX3_JS8;
-    if (ui_mode_get() == UI_MODE_RTTY) return HELP_KX3_RTTY;
-    if (ui_mode_get() == UI_MODE_SSTV) return HELP_KX3_SSTV;
+    if (ui_mode_get() == UI_MODE_RTTY)
+        return rtty_variant() == RTTY_VAR_SSTV ? HELP_KX3_SSTV : HELP_KX3_RTTY;
 #endif
     // FT8/FT4: split on whether the operator is transmitting or about to. Someone
     // with a burst armed is asking a different question from someone watching the

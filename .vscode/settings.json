@@ -1,4 +1,4 @@
 {
-    "idf.buildPath": "build-v2.3.1",
-    "idf.customTask": "idf.py -B build-v2.3.1 kx3-update"
+    "idf.buildPath": "build-v2.4.0",
+    "idf.customTask": "idf.py -B build-v2.4.0 kx3-update"
 }

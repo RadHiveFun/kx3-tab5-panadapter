@@ -33,7 +33,6 @@
 #include "ui_mode.h"
 #include "kx3_port.h"
 #if KX3_PORT_RECEIVE_ONLY
-#include "sstv/receiver.h"
 #include "util/kx3_tx_quiet.h"
 #endif
 #include "iq_balance.h"
@@ -347,6 +346,18 @@ void dsp_sim_audio_drop(uint32_t ms, uint32_t every_s)
     s_simdrop_next_us    = esp_timer_get_time() + (int64_t)every_s * 1000000;
     s_simdrop_every_s    = every_s;
     s_simdrop_ms         = (every_s > 0) ? ms : 0;
+}
+
+bool dsp_ft8_audio_tail(float *dst, int n)
+{
+    const uint32_t head = s_pre_head;
+    if (!s_ft8_pre || !s_ft8_in_mode || n <= 0 || head < (uint32_t)n) return false;
+    uint32_t pos   = (head - (uint32_t)n) % FT8_PRE_CAP;
+    uint32_t first = FT8_PRE_CAP - pos;
+    if (first > (uint32_t)n) first = (uint32_t)n;
+    memcpy(dst, &s_ft8_pre[pos], first * sizeof(float));
+    if ((uint32_t)n > first) memcpy(dst + first, &s_ft8_pre[0], (n - first) * sizeof(float));
+    return true;
 }
 
 /* Append `n` zeros to the pre-ring. Producer side only (fft_task). */
@@ -1224,10 +1235,6 @@ void dsp_rxaudio_forward_enable(bool en)
 // if the consumer is briefly behind, the oldest unread audio is the loss.
 void dsp_rxaudio_forward(const int16_t *pairs, size_t n_pairs)
 {
-#if KX3_PORT_RECEIVE_ONLY
-    // SSTV receives complex samples independently of speaker/monitor settings.
-    if (pairs && n_pairs) sstv_rx_push(pairs, n_pairs);
-#endif
     if (!s_rxaudio_forward || s_rxaudio_ring == NULL || pairs == NULL || n_pairs == 0) return;
     /* 2026-11-15: a full ring dropped the chunk with no trace. bench1 showed
      * rx_audio intake 1-2 % short on a busy RTTY scene while the QMX delivered

@@ -1498,3 +1498,91 @@ index ec985ed..61bcea3 100644
          if(e->original_target == target || e->current_target == target) e->deleted = 1;
          e = e->prev;
      }
+diff --git a/managed_components/espressif__usb_host_cdc_acm/cdc_acm_host.c b/managed_components/espressif__usb_host_cdc_acm/cdc_acm_host.c
+--- a/managed_components/espressif__usb_host_cdc_acm/cdc_acm_host.c
++++ b/managed_components/espressif__usb_host_cdc_acm/cdc_acm_host.c
+@@ -860,6 +860,46 @@
+     cdc_dev->data.in_polling = false;
+
+     if (!cdc_acm_is_transfer_completed(transfer)) {
++        // QMX_CDC_IN_ERROR_REARM (qmx-panadapter, 2026-12-06): stock code
++        // returned here and never polled IN again, so one bus error ended
++        // CAT receive until the app tore the link down. The radio's replies
++        // sat in its FIFO (Mark N8MH's radio: 3 queued Q91 read at reopen).
++        // Return the halted pipe to ACTIVE and poll again, at most 5 times
++        // in 10 s. See tools/patches/apply_cdc_acm_in_error_rearm.ps1.
++        if (transfer->status == USB_TRANSFER_STATUS_ERROR ||
++                transfer->status == USB_TRANSFER_STATUS_TIMED_OUT ||
++                transfer->status == USB_TRANSFER_STATUS_OVERFLOW ||
++                transfer->status == USB_TRANSFER_STATUS_SKIPPED) {
++            extern volatile uint32_t g_qmx_cdc_in_rearm;
++            extern volatile uint32_t g_qmx_cdc_in_rearm_failed;
++            static TickType_t s_window_start;
++            static int s_in_window;
++            const TickType_t now = xTaskGetTickCount();
++            if ((TickType_t)(now - s_window_start) > pdMS_TO_TICKS(10000)) {
++                s_window_start = now;
++                s_in_window = 0;
++            }
++            esp_err_t e = ESP_FAIL;
++            if (++s_in_window <= 5) {
++                const uint8_t ep = transfer->bEndpointAddress;
++                e = usb_host_endpoint_halt(cdc_dev->dev_hdl, ep);
++                if (e == ESP_OK) {
++                    e = usb_host_endpoint_flush(cdc_dev->dev_hdl, ep);
++                }
++                if (e == ESP_OK) {
++                    e = usb_host_endpoint_clear(cdc_dev->dev_hdl, ep);
++                }
++                if (e == ESP_OK) {
++                    cdc_acm_reset_in_transfer(cdc_dev);
++                    e = cdc_acm_submit_poll(cdc_dev->data.in_xfer, &cdc_dev->data.in_polling, "BULK IN");
++                }
++            }
++            if (e == ESP_OK) {
++                g_qmx_cdc_in_rearm++;
++            } else {
++                g_qmx_cdc_in_rearm_failed++;
++            }
++        }
+         return;
+     }
+
+diff --git a/components/usb/usb_host.c b/components/usb/usb_host.c
+--- a/components/usb/usb_host.c
++++ b/components/usb/usb_host.c
+@@ -775,7 +775,19 @@
+         case USBH_EP_EVENT_ERROR_OVERFLOW:
+         case USBH_EP_EVENT_ERROR_STALL:
+             // The endpoint is now stalled. Flush all pending URBs
+-            ESP_ERROR_CHECK(usbh_ep_command(ep_wrap->constant.ep_hdl, USBH_EP_CMD_FLUSH));
++            // PATCHED (qmx-panadapter): the client may already have cleared
++            // this pipe from a transfer callback (CDC IN re-arm), so the
++            // event is stale and the flush is refused. See
++            // tools/patches/apply_usb_host_stale_ep_error_tolerant.ps1.
++            {
++                const esp_err_t flush_ret = usbh_ep_command(ep_wrap->constant.ep_hdl, USBH_EP_CMD_FLUSH);
++                if (flush_ret == ESP_ERR_INVALID_STATE) {
++                    extern volatile uint32_t g_qmx_usb_stale_ep_error;
++                    g_qmx_usb_stale_ep_error++;
++                } else {
++                    ESP_ERROR_CHECK(flush_ret);
++                }
++            }
+             // All URBs in this pipe are now retired waiting to be dequeued. Fall through to dequeue them
+             __attribute__((fallthrough));
+         case USBH_EP_EVENT_URB_DONE: {
+diff --git a/components/spiffs/spiffs/src/spiffs_check.c b/components/spiffs/spiffs/src/spiffs_check.c
+--- a/components/spiffs/spiffs/src/spiffs_check.c
++++ b/components/spiffs/spiffs/src/spiffs_check.c
+@@ -920,6 +920,8 @@
+     }
+-
++
+-    if ((p_hdr.flags & (SPIFFS_PH_FLAG_INDEX | SPIFFS_PH_FLAG_FINAL | SPIFFS_PH_FLAG_DELET | SPIFFS_PH_FLAG_IXDELE)) ==
++    // Only live, finalized index pages need the header reachability check.
++    // Skipping those leaves orphaned continuations in the page scan forever.
++    if ((p_hdr.flags & (SPIFFS_PH_FLAG_INDEX | SPIFFS_PH_FLAG_FINAL | SPIFFS_PH_FLAG_DELET | SPIFFS_PH_FLAG_IXDELE)) !=
+         (SPIFFS_PH_FLAG_DELET | SPIFFS_PH_FLAG_IXDELE)) {
+       return res_c;
+     }

@@ -57,9 +57,65 @@ static const char *russia_by_area(const char *call)
     return NULL;
 }
 
+/* The calls whose grid says another US-family entity than their prefix. Only
+ * the disagreements are kept, so a short ring is enough. Written by the decode
+ * and award tasks, read by the UI: a torn entry can only give one redraw the
+ * wrong one of three names. */
+#define US_MOVED 48
+static struct { char call[14]; uint16_t dxcc; } s_moved[US_MOVED];
+static int s_moved_next;
+
+static bool us_family(uint16_t d) { return d == 291 || d == 6 || d == 110; }
+
+static int moved_find(const char *call)
+{
+    for (int i = 0; i < US_MOVED; i++)
+        if (s_moved[i].dxcc && strncmp(s_moved[i].call, call, sizeof s_moved[i].call) == 0)
+            return i;
+    return -1;
+}
+
+/* Which of the three the middle of the square lies in, 0 = none of them (a
+ * square abroad or "RR73" says nothing). Position, not US state: most squares
+ * on a state line have no single state, but all of them are in one of these. */
+static uint16_t us_part(const char *grid)
+{
+    double lat, lon;
+    if (!maidenhead_to_latlon(grid, &lat, &lon)) return 0;
+    if (lat > 24 && lat < 50 && lon > -125 && lon < -66) return 291;
+    if (lat > 51 && lat < 72 && (lon < -129 || lon > 172)) return 6;
+    if (lat > 18 && lat < 23 && lon > -161 && lon < -154) return 110;
+    return 0;
+}
+
+void country_note_grid(const char *call, const char *grid)
+{
+    if (!call || !call[0] || !grid || strlen(call) >= sizeof s_moved[0].call) return;
+    uint16_t pfx = geo_coords_dxcc_for_call(call);
+    if (!us_family(pfx)) return;
+    uint16_t there = us_part(grid);
+    if (!there) return;
+    int i = moved_find(call);
+    if (there == pfx) { if (i >= 0) s_moved[i].dxcc = 0; return; }
+    if (i < 0) { i = s_moved_next; s_moved_next = (s_moved_next + 1) % US_MOVED; }
+    s_moved[i].dxcc = 0;
+    strcpy(s_moved[i].call, call);
+    s_moved[i].dxcc = there;
+}
+
+uint16_t country_dxcc_for_call(const char *call)
+{
+    if (!call) return 0;
+    int i = moved_find(call);
+    return i >= 0 ? s_moved[i].dxcc : geo_coords_dxcc_for_call(call);
+}
+
 const char *country_full_name(const char *call)
 {
     if (!call || !call[0]) return NULL;
+    int m = moved_find(call);
+    if (m >= 0)
+        return s_moved[m].dxcc == 6 ? "Alaska" : s_moved[m].dxcc == 110 ? "Hawaii" : "USA";
     int dn = 0, gn = 0;
     const char *d = dxcc_lookup_n(call, &dn);
     const char *g = geo_coords_name_for_call_n(call, &gn);

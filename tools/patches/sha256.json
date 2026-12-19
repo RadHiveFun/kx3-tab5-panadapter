@@ -31,6 +31,10 @@
     "f387412296c33db8d06d8b666aa4b61c7bdf10be1ff43f6bbb1d71b4937e1edd",
     "ad596b7bf93c7c79a94fc3a45b896bf0dc7b834b39a45e9caa2aa7868b18ba19"
   ],
+  "components/spiffs/spiffs/src/spiffs_check.c": [
+    "26f937676add2cadfc5f19e14ce3dec90603e2e2ff32afc7624156cf57b58292",
+    "a452a79c6aa0993a436a94bfece27a3c1b26e5003b6799ca5dbeb368c117ef3c"
+  ],
   "components/usb/hcd_dwc.c": [
     "33fea9059ee546d1c773fc5e86ed0c294e600e645c4c14e0788ce879f596280b",
     "978cf693f0d716a7962a73eb4f169deb8bf86582a36ee3dbfa1654040e1fc80f"
@@ -38,6 +42,10 @@
   "components/usb/hub.c": [
     "dcffde3a7856fe84e5070cbf2bb3ecf76f200bfaeb49725f210cbfd7e7c426d3",
     "1b4f4244c7a14651c58c6459b9877672d105a1f9301383a8556b5507ffda2819"
+  ],
+  "components/usb/usb_host.c": [
+    "90c363001ce460d2d1648db89f2db4a7aab126446ce2f6840e27c462a009f83f",
+    "a8177b81af88ff3c758e6f0f0fd6df063f26c9c9e973d24257ef3de8e135d365"
   ],
   "managed_components/espressif__esp_hosted/host/drivers/rpc/core/rpc_core.c": [
     "37d01ef0b19e3d2cd0c3df5fad2432bdb99c03ce282d91276cd0749d9c851a7d",
@@ -65,7 +73,7 @@
   ],
   "managed_components/espressif__usb_host_cdc_acm/cdc_acm_host.c": [
     "5fab31bbbee71923cd352bf851089fd009b9dd91214da1dac7b92387c8a270d0",
-    "13cf966f24d0dd843712fc904282fb74f37306c31490257c8fba3954585594d3"
+    "c2829e2932d563b9d521c2c3b821d241e3f8e236e0a9e8b30820a37e4f5445fb"
   ],
   "managed_components/lvgl__lvgl/src/misc/lv_event.c": [
     "de95de45c61352409e8ced92849002e7ba38d1e8ca75ed650ed9bfd3a4d69237",

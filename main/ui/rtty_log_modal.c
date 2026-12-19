@@ -335,7 +335,7 @@ void rtty_log_modal_open(void)
     gmtime_r(&now, &tm);
     char b[96];
     snprintf(b, sizeof b, "%.*f MHz  %s  %02d:%02dZ%s%s", KX3_PORT_RECEIVE_ONLY ? 6 : 3, hz / 1e6,
-             KX3_PORT_RECEIVE_ONLY ? (ct.log_centre ? "Centre" : "MARK") : "RTTY", tm.tm_hour, tm.tm_min,
+             !strcmp(rtty_log_mode(),"RTTY") ? (ct.log_centre ? "Centre" : "MARK") : rtty_log_mode(), tm.tm_hour, tm.tm_min,
              ct.on && ct.name[0] ? "  " : "", ct.on ? ct.name : "");
     lv_label_set_text(s_log_hdr, b);
 

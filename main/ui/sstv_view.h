@@ -1,9 +1,7 @@
+// F11: the SSTV panel, drawn over the RTTY page.
 #pragma once
 #include <stdbool.h>
-#include <stdint.h>
+#include "lvgl.h"
 
-bool sstv_view_show(void);
-bool sstv_view_visible(void);
-void sstv_view_hide(void);
-void sstv_view_frequencies(void);
-void sstv_view_tune(uint32_t hz, unsigned mode);
+// Show or hide it. Under the display lock.
+void sstv_view_set(lv_obj_t *parent, int w, int h, bool on);

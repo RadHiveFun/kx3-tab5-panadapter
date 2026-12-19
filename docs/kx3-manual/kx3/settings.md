@@ -39,7 +39,7 @@ It is not a general cure for a wide comb caused by USB or ground coupling.
 The drawer has Basic and Advanced layouts. Its browser customization table
 lets you choose which sections appear in each. Spectrum presets are available
 in Advanced by default. Saved choices are retained during this update.
-See [Spectrum and tuning](panadapter.md) for the preset values.
+See [Spectrum and tuning](kx3/panadapter.md) for the preset values.
 
 ## Firmware updates
 

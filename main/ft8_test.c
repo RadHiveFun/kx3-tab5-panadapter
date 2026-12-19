@@ -552,43 +552,20 @@ static volatile bool  s_ft8_running  = false;
 static volatile uint32_t s_decode_jobs_queued = 0;
 static volatile uint32_t s_decode_jobs_done   = 0;
 
-/* ⭐ THE "RX: n decoded" LINE AND THE PIECE PASS (2026-11-22, operator on
- * the glass: "A LOT of stations decoded and streaming into the Tab5 screen -
- * but the text line in the pane is not following along").
- *
- * It is not an overrun and it is not a refresh problem. The line is written
- * ONCE per slot, at the end of decode_slot(), and wsx_piece_pass() runs AFTER
- * decode_slot() has returned - it must, so the TX hold never waits for it.
- * Every piece decode therefore arrives after the number was latched. The pane
- * already refreshes (the pass calls ft8_screen_view_request_refresh()), which
- * is exactly why the rows appear while the count does not move.
- *
- * MEASURED on bench1 over 4087 on-air slots: the pass adds 1.68 decodes a
- * slot, +12.5 %. So the glass was under-reporting by that much, every slot.
- *
- * Both of these are touched only by the decode task - decode_slot() and
- * wsx_piece_pass() run in the same loop of it - so no lock is needed. */
-static int  s_rx_line_n = 0;           /* the count the line last showed */
+/* ⭐ THE LAST-PERIOD COUNT (Randy N4OPI / operator, 2026-12-13): ONE number per
+ * RX period, published only when every pass has finished. decode_slot() leaves
+ * its count here, wsx_piece_pass() adds what it finds, and the decode task then
+ * publishes. It used to be the status line "RX: n decoded", which changed a few
+ * seconds later and vanished during TX. JS8 still uses that line.
+ * Decode task only, so no lock. */
+static int     s_period_pending = -1;
+static int64_t s_period_slot    = 0;
 
-/* ⭐ HAS ANY CYCLE DECODED YET?
- *
- * The one thing the capture task needs to know before it writes
- * "RX: capturing...": that message is shown only until the first cycle has
- * produced a count, because after that the count is the better text and the
- * two writers were racing for the same slot - see the comment at that write,
- * and 3f303fdd for the measurement.
- *
- * This briefly carried the last four cycles' counts as well, for a second
- * pane line ("last 2: 24  19", 6c27b9e0). The operator removed that line the
- * same day - "it does not add more information i think" - once the race was
- * fixed and the first line stopped losing its number. The history existed to
- * survive a fault that no longer happens; only this flag is still earned.
- *
- * Written by the decode task, read by the capture task, no lock: one
- * single-word RV32 store that only ever goes 0 -> 1. */
+/* Has any cycle decoded yet? The capture task writes "RX: capturing..." only
+ * until one has, so it does not overwrite the status line in the race recorded
+ * at that write (3f303fdd). Decode task writes, capture task reads, no lock:
+ * one single-word store that only goes 0 -> 1. */
 static volatile int s_cyc_valid = 0;
-
-static char s_rx_line[48] = { 0 };     /* byte-for-byte what we wrote */
 // True for the whole lifetime of one ft8_task (capture) instance. A fast
 // Panadapter<->FT8 toggle could otherwise spawn a SECOND ft8_task before the
 // first finished tearing down; the two clobber the shared s_decode_queue and
@@ -2016,9 +1993,9 @@ static void wait_for_cat_ready(void)
     int64_t t0 = esp_timer_get_time();
     int64_t last_update = t0;
     while (!cat_is_ready()) {
-        qmx_settings_t s;
-        settings_load_all(&s);
-        if (s.sim_mode_en) {
+        SETTINGS_ON_HEAP(s);
+        settings_load_all(s);
+        if (s->sim_mode_en) {
             ESP_LOGI(TAG, "sim mode ON - not waiting for QMX (no radio needed)");
             return;
         }
@@ -2441,9 +2418,9 @@ static void decode_candidate_range(monitor_t *mon, const decode_ctx_t *dc,
     // already applies to spot reporting - this closes the matching gap on
     // the RX/display side. Loaded once per call (both decode-task cores),
     // not per candidate - settings_load_all() is a cheap RAM-cached read.
-    qmx_settings_t sim_qs;
-    settings_load_all(&sim_qs);
-    bool sim_suppresses_real = sim_qs.sim_mode_en;
+    SETTINGS_ON_HEAP(sim_qs);
+    settings_load_all(sim_qs);
+    bool sim_suppresses_real = sim_qs->sim_mode_en;
     /* ⭐⭐ WORK-STEALING, NOT AN EVEN SPLIT - the even split was costing 8x.
      *
      * This used to be `for (i = start; i < n_cand; i += step)`: core 1 took the
@@ -3074,9 +3051,9 @@ static void wsx_result_reset(decode_result_t *out)
 
 static void wsx_params_now(wsx_params_t *p, bool *sim_mode, int64_t slot_sec)
 {
-    qmx_settings_t qs;
-    settings_load_all(&qs);
-    *sim_mode = qs.sim_mode_en;
+    SETTINGS_ON_HEAP(qs);
+    settings_load_all(qs);
+    *sim_mode = qs->sim_mode_en;
     wsx_default_params(p);
     /* WSJT-X's AP passes use the operator's own call; no call = no MyCall AP,
      * exactly as ft8apset does with a blank mycall. */
@@ -3365,9 +3342,9 @@ static void wsx_piece_pass(int64_t job_slot_sec, int64_t window_start_us)
     int n_seen = 0;
     for (int k = 0; k < pl->n_base; k++) ft8_encode(pl->base[k], seen[n_seen++]);
 
-    qmx_settings_t qs;
-    settings_load_all(&qs);
-    const bool sim_mode = qs.sim_mode_en;
+    SETTINGS_ON_HEAP(qs);
+    settings_load_all(qs);
+    const bool sim_mode = qs->sim_mode_en;
 
     /* Slot peak -> int16 full scale, in place: exactly how slotcap_take()
      * writes the corpus, the input on which the port was proved identical to
@@ -3459,18 +3436,8 @@ static void wsx_piece_pass(int64_t job_slot_sec, int64_t window_start_us)
         if (!sim_mode && ft8_hop_slot_on_current_band(pl->slot_sec))
             ft8_qso_piece_look(pl->slot_sec);
         ft8_screen_view_request_refresh();
-        /* ...and move the count on the glass with them. ONLY if the line is
-         * still the one this slot wrote: this runs seconds after decode_slot()
-         * returned, and in that window a TX, a tune or an error may own the
-         * status line. Overwriting that with a decode count would hide
-         * something the operator needs more. */
-        char cur[64];
-        ft8_status_get(cur, sizeof(cur));
-        if (strcmp(cur, s_rx_line) == 0) {
-            s_rx_line_n += n_new;
-            snprintf(s_rx_line, sizeof(s_rx_line), "RX: %d decoded", s_rx_line_n);
-            ft8_status_set("%s", s_rx_line);
-        }
+        if (!sim_mode && s_period_slot == pl->slot_sec && s_period_pending >= 0)
+            s_period_pending += n_new;
     }
     /* One line per slot, zero included: the instrument for the on-air yield. */
     ESP_LOGI(TAG, "slot %d wsjtx pieces: tried %d of %d, +%d new, %d dup, %d ms "
@@ -4267,11 +4234,14 @@ static void decode_slot(worker_ctx_t *wctx, monitor_t *mon,
      * It also skips ft8_status_set(): the status line says what the RX slot
      * did, and overwriting it with an alternate's count would make the glass
      * read 0 on a perfectly good primary slot. */
-    /* Remember what was written, so the piece pass can tell its own line
-     * from a TX or error message that replaced it - see s_rx_line above. */
-    s_rx_line_n = n_shown;
-    snprintf(s_rx_line, sizeof(s_rx_line), "RX: %d decoded", n_shown);
-    ft8_status_set("%s", s_rx_line);
+    if (ft8_op_mode_get() == FT8_OP_MODE_JS8) {
+        ft8_status_set("RX: %d decoded", n_shown);
+    } else {
+        /* The count is on screen by itself - see s_period_pending. */
+        s_period_pending = n_shown;
+        s_period_slot    = slot_sec;
+        ft8_status_set("RX: listening");
+    }
 
     s_cyc_valid = 1;   /* a cycle has decoded - see the flag's comment */
     ESP_LOGI(TAG,
@@ -4709,6 +4679,14 @@ static void ft8_decode_task(void *arg)
          * never waits for this pass. */
         wsx_piece_pass(job.slot_sec, job.window_start_us);
 #endif
+        /* Every pass is done: publish the period's one count. */
+        if (s_period_pending >= 0) {
+            if (ft8_screen_slot_is_current(s_period_slot)) {   /* not the old band's */
+                ft8_screen_set_last_period(s_period_pending);
+                ft8_screen_view_request_refresh();
+            }
+            s_period_pending = -1;
+        }
     }
 
     // Stop the core-0 worker (blocked on its queue): send a NULL sentinel, then
@@ -4924,9 +4902,9 @@ static void ft8_task(void *arg)
     // decodes as "<...> THEIRCALL" and is never recognised as addressed to us.
     ft8_hash_init();
     {
-        qmx_settings_t id_cfg;
-        settings_load_all(&id_cfg);
-        if (id_cfg.my_callsign[0]) ft8_hash_seed(id_cfg.my_callsign);
+        SETTINGS_ON_HEAP(id_cfg);
+        settings_load_all(id_cfg);
+        if (id_cfg->my_callsign[0]) ft8_hash_seed(id_cfg->my_callsign);
     }
 
     // Fresh gate state for this ft8_task instance (the counters are static and
@@ -5297,11 +5275,11 @@ static void ft8_task(void *arg)
             // that its tail lands past that point (our ~560 ms RX latency eats
             // into the margin) can be clipped and miss decoding. Operator-
             // toggleable so it can be turned off if a given band's yield suffers.
-            qmx_settings_t cut_cfg;
-            settings_load_all(&cut_cfg);
+            SETTINGS_ON_HEAP(cut_cfg);
+            settings_load_all(cut_cfg);
             bool want_early_cut = ft8_qso_is_busy(NULL, 0) ||
                                   (ft8_tx_get_status(NULL, 0, NULL) == FT8_TX_ARMED) ||
-                                  cut_cfg.ft8_early_decode ||
+                                  cut_cfg->ft8_early_decode ||
                                   /* A band hop at the end of this slot needs
                                    * the gap the early cut makes: the burst
                                    * ends at 12.64 s, so nothing is lost. */
@@ -5618,9 +5596,9 @@ static void ft8_task(void *arg)
                 }
             } else {
                 s_buf_busy[bi] = false;   // capture failed: release the monitor
-                qmx_settings_t sim_chk;
-                settings_load_all(&sim_chk);
-                if (sim_chk.sim_mode_en) {
+                SETTINGS_ON_HEAP(sim_chk);
+                settings_load_all(sim_chk);
+                if (sim_chk->sim_mode_en) {
                     // Sim mode with no QMX audio: capture timing out is the
                     // NORMAL case, not an error. The phantom stations inject
                     // decodes directly (ft8_sim.c -> ft8_screen_record_decode),
@@ -5639,10 +5617,10 @@ static void ft8_task(void *arg)
                     // or the advance would scan before the reply exists. With
                     // it ON both the injection and this advance run before /
                     // at the boundary (the whole point of the toggle).
-                    if (!sim_chk.ft8_early_decode) vTaskDelay(pdMS_TO_TICKS(3500));
+                    if (!sim_chk->ft8_early_decode) vTaskDelay(pdMS_TO_TICKS(3500));
                     ESP_LOGI(TAG, "slot %d UTC %lld: no audio (sim) - running QSO advance%s",
                              slot_idx, (long long)slot_sec,
-                             sim_chk.ft8_early_decode ? "" : " (late, early-decode OFF)");
+                             sim_chk->ft8_early_decode ? "" : " (late, early-decode OFF)");
 #if !KX3_PORT_RECEIVE_ONLY || KX3_PORT_FT8_TX_ENABLED
                     if (ft8_hop_slot_on_current_band(slot_sec))   /* see decode_slot() */
                         ft8_qso_advance(slot_sec);

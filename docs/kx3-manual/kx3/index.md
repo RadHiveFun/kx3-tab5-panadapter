@@ -1,6 +1,7 @@
 # KX3 Panadapter guide
 
-The Tab5 stores this guide in the firmware, so you can read it offline.
+This guide describes the KX3 build based on upstream v2.0.1. It is stored in
+the Tab5 firmware: reading it needs neither internet nor a microSD card.
 Use Contents or the A-Z index to find a topic. Exit returns to operating.
 
 ## Connect and start
@@ -18,15 +19,15 @@ radio's keyer instead of this audio path.
 
 ## Available operating pages
 
-- [Spectrum and tuning](panadapter.md): spectrum presets, waterfall,
+- [Spectrum and tuning](kx3/panadapter.md): spectrum presets, waterfall,
   tap-to-tune, spots, calibration and CAT S-meter.
-- [Digital modes](digital.md): FT8/FT4, JS8 and WSPR receive and transmit.
-- [SSTV receive](sstv.md) explains how to receive a picture and save it from the browser.
-- [CW](cw.md): radio-decoded text, messages, speed, sidetone and STOP.
-- [RTTY](rtty.md): Radio dial, waterfall audio tuning, transmit and MARK or centre logging.
-- [Settings and audio](settings.md): radio controls, TX level and spur filter.
-- [Browser and time](network.md), [logs and microSD](logging.md),
-  and [troubleshooting](troubleshooting.md).
+- [Digital modes](kx3/digital.md): FT8/FT4, JS8 and WSPR receive and transmit.
+- [SSTV](kx3/sstv.md) covers reception, saving, manual sync and sending a picture.
+- [CW](kx3/cw.md): radio-decoded text, messages, speed, sidetone and STOP.
+- [RTTY](kx3/rtty.md): Radio dial, waterfall audio tuning, transmit and MARK or centre logging.
+- [Settings and audio](kx3/settings.md): radio controls, TX level and spur filter.
+- [Browser and time](kx3/network.md), [logs and microSD](kx3/logging.md),
+  and [troubleshooting](kx3/troubleshooting.md).
 
 ## Build boundaries
 

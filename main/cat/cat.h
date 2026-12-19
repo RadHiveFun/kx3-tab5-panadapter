@@ -146,6 +146,8 @@ esp_err_t cat_kx3_tx_pcm_begin(uint32_t dial, uint32_t rf_lo_hz, uint32_t rf_hi_
 esp_err_t cat_kx3_tx_tone_begin(uint32_t dial, bool extended, const volatile bool *stop);
 esp_err_t cat_kx3_tx_bench_stream_heartbeat(void);
 /* RTTY uses AFSK A simplex and polls IF and DT during a streamed over. */
+esp_err_t cat_kx3_voice_begin(uint32_t dial, uint32_t lo, uint32_t hi, const volatile bool *stop);
+esp_err_t cat_kx3_media_heartbeat(uint32_t dial, char ssb);
 bool cat_kx3_rtty_dial_valid(uint32_t dial);
 esp_err_t cat_kx3_rtty_begin(uint32_t lo, uint32_t hi, bool (*still_ready)(void));
 esp_err_t cat_kx3_rtty_heartbeat(uint32_t dial);
@@ -392,6 +394,11 @@ bool cat_qmx_gps_source_internal(void);
  * that would CHANGE the radio's state on the strength of "no GPS" must wait for
  * this, because "no" and "not yet" are otherwise indistinguishable. */
 bool cat_qmx_gps_source_known(void);
+
+/* The radio's "USB serial ports" (1 or 2) after the link-up step, which sets
+ * a 1 to 2 for the radio menus. -1 = not reported. A 2 with no second port
+ * means the radio has not been power-cycled since the write. */
+int cat_qmx_usb_serial_ports(void);
 /**
  * @brief True once VOX has been confirmed OFF (Q3; readback == 0) for the
  * current connection. The panadapter keys the QMX via CAT (TX;/TA;/RX;), never
