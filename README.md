@@ -25,7 +25,7 @@ For the optional Xiegu XPA125B, **J5 ACC2 sense** connects to the KX3 **ACC2** j
 
 ## Install the precompiled firmware
 
-**[Download v2.4.0 for Tab5](firmware/kx3-tab5-v2.4.0.bin)** · [Previous KX3 build v2.3.1-dev.21](firmware/kx3-tab5-v2.3.1-dev.21.bin)
+**[Download v2.4.0 for Tab5](firmware/kx3-tab5-v2.4.0.bin)** · [Previous KX3 build v2.3.0](firmware/kx3-tab5-v2.3.0.bin)
 
 This KX3 build follows [upstream v2.4.0](https://github.com/SteffenLav/qmx-panadapter/releases/tag/v2.4.0). The Tab5 and KX3 passed checks for USB audio, CAT, FT8 reception, SSTV preset switching and a brief SSTV transmission with STOP into a dummy load. A complete over-the-air SSTV picture and automatic TF save still need checking on this build.
 
@@ -94,5 +94,3 @@ Feature updates follow [upstream release tags](https://github.com/SteffenLav/qmx
 This firmware adapts the [QMX Panadapter](https://github.com/SteffenLav/qmx-panadapter) by Steffen Lav (OZ1LAV) for the Elecraft KX3. See the [project license](LICENSE) and the license files included with the bundled components.
 
 The browser uses Forge v1.3.1 to read LoTW certificates. [Forge license and copyright notice](main/net/www/FORGE-LICENSE.txt)
-
-The [additional SSTV license notices](third_party/sstv/NOTICE.txt) apply to the archived v2.3.1-dev.21 firmware.
