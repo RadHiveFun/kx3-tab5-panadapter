@@ -27,15 +27,15 @@ For the optional Xiegu XPA125B, **J5 ACC2 sense** connects to the KX3 **ACC2** j
 
 ## Install the precompiled firmware
 
-**[Download KX3 v2.4.0-r1 for Tab5](firmware/kx3-tab5-v2.4.0-r1.bin)** · [Source and USB updater](https://github.com/RadHiveFun/kx3-tab5-panadapter/archive/refs/tags/v2.4.0-r1.zip) · [GPL-3.0](LICENSE)
+**[Download KX3 v2.4.0-r2 for Tab5](firmware/kx3-tab5-v2.4.0-r2.bin)** · [Source and USB updater](https://github.com/RadHiveFun/kx3-tab5-panadapter/archive/refs/tags/v2.4.0-r2.zip) · [GPL-3.0](LICENSE)
 
-**December 30, 2026.** This maintenance release is based on [QRP-Atlas v2.4.0](https://github.com/SteffenLav/QRP-Atlas/releases/tag/v2.4.0) by Steffen Lav (OZ1LAV). It updates the [credits and license notice](#credits-and-license), corrects how spotting services identify the KX3 port and changes the default for web transmission requests.
+**December 30, 2026.** This maintenance release is based on [QRP-Atlas v2.4.0](https://github.com/SteffenLav/QRP-Atlas/releases/tag/v2.4.0) by Steffen Lav (OZ1LAV). In r2, spot requests use the [KX3 repository URL](https://github.com/RadHiveFun/kx3-tab5-panadapter) as the sole contact. This build retains the [credits and license notice](#credits-and-license) and web transmit protections from r1.
 
 **Web transmit requests now default to the local subnet.** On the Tab5, look for **Refuse TX from off-network** under **Server mode**. If you saved a choice, the update keeps it. Otherwise the check turns on, even on an existing installation. Receive and stop commands still work. The web API has no password, so keep it on a trusted network. See the [network guide](docs/kx3-manual/kx3/network.md).
 
-**Testing.** The r1 firmware passed the ESP32-P4 build and offline checks for PSK Reporter packets, spot requests and web transmit restrictions. Hardware checks were performed on the original v2.4.0. This revision has yet to be tested on a Tab5.
+**Testing.** The r2 firmware passed the ESP32-P4 build and offline checks for PSK Reporter packets, spot requests and web transmit restrictions. Hardware checks were performed on the original v2.4.0. This revision has yet to be tested on a Tab5.
 
-The SHA-256 of the December 30, 2026 build is `2c560e009a16f9e72e24069eabc98ca735eee5f9bd0dd4ddbadc05773355ad86`.
+The SHA-256 of the December 30, 2026 build is `2af0c0838b1a71d8192b526a80435d75efc0c3fa684cc2e29680414e8d5cb302`.
 
 Download and extract the **Source and USB updater** ZIP above. Connect the computer to the Tab5 programming USB port. Run the appropriate command below from the extracted folder in a VS Code **ESP-IDF Terminal**.
 
@@ -47,7 +47,7 @@ Download and extract the **Source and USB updater** ZIP above. Connect the compu
 **Update an existing KX3 installation**
 
 ```sh
-python tools/kx3_usb_update.py firmware/kx3-tab5-v2.4.0-r1.bin
+python tools/kx3_usb_update.py firmware/kx3-tab5-v2.4.0-r2.bin
 ```
 
 The updater detects a single Espressif programming port. If several are connected, append the Tab5 port name.
@@ -55,7 +55,7 @@ The updater detects a single Espressif programming port. If several are connecte
 **Program a blank Tab5**
 
 ```sh
-python -m esptool --chip esp32p4 --port PORT write_flash 0x0 firmware/kx3-tab5-v2.4.0-r1.bin
+python -m esptool --chip esp32p4 --port PORT write_flash 0x0 firmware/kx3-tab5-v2.4.0-r2.bin
 ```
 
 Replace `PORT` with your Tab5 port. Reserve the factory command for a blank device because writing from address zero overwrites the early flash partitions. If download mode is needed, hold the Tab5 power button until the green LED blinks, then release it. Restart the Tab5 normally if its display stays dark after flashing.
@@ -77,17 +77,17 @@ The upstream receiver recognizes Robot 36, Martin M1/M2 and Scottie S1/S2. Use *
 
 ## Build from source in VS Code
 
-The source and the latest precompiled firmware are both **v2.4.0-r1**. During FT8, FT4, JS8 and RTTY transmissions the Tab5 queues extra USB audio and defers background work to reduce interruptions. If the audio queue runs dry during a message, the Tab5 requests a return to receive.
+The source and the latest precompiled firmware are both **v2.4.0-r2**. During FT8, FT4, JS8 and RTTY transmissions the Tab5 queues extra USB audio and defers background work to reduce interruptions. If the audio queue runs dry during a message, the Tab5 requests a return to receive.
 
 1. Open the folder containing this README and the top-level `CMakeLists.txt` using **File → Open Folder**.
 2. Install the recommended **ESP-IDF** extension by Espressif. Run **ESP-IDF: Open ESP-IDF Installation Manager** to install **v5.5.5** with the **ESP32-P4** tools, then **ESP-IDF: Select Current ESP-IDF Version** to select it. The build also uses Git, including when working from a ZIP.
 3. Run **ESP-IDF: Build Your Project** from the Command Palette. The first build downloads the pinned dependencies and prepares the patched components in the build directory. You can build with the Tab5 disconnected.
 4. To install your build on an existing KX3 installation, run **ESP-IDF: Execute Custom Task**. For a blank Tab5, select its programming port and run **ESP-IDF: Flash Your Project**.
 
-The build writes the application to `build-v2.4.0-r1/qmx_panadapter.bin`. The filename comes from the upstream project. To build in an ESP-IDF Terminal, run
+The build writes the application to `build-v2.4.0-r2/qmx_panadapter.bin`. The filename comes from the upstream project. To build in an ESP-IDF Terminal, run
 
 ```sh
-idf.py -B build-v2.4.0-r1 build
+idf.py -B build-v2.4.0-r2 build
 ```
 
 ## Using the panadapter
@@ -96,7 +96,7 @@ The spectrum shows the current signal levels. The waterfall below it shows how t
 
 ![The Tab5 spectrum and waterfall on the 15-metre band](docs/images/tab5-spectrum.jpg)
 
-When you enable reporting, the Tab5 sends **RadHive KX3 Panadapter** as the software name to PSK Reporter, along with your configured callsign and grid. Reports omit the firmware version. For questions about the KX3 port or its spots, contact [RadHive support](mailto:hamgearusa@gmail.com).
+When you enable reporting, the Tab5 sends **RadHive KX3 Panadapter** as the software name to PSK Reporter, along with your configured callsign and grid. Reports omit the firmware version. For questions about the KX3 port or its spots, contact [RadHive support](https://elekitsorparts.com/contact-us/).
 
 ## Following upstream
 
