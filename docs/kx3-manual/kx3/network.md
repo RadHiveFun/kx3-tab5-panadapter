@@ -12,9 +12,15 @@ Browser audio and the visual stream are separate. More browser traffic can
 still affect display smoothness or listening quality; do not treat a good
 connection as proof that those issues are resolved.
 
-The optional **Refuse TX from off-network** setting limits web transmit
-requests to the Tab5’s local subnet. It defaults to off. Clients on the
-same Wi-Fi can still request transmission when it is enabled.
+**Refuse TX from off-network** is on by default. You can find it under
+**Server mode** on the Tab5 or **Settings → Station** in the browser.
+Upgrades keep your saved choice. If you have never saved a choice, the
+Tab5 now rejects web transmit requests from outside its local subnet.
+
+Receive and stop commands still work. The web API has no password. Any
+device on the same subnet can still request transmission. A router or
+proxy that replaces the caller’s address with a local one can also pass
+the check.
 
 ## Browser connection problems
 

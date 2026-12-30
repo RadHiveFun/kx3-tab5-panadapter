@@ -1,4 +1,5 @@
 #include "self_spot.h"
+#include "../kx3_spot_identity.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,6 +46,7 @@ static void post_task(void *arg)
     esp_http_client_config_t cfg = {
         .url               = test ? s_test_url : POTA_SPOT_URL,
         .method            = HTTP_METHOD_POST,
+        .user_agent        = KX3_SPOT_USER_AGENT,
         .timeout_ms        = 15000,
         .crt_bundle_attach = esp_crt_bundle_attach,
     };

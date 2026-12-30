@@ -15,6 +15,7 @@
 // lighter than those, but it follows the same rule for the same reason.
 
 #include "spots.h"
+#include "../kx3_spot_identity.h"
 #include "feat/spot_alert.h"
 #include "util/mem_ledger.h"   // DMA-pool bracket, 2026-10-04
 #include "net/net_quiet.h"
@@ -784,9 +785,9 @@ static int http_get_json(const char *url, char **buf_out)
     // better than some clients I see in the log"), and a server operator who can
     // see who is calling can tell us apart from a runaway client.
     const esp_app_desc_t *app = esp_app_get_description();
-    char ua[80];
-    snprintf(ua, sizeof(ua), "QMX-Panadapter/%s (+https://tab5.lav.dk)",
-             app ? app->version : "dev");
+    char ua[sizeof(KX3_SPOT_PRODUCT "/" KX3_SPOT_CONTACT) + sizeof(app->version)];
+    snprintf(ua, sizeof(ua), KX3_SPOT_PRODUCT "/%s" KX3_SPOT_CONTACT,
+             app && app->version[0] ? app->version : "dev");
     esp_http_client_set_header(client, "User-Agent", ua);
 
     /* ⛔ NO webserver_ws_set_paused() HERE - IT WAS THE WATERFALL STALL.

@@ -35,6 +35,7 @@
  * from a real measurement.
  */
 #include "wsprnet.h"
+#include "../kx3_spot_identity.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -183,7 +184,7 @@ static int build_query(char *out, size_t n, const wspr_spot_t *sp,
         t.tm_hour, t.tm_min,
         (int)sp->snr_db, (int)sp->drift_hz,
         tqrg_mhz, sp->call, sp->grid, (int)sp->power_dbm,
-        app && app->version[0] ? app->version : "qmx");
+        app && app->version[0] ? app->version : "kx3");
 }
 
 static bool post_one(const char *query)
@@ -196,6 +197,7 @@ static bool post_one(const char *query)
     esp_http_client_config_t cfg = {
         .url = url,
         .method = HTTP_METHOD_GET,
+        .user_agent = KX3_SPOT_USER_AGENT,
         .timeout_ms = 15000,
         .disable_auto_redirect = false,
     };

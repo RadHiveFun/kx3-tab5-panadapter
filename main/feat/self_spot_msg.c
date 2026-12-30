@@ -1,4 +1,5 @@
 #include "self_spot_msg.h"
+#include "../kx3_spot_identity.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -39,7 +40,7 @@ bool self_spot_json(char *out, size_t sz, const char *call, const char *referenc
     int n = snprintf(out, sz,
         "{\"activator\":\"%s\",\"spotter\":\"%s\",\"reference\":\"%s\","
         "\"frequency\":\"%lu.%lu\",\"mode\":\"%s\",\"comments\":\"%s\","
-        "\"source\":\"QMX Panadapter\"}",
+        "\"source\":\"" KX3_SPOT_NAME "\"}",
         c, c, r, (unsigned long)(hz / 1000), (unsigned long)((hz % 1000) / 100), m, t);
     return n > 0 && (size_t)n < sz;
 }

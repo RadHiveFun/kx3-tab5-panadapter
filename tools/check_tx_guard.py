@@ -369,12 +369,9 @@ def main():
           "own front panel is never gated.")
     print("check_tx_guard: LIMITS - the TX interlock (T206) is matched by the "
           "NAMES in WEB_TX_CALLS. A new web")
-    print("                TX route arming through some other function is "
-          "invisible to it. The interlock is")
-    print("                also DEFAULT OFF and is a subnet test, not a login: "
-          "it stops the internet, not a")
-    print("                guest on the WiFi, and it checks nothing at all "
-          "while the setting is off.")
+    print("                TX route arming through some other function is invisible to it.")
+    print("                The KX3 subnet check defaults to ON. Local peers pass without")
+    print("                authentication. Disabling the check allows off-subnet requests.")
     if problems:
         print("\n" + "=" * 78)
         print("check_tx_guard: UNGUARDED TRANSMIT PATH - REFUSING THE BUILD")

@@ -20,6 +20,7 @@
 
 #include "esp_attr.h"   // EXT_RAM_BSS_ATTR
 #include "pskreporter.h"
+#include "../kx3_spot_identity.h"
 #include "storage/settings.h"
 #include "wifi/wifi.h"
 #include "util/psram_task.h"
@@ -30,7 +31,6 @@
 
 #include "esp_log.h"
 #include "esp_random.h"
-#include "esp_app_desc.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -132,7 +132,7 @@ static int pad_data_set(uint8_t *buf, int off, int start, int min_rec)
 // Build the full datagram into buf. Returns length, or 0 if nothing to send.
 static int build_datagram(uint8_t *buf, const spot_t *spots, int n,
                           bool with_desc, const char *my_call,
-                          const char *my_grid, const char *sw)
+                          const char *my_grid)
 {
     int off = 16;   // header written last (needs total length)
 
@@ -146,10 +146,10 @@ static int build_datagram(uint8_t *buf, const spot_t *spots, int n,
         int start = off; off += 4;   // block header written after
         off += put_str(buf + off, my_call);
         off += put_str(buf + off, my_grid);
-        off += put_str(buf + off, sw);
+        off += put_str(buf + off, KX3_SPOT_NAME);
         // NOTE: this set is the one that can collide with the padding rule.
         // Its shortest record is only 3 octets, and whether the natural pad
-        // reaches 3 depends purely on callsign + grid + version-string lengths
+        // reaches 3 depends purely on callsign + grid + software name lengths
         // - so an unguarded pad here corrupts the datagram for SOME stations
         // and not others (measured: ~5 of 18 realistic call/grid combinations).
         off = pad_data_set(buf, off, start, PSK_MIN_REC_RX);
@@ -315,16 +315,12 @@ static void psk_task(void *arg)
         if (s_lock) xSemaphoreGive(s_lock);
         if (n == 0) continue;
 
-        char sw[48];
-        const esp_app_desc_t *app = esp_app_get_description();
-        snprintf(sw, sizeof(sw), "QMX Panadapter %s", app ? app->version : "?");
-
         bool with_desc = (sends < 3) ||
                          (time(NULL) - last_desc_s >= DESC_EVERY_S);
 
         static EXT_RAM_BSS_ATTR uint8_t dgram[DGRAM_MAX];   // single task, no reentry
         int len = build_datagram(dgram, local, n, with_desc,
-                                 s->my_callsign, s->my_grid, sw);
+                                 s->my_callsign, s->my_grid);
         s_seq += (uint32_t)n;   // sequence counts REPORTS, not packets
 
         if (send_datagram(dgram, len)) {
@@ -339,7 +335,7 @@ static void psk_task(void *arg)
 }
 
 // === BENCH SELF-TEST - OFF in shipping builds ==========================
-// Flip to 1 to verify the datagram WITHOUT an antenna, a QMX or a live band:
+// Flip to 1 to verify the datagram WITHOUT an antenna, a KX3 or a live band:
 // it feeds synthetic spots through the real pskreporter_spot() entry point,
 // builds a real datagram, and hex-dumps it to the log. It deliberately does
 // NOT transmit - nothing may reach the public collector from a bench test.
@@ -365,13 +361,9 @@ static void psk_bench_selftest(void)
 
     SETTINGS_ON_HEAP(s);
     settings_load_all(s);
-    char sw[48];
-    const esp_app_desc_t *app = esp_app_get_description();
-    snprintf(sw, sizeof(sw), "QMX Panadapter %s", app ? app->version : "?");
-
     static uint8_t dg[DGRAM_MAX];
     int len = build_datagram(dg, s_batch, s_batch_n, true,
-                             s->my_callsign, s->my_grid, sw);
+                             s->my_callsign, s->my_grid);
     ESP_LOGI(TAG, "SELFTEST spots_accepted=%d len=%d", s_batch_n, len);
     // 32 bytes per line keeps each line well inside the log's line buffer.
     for (int i = 0; i < len; i += 32) {

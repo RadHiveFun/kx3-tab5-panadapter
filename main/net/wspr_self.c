@@ -30,6 +30,7 @@
 // credential and needs no confidentiality.
 
 #include "wspr_self.h"
+#include "../kx3_spot_identity.h"
 #include "wifi.h"
 #include "net/net_quiet.h"
 #include "util/kx3_tx_quiet.h"
@@ -255,7 +256,7 @@ static void fetch_once(const char *mycall)
     };
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) { heap_caps_free(buf); return; }
-    esp_http_client_set_header(client, "User-Agent", "qmx-panadapter (github.com/SteffenLav/qmx-panadapter)");
+    esp_http_client_set_header(client, "User-Agent", KX3_SPOT_USER_AGENT);
 
     /* No webserver_ws_set_paused() - periodic background fetch, same reason as
      * net/spots.c, where the measurement is. The pause is for user-initiated

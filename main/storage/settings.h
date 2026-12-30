@@ -731,19 +731,8 @@ typedef struct {
      * A guard that cannot be switched off would eventually stop a legal
      * transmission with no way round it. */
     bool     tx_band_guard_off;
-    /* TX INTERLOCK (T206): refuse keying for a web request that did not arrive
-     * from this subnet. See tx_subnet.h for the whole argument - including
-     * that it is NOT authentication and must never be worded as any.
-     *
-     * STORED POSITIVE, the OPPOSITE convention to tx_band_guard_off above,
-     * and the inversion is the point. tx_band_guard_off is negative so a zero
-     * from an old NVS blob leaves the band guard ON, which is what that guard
-     * needs. Here a zero blob must mean OFF, because enforcing on upgrade
-     * would silently take TX away from anyone already driving this API across
-     * subnets - Jim KC9KKO's QMX-PanadapterShared fork exists to do exactly
-     * that. A negative name (tx_subnet_interlock_off) would have made the
-     * old-blob default ON. So: true = enforce, default false, and the name
-     * says what it does rather than what it does not. */
+    /* Web TX subnet check (T206). Enabled by default. The saved byte
+     * uses 1 for enabled and 0 for an explicit opt-out. See tx_subnet.h. */
     bool     tx_subnet_interlock;
                               // them, rows recolour, tap offers clear (default false; RAM-only list)
     bool     spots_en;        // draw live POTA (later RBN) spots on the spectrum (default true)

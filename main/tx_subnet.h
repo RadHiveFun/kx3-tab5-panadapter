@@ -53,17 +53,9 @@
  * docs/mkdocs/guide/remote-access.md, "A router that translates addresses
  * passes the interlock".
  *
- * DEFAULT OFF. settings: tx_subnet_interlock, stored POSITIVE (true =
- * enforce), the opposite convention to tx_band_guard_off - see settings.h for
- * why. Two reasons it must not default on:
- *   - Jim KC9KKO's QMX-PanadapterShared fork exists specifically to drive this
- *     firmware's radio across a network. Defaulting on would silently remove
- *     TX from his users on upgrade, with no message they would connect to the
- *     change.
- *   - a deliberate remote station behind a tunnel legitimately arrives from
- *     outside the subnet.
- * DECIDED BY THE OPERATOR, 2026-11-18: it stays OFF. Opt-in, per device. Do not
- * flip the default, and do not re-open the question.
+ * KX3 default ON. The saved txsubnet value takes precedence. Devices
+ * without a saved value enforce the check after an upgrade. A remote
+ * station whose peer is outside the subnet may need to review this setting.
  */
 
 /* May the request on this socket key the radio?

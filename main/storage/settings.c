@@ -253,6 +253,7 @@ static const char *TAG = "settings";
 #define DEF_BRIGHTNESS  (100)
 #define DEF_LAST_MODE     (0)
 #define DEF_WIFI_ENABLED  (true)
+#define DEF_TX_SUBNET_INTERLOCK (true)
 #define DEF_RX_AUD_EN     (false)
 #define DEF_BINAURAL      (false)   /* an upgrade must not change anyone's audio */
 /* ⭐ TRUE, unlike RX audio. The codec can only be opened at boot, so this
@@ -1291,7 +1292,7 @@ static void load_from_nvs(qmx_settings_t *out)
     out->ft8_early_decode = true; // on by default (WSJT-X-style fast pounce timing)
     out->greylist_en = false;     // opt-in ("Allow grey-listing", Filter modal)
     out->tx_band_guard_off = false;   // guard ON by default - see settings.h
-    out->tx_subnet_interlock = false; // interlock OFF by default - see tx_subnet.h
+    out->tx_subnet_interlock = DEF_TX_SUBNET_INTERLOCK;
     // ON by default: contributing reception reports is the norm for FT8
     // software (WSJT-X ships PSK Reporter spotting enabled) and the data is
     // inherently public ham activity. Disclosed in the release notes + manual;
@@ -4535,17 +4536,10 @@ bool settings_get_tx_band_guard_off(void)
     return v;
 }
 
-/* The band guard above fails SAFE on !s_ready (returning false = guard ON).
- * This one returns false too, which here means the interlock is OFF - and
- * that is deliberate, not the same reasoning copied across. The interlock's
- * safe direction is NOT "refuse": refusing while settings are loading would
- * block transmission for the operator standing in front of the Tab5 on every
- * boot, to stop a remote request that cannot have arrived yet - the web
- * server is not up before settings are. Default off is also what the setting
- * itself means when unset. See tx_subnet.h. */
+/* Enforce the subnet check until a saved preference is available. */
 bool settings_get_tx_subnet_interlock(void)
 {
-    if (!s_ready) return false;
+    if (!s_ready) return DEF_TX_SUBNET_INTERLOCK;
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     bool v = s_pending.tx_subnet_interlock;
     xSemaphoreGive(s_mutex);

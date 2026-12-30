@@ -2,6 +2,8 @@
 
 The Tab5 adds a touchscreen spectrum display and waterfall to the Elecraft KX3 through the **RadHive KX3 Pandapter Board (A202601)**. You can tap a signal to tune, monitor the band from a browser, or use CW, RTTY, FT8, FT4 and JS8 on the tablet.
 
+This firmware is based on [QRP-Atlas](https://github.com/SteffenLav/QRP-Atlas), formerly QMX Panadapter, by Steffen Lav (OZ1LAV). [Credits and license](#credits-and-license)
+
 ![A Tab5 displaying decoded FT8 messages above a KX3 tuned to 21.074 MHz](docs/images/kx3-tab5-station.jpg)
 
 ## Adapter board and connections
@@ -25,15 +27,17 @@ For the optional Xiegu XPA125B, **J5 ACC2 sense** connects to the KX3 **ACC2** j
 
 ## Install the precompiled firmware
 
-**[Download v2.4.0 for Tab5](firmware/kx3-tab5-v2.4.0.bin)** · [Previous KX3 build v2.3.0](firmware/kx3-tab5-v2.3.0.bin)
+**[Download KX3 v2.4.0-r1 for Tab5](firmware/kx3-tab5-v2.4.0-r1.bin)** · [Source and USB updater](https://github.com/RadHiveFun/kx3-tab5-panadapter/archive/refs/tags/v2.4.0-r1.zip) · [GPL-3.0](LICENSE)
 
-This KX3 build follows [upstream v2.4.0](https://github.com/SteffenLav/qmx-panadapter/releases/tag/v2.4.0). The Tab5 and KX3 passed checks for USB audio, CAT, FT8 reception, SSTV preset switching and a brief SSTV transmission with STOP into a dummy load. A complete over-the-air SSTV picture and automatic TF save still need checking on this build.
+**December 30, 2026.** This maintenance release is based on [QRP-Atlas v2.4.0](https://github.com/SteffenLav/QRP-Atlas/releases/tag/v2.4.0) by Steffen Lav (OZ1LAV). It updates the [credits and license notice](#credits-and-license), corrects how spotting services identify the KX3 port and changes the default for web transmission requests.
 
-This build corrects a recurring SPIFFS startup warning. On an affected Tab5 the first boot may take several seconds longer while the filesystem reclaims pages left behind by a missing file. Allow startup to finish. If the same warning returns on the next boot, save a backup and the serial log before troubleshooting.
+**Web transmit requests now default to the local subnet.** On the Tab5, look for **Refuse TX from off-network** under **Server mode**. If you saved a choice, the update keeps it. Otherwise the check turns on, even on an existing installation. Receive and stop commands still work. The web API has no password, so keep it on a trusted network. See the [network guide](docs/kx3-manual/kx3/network.md).
 
-The SHA-256 of the packaged binary is `30c5f86292096473452146ec548fc5a63afc14da6e5caa5d4bddfac910398a38`.
+**Testing.** The r1 firmware passed the ESP32-P4 build and offline checks for PSK Reporter packets, spot requests and web transmit restrictions. Hardware checks were performed on the original v2.4.0. This revision has yet to be tested on a Tab5.
 
-For the firmware and the USB updater together, [download the repository ZIP](https://github.com/RadHiveFun/kx3-tab5-panadapter/archive/refs/heads/main.zip) and extract it. Connect the computer to the Tab5 programming USB port. Run the appropriate command below from the extracted folder in a VS Code **ESP-IDF Terminal**.
+The SHA-256 of the December 30, 2026 build is `2c560e009a16f9e72e24069eabc98ca735eee5f9bd0dd4ddbadc05773355ad86`.
+
+Download and extract the **Source and USB updater** ZIP above. Connect the computer to the Tab5 programming USB port. Run the appropriate command below from the extracted folder in a VS Code **ESP-IDF Terminal**.
 
 | Your Tab5                        | Installation                                                                                                                                                                                |
 | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -43,7 +47,7 @@ For the firmware and the USB updater together, [download the repository ZIP](htt
 **Update an existing KX3 installation**
 
 ```sh
-python tools/kx3_usb_update.py firmware/kx3-tab5-v2.4.0.bin
+python tools/kx3_usb_update.py firmware/kx3-tab5-v2.4.0-r1.bin
 ```
 
 The updater detects a single Espressif programming port. If several are connected, append the Tab5 port name.
@@ -51,12 +55,19 @@ The updater detects a single Espressif programming port. If several are connecte
 **Program a blank Tab5**
 
 ```sh
-python -m esptool --chip esp32p4 --port PORT write_flash 0x0 firmware/kx3-tab5-v2.4.0.bin
+python -m esptool --chip esp32p4 --port PORT write_flash 0x0 firmware/kx3-tab5-v2.4.0-r1.bin
 ```
 
 Replace `PORT` with your Tab5 port. Reserve the factory command for a blank device because writing from address zero overwrites the early flash partitions. If download mode is needed, hold the Tab5 power button until the green LED blinks, then release it. Restart the Tab5 normally if its display stays dark after flashing.
 
-To install v2.3.0 instead, use `firmware/kx3-tab5-v2.3.0.bin` in the appropriate command. Its SHA-256 is `679a0497f7ce0f280ddcc99f708a066e77737fda76e2f030018033fcc943abcc`.
+The SPIFFS repair introduced in v2.4.0 can make the first boot take several seconds longer. Allow startup to finish. If the warning returns on the next boot, save a backup and the serial log before troubleshooting.
+
+**Earlier builds.** To install an earlier version, substitute its filename in the appropriate command above.
+
+| Firmware | SHA-256 |
+| --- | --- |
+| [v2.4.0](firmware/kx3-tab5-v2.4.0.bin) | `30c5f86292096473452146ec548fc5a63afc14da6e5caa5d4bddfac910398a38` |
+| [v2.3.0](firmware/kx3-tab5-v2.3.0.bin) | `679a0497f7ce0f280ddcc99f708a066e77737fda76e2f030018033fcc943abcc` |
 
 ## SSTV on the KX3
 
@@ -66,17 +77,17 @@ The upstream receiver recognizes Robot 36, Martin M1/M2 and Scottie S1/S2. Use *
 
 ## Build from source in VS Code
 
-The source and the latest precompiled firmware are both **v2.4.0**. During FT8, FT4, JS8 and RTTY transmissions the Tab5 queues extra USB audio and defers background work to reduce interruptions. If the audio queue runs dry during a message, the Tab5 requests a return to receive.
+The source and the latest precompiled firmware are both **v2.4.0-r1**. During FT8, FT4, JS8 and RTTY transmissions the Tab5 queues extra USB audio and defers background work to reduce interruptions. If the audio queue runs dry during a message, the Tab5 requests a return to receive.
 
 1. Open the folder containing this README and the top-level `CMakeLists.txt` using **File → Open Folder**.
 2. Install the recommended **ESP-IDF** extension by Espressif. Run **ESP-IDF: Open ESP-IDF Installation Manager** to install **v5.5.5** with the **ESP32-P4** tools, then **ESP-IDF: Select Current ESP-IDF Version** to select it. The build also uses Git, including when working from a ZIP.
 3. Run **ESP-IDF: Build Your Project** from the Command Palette. The first build downloads the pinned dependencies and prepares the patched components in the build directory. You can build with the Tab5 disconnected.
 4. To install your build on an existing KX3 installation, run **ESP-IDF: Execute Custom Task**. For a blank Tab5, select its programming port and run **ESP-IDF: Flash Your Project**.
 
-The build writes the application to `build-v2.4.0/qmx_panadapter.bin`. The filename comes from the upstream project. To build in an ESP-IDF Terminal, run
+The build writes the application to `build-v2.4.0-r1/qmx_panadapter.bin`. The filename comes from the upstream project. To build in an ESP-IDF Terminal, run
 
 ```sh
-idf.py -B build-v2.4.0 build
+idf.py -B build-v2.4.0-r1 build
 ```
 
 ## Using the panadapter
@@ -85,12 +96,20 @@ The spectrum shows the current signal levels. The waterfall below it shows how t
 
 ![The Tab5 spectrum and waterfall on the 15-metre band](docs/images/tab5-spectrum.jpg)
 
+When you enable reporting, the Tab5 sends **RadHive KX3 Panadapter** as the software name to PSK Reporter, along with your configured callsign and grid. Reports omit the firmware version. For questions about the KX3 port or its spots, contact [RadHive support](mailto:hamgearusa@gmail.com).
+
 ## Following upstream
 
-Feature updates follow [upstream release tags](https://github.com/SteffenLav/qmx-panadapter/releases). The KX3 port maintains its radio control and USB audio integration. SSTV uses the upstream receiver, encoder, screens and picture storage.
+Feature updates follow [QRP-Atlas releases](https://github.com/SteffenLav/QRP-Atlas/releases). RadHive maintains KX3 radio control and USB audio integration. SSTV uses the upstream receiver, encoder, screens and picture storage.
 
 ## Credits and license
 
-This firmware adapts the [QMX Panadapter](https://github.com/SteffenLav/qmx-panadapter) by Steffen Lav (OZ1LAV) for the Elecraft KX3. See the [project license](LICENSE) and the license files included with the bundled components.
+Copyright © 2026 Steffen Lav (OZ1LAV)
+
+Copyright © 2026 RadHive (KX3 modifications)
+
+Modified for the Elecraft KX3 by RadHive, December 2026.
+
+The firmware is released under the [GNU General Public License v3.0 (GPL-3.0)](LICENSE). Bundled components retain their respective license notices.
 
 The browser uses Forge v1.3.1 to read LoTW certificates. [Forge license and copyright notice](main/net/www/FORGE-LICENSE.txt)
