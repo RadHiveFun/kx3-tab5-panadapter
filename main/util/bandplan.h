@@ -83,6 +83,10 @@ bool bandplan_tx_in_band(uint32_t rf_lo_hz, uint32_t rf_hi_hz,
  */
 bool bandplan_region_is_known(bandplan_region_t setting, const char *grid);
 
+/* The region's bands, by index, for a band chooser (SWR sweep). */
+int  bandplan_band_count(bandplan_region_t region);
+bool bandplan_band_at(bandplan_region_t region, int i, uint32_t *lo_hz, uint32_t *hi_hz);
+
 uint32_t bandplan_seg_color(bp_seg_type_t type);
 
 // Short human label ("CW" / "Digi" / "Phone") for a segment type.

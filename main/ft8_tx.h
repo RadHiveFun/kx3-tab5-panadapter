@@ -96,6 +96,10 @@ typedef struct {
 // app_main alongside ft8_screen_init(). Idempotent.
 void ft8_tx_init(void);
 
+// True when the most recent ft8_tx_run() sent its WHOLE message (a simulated
+// burst counts). False after a refusal, an abort or a key-down that failed.
+bool ft8_tx_last_complete(void);
+
 // Validate operator identity and encode the message *now*, so problems
 // surface in the confirmation UI before the user can even arm a TX - never
 // mid-burst. On success, fills *out_req (incl. pre-encoded tones[] and a
@@ -162,6 +166,15 @@ bool ft8_tx_arm(const ft8_tx_request_t *req, char *out_err, size_t out_err_len);
 // Cancel an ARMED (not yet started) request. No-op if nothing is armed,
 // or a burst is already ACTIVE (can't un-arm something already on-air).
 void ft8_tx_disarm(void);
+
+/* QDX Antenna Tune (Mark Hammond N8MH): one steady 1500 Hz tone through the
+ * QDX transmit path for up to 15 s. start() checks the QDX model bands and
+ * returns false with the reason in err; the band guard runs again at
+ * key-down. stop() ends it early; left_s() is the countdown. */
+bool ft8_tx_qdx_tune_start(char *err, size_t err_len);
+void ft8_tx_qdx_tune_stop(void);
+bool ft8_tx_qdx_tune_active(void);
+int  ft8_tx_qdx_tune_left_s(void);
 
 // Ask an ACTIVE burst to wind down early: stop sending tone symbols at the
 // next opportunity (checked once per ~160 ms symbol) and jump straight to
@@ -291,6 +304,15 @@ void ft8_tx_set_tone_hold(bool on);
 // path will ignore hold. (The tone picker's own "Find clear slot" button is the
 // one legitimate direct caller: that is the operator asking to scan.)
 int  ft8_tx_pick_tone_hz(void);
+
+// The tone for a JS8 heartbeat. JS8Call sends heartbeats between 500 and
+// 1000 Hz unless the operator allows them anywhere (mainwindow.cpp,
+// findFreeFreqOffset(500, 1000, 50)), so stations look for them there and the
+// rest of the passband stays free for contacts. TX hold still wins: a held
+// tone is the operator's own choice.
+#define FT8_TX_HB_MIN_HZ  500
+#define FT8_TX_HB_MAX_HZ 1000
+int  ft8_tx_pick_heartbeat_tone_hz(void);
 
 // Same scan as ft8_find_clear_tone_hz(), but centred on an arbitrary
 // audio frequency instead of the fixed 1500 Hz CQ default - used to hop a

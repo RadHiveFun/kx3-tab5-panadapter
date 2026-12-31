@@ -98,6 +98,8 @@ WEB_TX_CALLS = [
     (re.compile(r"\bft8_screen_view_request_override\s*\("),      "FT8 override request"),
     (re.compile(r"\bjs8_ftx_start\s*\("),                         "js8_ftx_start"),
     (re.compile(r'\bcat_request_mode\("TUNE"\)'),                  "SWR Tune (MD8) carrier"),
+    (re.compile(r"\btune_carrier_start\s*\("),                    "Tune DiGi carrier"),
+    (re.compile(r"\bswr_sweep_start\s*\("),                       "SWR sweep"),
     (re.compile(r"\bqmx_term_key_checked\s*\("),                  "QMX terminal keystroke"),
 ]
 
@@ -185,6 +187,14 @@ EXEMPT = {
         "Reachable only from inside a burst that passed the guard seconds "
         "earlier, on the same dial and tone. Refusing would leave the radio "
         "with a tripped SWR latch - worse than the 150 ms it keys for.",
+    ("main/cat/cat_transport_policy.c", "TX; key-down", "QDX key window"):
+        "Not a send: the string a QDX key-down is compared against. It lets "
+        "TX; through cat_tx() only while cat_qdx_key_down() (cat.c) holds the "
+        "window open, and that function calls tx_band_guard_allows() itself, "
+        "so the send it permits is counted and guarded there. Until "
+        "2026-11-25 this line passed as 'guarded' only because a COMMENT "
+        "above it named the guard - the window rule cannot tell prose from a "
+        "call.",
 }
 
 

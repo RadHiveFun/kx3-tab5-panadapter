@@ -13,6 +13,11 @@ not free them on vTaskDelete() (main/util/psram_task.h, #279). So:
 fetch_task (4 KB, every manual page) both ended with vTaskDelete(NULL). The
 rule had been written in the header since #279; a comment did not stop it.
 
+2026-12-28: a third leak of the same kind. SETTINGS_ON_HEAP(s) frees its 4.4 KB
+when s goes out of scope, and a task that parks or deletes itself inside that
+scope never gets there. wspr_tx_sched_task lost it on every WSPR visit. Such a
+task must call settings_buf_free(&s) first.
+
 Exit 0 = clean, 1 = a violation (printed with file and function).
 """
 import re
@@ -53,6 +58,23 @@ def func_body(src: str, name: str):
     return src[m.end():i]
 
 
+ENDS = re.compile(r"\bpsram_task_park\s*\(|\btask_park_and_reap\s*\(|\bvTaskDelete\s*\(\s*NULL")
+
+
+def settings_held_at_end(src: str):
+    """(name, line) for each SETTINGS_ON_HEAP still held where a task ends."""
+    for m in re.finditer(r"\bSETTINGS_ON_HEAP\s*\(\s*(\w+)\s*\)", src):
+        i, depth = m.end(), 0
+        while i < len(src) and depth >= 0:
+            depth += {"{": 1, "}": -1}.get(src[i], 0)
+            i += 1
+        scope = src[m.end():i]
+        for e in ENDS.finditer(scope):
+            if not re.search(r"settings_buf_free\s*\(\s*&" + m.group(1) + r"\s*\)",
+                             scope[max(0, e.start() - 200):e.start()]):
+                yield m.group(1), src.count("\n", 0, m.end() + e.start()) + 1
+
+
 def main() -> int:
     files = {p: strip_comments(p.read_text(encoding="utf-8", errors="replace"))
              for p in ROOT.rglob("*.c") if p.name != "psram_task.c"}
@@ -76,6 +98,10 @@ def main() -> int:
                            f"use psram_task_park() and create it with psram_task_create_reapable()")
             if reapable and "psram_task_park" not in body:
                 bad.append(f"{rel}: {func}() is created reapable but never calls psram_task_park()")
+    for p, src in files.items():
+        for name, line in settings_held_at_end(src):
+            bad.append(f"{p.relative_to(ROOT.parent).as_posix()}:{line}: the task ends while "
+                       f"SETTINGS_ON_HEAP({name}) is held - call settings_buf_free(&{name}) first")
     for b in bad:
         print("check_psram_tasks: " + b)
     print(f"check_psram_tasks: {checked} PSRAM task(s) checked, {len(bad)} violation(s)")

@@ -14,13 +14,53 @@
 // and finishes the move. They are never in neither file.
 
 #include "adif_rotate.h"
+#include "../kx3_identity.h"
 
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
 
-const char ROT_ARC_HEADER[] =
-    "<ADIF_VER:5>3.1.4 <PROGRAMID:13>QMX-Panadapter <EOH>\n";
+_Static_assert(sizeof(KX3_PROGRAM_NAME) - 1 == 22, "Check ADIF PROGRAMID length");
+#define HEADER_END "<EOH>\n"
+const char ROT_ARC_HEADER[] = KX3_ADIF_PREFIX HEADER_END;
+
+// Read-only compatibility. Earlier releases declared 13 bytes for the 14-byte name.
+// Preserve the exact old bytes when locating records in an interrupted move.
+static const char *const archive_headers[] = {
+    ROT_ARC_HEADER,
+    "<ADIF_VER:5>3.1.4 <PROGRAMID:9>QRP-Atlas " HEADER_END,
+    "<ADIF_VER:5>3.1.4 <PROGRAMID:13>QMX-Panadapter " HEADER_END,
+    "<ADIF_VER:5>3.1.4 <PROGRAMID:14>QMX-Panadapter " HEADER_END,
+};
+
+void rot_export_header(char *line, size_t cap)
+{
+    // Change only the exported copy. Preserve rotation counters and any
+    // extra fields verbatim, and leave unfamiliar headers alone.
+    const size_t cur = sizeof(KX3_ADIF_PREFIX) - 1;
+    for (size_t i = 1; i < sizeof archive_headers / sizeof *archive_headers; i++) {
+        size_t old = strlen(archive_headers[i]) - (sizeof(HEADER_END) - 1);
+        if (strncmp(line, archive_headers[i], old) != 0) continue;
+        size_t tail = strlen(line + old) + 1;
+        if (cur + tail <= cap) {
+            memmove(line + cur, line + old, tail);
+            memcpy(line, KX3_ADIF_PREFIX, cur);
+        }
+        return;
+    }
+}
+
+// A short file can be a complete older header. Only an exact prefix of a
+// known header is safe to treat as a torn write. Never delete a foreign file.
+static long archive_header_length(const char *buf, size_t n)
+{
+    for (size_t i = 0; i < sizeof archive_headers / sizeof *archive_headers; i++) {
+        size_t len = strlen(archive_headers[i]);
+        if (!memcmp(buf, archive_headers[i], n < len ? n : len))
+            return n < len ? 0 : (long)len;
+    }
+    return -1;
+}
 
 #define TAG_ARCHIVED  "<APP_QMXPAN_ARCHIVED:"
 #define TAG_ARC_BYTES "<APP_QMXPAN_ARCHIVE_BYTES:"
@@ -54,15 +94,14 @@ void rot_hdr_parse(const char *line, size_t len, rot_hdr_t *h)
 
 int rot_hdr_format(char *out, size_t sz, const rot_hdr_t *h)
 {
-    // A log that never rotated keeps the header every earlier release wrote.
+    // A log that has never rotated needs no archive counters.
     if (h->archived == 0 && h->arc_bytes == 0)
         return snprintf(out, sz, "%s", ROT_ARC_HEADER);
     char a[12], b[12];
     int al = snprintf(a, sizeof a, "%lu", (unsigned long)h->archived);
     int bl = snprintf(b, sizeof b, "%lu", (unsigned long)h->arc_bytes);
     return snprintf(out, sz,
-        "<ADIF_VER:5>3.1.4 <PROGRAMID:13>QMX-Panadapter "
-        TAG_ARCHIVED "%d>%s " TAG_ARC_BYTES "%d>%s <EOH>\n", al, a, bl, b);
+        KX3_ADIF_PREFIX TAG_ARCHIVED "%d>%s " TAG_ARC_BYTES "%d>%s <EOH>\n", al, a, bl, b);
 }
 
 // ---- helpers ---------------------------------------------------------------
@@ -106,13 +145,13 @@ done:
     return ok;
 }
 
-// Do archive bytes [arc_off, arc_off+n) equal device bytes [dev_off, dev_off+n)?
+// Compare the card archive or the closed replacement with the original log.
 // -1 on a read error.
-static int same_bytes(const rot_io_t *io, long arc_off, long dev_off, long n)
+static int same_bytes(const rot_io_t *io, int which, long off, long dev_off, long n)
 {
-    void *a = io->open(io->ctx, ROT_ARC, "rb");
+    void *a = io->open(io->ctx, which, "rb");
     void *d = a ? io->open(io->ctx, ROT_DEV, "rb") : NULL;
-    int res = (a && d && io->seek(io->ctx, a, arc_off) && io->seek(io->ctx, d, dev_off)) ? 1 : -1;
+    int res = (a && d && io->seek(io->ctx, a, off) && io->seek(io->ctx, d, dev_off)) ? 1 : -1;
     long half = (long)io->buf_sz / 2;
     char *ba = io->buf, *bd = io->buf + half;
     while (res == 1 && n > 0) {
@@ -124,21 +163,20 @@ static int same_bytes(const rot_io_t *io, long arc_off, long dev_off, long n)
         if (memcmp(ba, bd, (size_t)want) != 0) { res = 0; break; }
         n -= want;
     }
-    if (d) io->close(io->ctx, d);
-    if (a) io->close(io->ctx, a);
+    if (d && !io->close(io->ctx, d)) res = -1;
+    if (a && !io->close(io->ctx, a)) res = -1;
     return res;
 }
 
 // Copy n bytes from an open read handle to an open write handle.
 static bool copy_n(const rot_io_t *io, void *in, void *out, long n)
 {
-    while (n != 0) {
-        long want = (n < 0 || n > (long)io->buf_sz) ? (long)io->buf_sz : n;
+    while (n > 0) {
+        long want = n > (long)io->buf_sz ? (long)io->buf_sz : n;
         long g = io->read(io->ctx, in, io->buf, want);
-        if (g < 0) return false;
-        if (g == 0) return n < 0;            // EOF: fine only for "to the end"
+        if (g <= 0) return false;
         if (io->write(io->ctx, out, io->buf, g) != g) return false;
-        if (n > 0) n -= g;
+        n -= g;
     }
     return true;
 }
@@ -151,22 +189,42 @@ static bool commit_rewrite(const rot_io_t *io, rot_result_t *r, long dev_sz, lon
 {
     char hdr[160];
     int nh = rot_hdr_format(hdr, sizeof hdr, h2);
-    if (!io->reserve(io->ctx, dev_sz - hdr_len - skip + nh)) {
+    const long keep = dev_sz - hdr_len - skip;
+    if (nh <= 0 || (size_t)nh >= sizeof hdr || keep < 0) {
+        say(io, r, ROT_IO, true, "invalid replacement size");
+        return false;
+    }
+    // One pass of GC can hit its block limit after reclaiming only part
+    // of the space. Allow one more pass before the diagnostic-log fallback.
+    if (!io->reserve(io->ctx, keep + nh) && !io->reserve(io->ctx, keep + nh)) {
         say(io, r, ROT_FULL, true, "storage cannot take the rewritten log - nothing removed from it, retried next boot");
         return false;
     }
     void *in = io->open(io->ctx, ROT_DEV, "rb");
     void *out = in ? io->open(io->ctx, ROT_TMP, "wb") : NULL;
     bool ok = in && out && io->seek(io->ctx, in, hdr_len + skip) &&
-              io->write(io->ctx, out, hdr, nh) == nh && copy_n(io, in, out, -1);
+              io->write(io->ctx, out, hdr, nh) == nh && copy_n(io, in, out, keep);
     if (out && !io->close(io->ctx, out)) ok = false;
-    if (in) io->close(io->ctx, in);
+    if (in && !io->close(io->ctx, in)) ok = false;
+    // A successful flush or matching size alone cannot detect a silent
+    // flash error. Check the counters and every retained byte before swap.
+    if (ok) {
+        void *tmp = io->open(io->ctx, ROT_TMP, "rb");
+        ok = tmp && io->size(io->ctx, ROT_TMP) == nh + keep &&
+             io->read(io->ctx, tmp, io->buf, nh) == nh && !memcmp(io->buf, hdr, nh);
+        if (tmp && !io->close(io->ctx, tmp)) ok = false;
+        if (ok && keep) ok = same_bytes(io, ROT_TMP, nh, hdr_len + skip, keep) == 1;
+    }
     if (!ok) {
         io->remove(io->ctx, ROT_TMP);
         say(io, r, ROT_IO, true, "device log rewrite failed - log unchanged, retried next boot");
         return false;
     }
-    io->remove(io->ctx, ROT_DEV);
+    if (!io->remove(io->ctx, ROT_DEV)) {
+        // Leave the verified temp in place. Boot resolves an ambiguous unlink.
+        say(io, r, ROT_IO, true, "cannot remove original log - verified copy retained");
+        return false;
+    }
     if (!io->rename_tmp(io->ctx)) {
         say(io, r, ROT_IO, true, "rename qso.tmp -> qso.adi failed - boot recovers it");
         return false;
@@ -183,6 +241,10 @@ void rot_run(const rot_io_t *io, uint32_t max_rotate, rot_result_t *r)
     r->arc_size = io->size(io->ctx, ROT_ARC);
 
     long dev_sz = io->size(io->ctx, ROT_DEV);
+    if (dev_sz < -1 || r->arc_size < -1) {
+        say(io, r, ROT_IO, true, "cannot inspect log or archive - no changes made");
+        return;
+    }
     if (dev_sz <= 0) { say(io, r, ROT_NOTHING, false, "no device log"); return; }
 
     // 1. The device log's header line.
@@ -243,19 +305,20 @@ void rot_run(const rot_io_t *io, uint32_t max_rotate, rot_result_t *r)
     if (h.arc_bytes == 0) {
         if (h.archived != 0) { say(io, r, ROT_MISMATCH, true, "log header names archived records but no archive size"); return; }
         if (arc < 0) base = -1;
-        else if (arc < hl) {
-            // The archive's creation was cut before its header landed.
-            if (!io->remove(io->ctx, ROT_ARC)) { say(io, r, ROT_IO, true, "cannot remove a torn archive header"); return; }
-            arc = -1; base = -1;
-        } else {
+        else {
+            long want = arc < hl ? arc : hl;
             void *f = io->open(io->ctx, ROT_ARC, "rb");
-            long g = f ? io->read(io->ctx, f, io->buf, hl) : -1;
+            long g = f ? io->read(io->ctx, f, io->buf, want) : -1;
             if (f) io->close(io->ctx, f);
-            if (g != hl) { say(io, r, ROT_IO, true, "cannot read the archive header"); return; }
-            if (memcmp(io->buf, ROT_ARC_HEADER, (size_t)hl) != 0) {
+            if (g != want) { say(io, r, ROT_IO, true, "cannot read the archive header"); return; }
+            base = archive_header_length(io->buf, (size_t)g);
+            if (base < 0) {
                 say(io, r, ROT_MISMATCH, true, "the card's archive is not one this firmware wrote"); return;
             }
-            base = hl;
+            if (base == 0) {
+                if (!io->remove(io->ctx, ROT_ARC)) { say(io, r, ROT_IO, true, "cannot remove a torn archive header"); return; }
+                arc = -1; base = -1;
+            }
         }
     } else {
         if (arc < 0) {
@@ -275,7 +338,7 @@ void rot_run(const rot_io_t *io, uint32_t max_rotate, rot_result_t *r)
     long excess = (base >= 0) ? arc - base : 0;
     uint32_t K = 0; long kbytes = 0;
     if (excess > 0) {
-        int same = (excess <= dev_sz - hdr_len) ? same_bytes(io, base, hdr_len, excess) : 0;
+        int same = (excess <= dev_sz - hdr_len) ? same_bytes(io, ROT_ARC, base, hdr_len, excess) : 0;
         if (same < 0) { say(io, r, ROT_IO, true, "cannot compare the archive with the log"); return; }
         if (same == 0) {
             snprintf(msg, sizeof msg, "archive has %ld B past what this log moved, and they are not this log's records - wrong card?", excess);
@@ -334,7 +397,7 @@ void rot_run(const rot_io_t *io, uint32_t max_rotate, rot_result_t *r)
         bool ok = in && out && io->seek(io->ctx, in, hdr_len + keep_kbytes) &&
                   copy_n(io, in, out, rbytes - keep_kbytes);
         if (out && !io->close(io->ctx, out)) ok = false;
-        if (in) io->close(io->ctx, in);
+        if (in && !io->close(io->ctx, in)) ok = false;
         long now = io->size(io->ctx, ROT_ARC);
         r->arc_size = now;
         if (!ok || now != base + rbytes) {
@@ -342,6 +405,13 @@ void rot_run(const rot_io_t *io, uint32_t max_rotate, rot_result_t *r)
                      now - arc, rbytes - keep_kbytes);
             say(io, r, ROT_IO, true, msg); return;
         }
+    }
+
+    // Check the bytes after fsync, including any prefix from an earlier
+    // attempt. Never discard a device record based on card length alone.
+    if (same_bytes(io, ROT_ARC, base, hdr_len, rbytes) != 1) {
+        say(io, r, ROT_IO, true, "archive verification failed - device log retained");
+        return;
     }
 
     // 7. Rewrite the device log without the moved records. The commit point.

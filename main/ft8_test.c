@@ -66,6 +66,7 @@
 #include "ft8/js8_text.h"
 #include "ft8/js8_reasm.h"
 #include "js8_chat.h"
+#include "js8_ftx.h"
 #include "js8_target.h"
 #include "js8_alt.h"        /* T132 - the duty-cycled alternate submode */
 #include "ft8/js8_message.h"
@@ -2030,12 +2031,12 @@ static void wait_for_cat_ready(void)
         }
         int64_t now = esp_timer_get_time();
         if ((now - last_update) / 1000 >= CAT_STATUS_UPDATE_MS) {
-            ft8_status_set("Waiting for QMX - check USB/power");
+            ft8_status_set("Waiting for the radio - check USB/power");
             last_update = now;
         }
         vTaskDelay(pdMS_TO_TICKS(200));
     }
-    ESP_LOGI(TAG, "CAT ready (QMX handshake complete)");
+    ESP_LOGI(TAG, "CAT ready (%s)", cat_radio_name());
 }
 
 // Block until the next 15 s slot boundary strictly after after_sec.
@@ -4329,6 +4330,17 @@ static void decode_slot(worker_ctx_t *wctx, monitor_t *mon,
         static int  s_stuck_slots = 0;
         static int  s_stuck_fires = 0;    // consecutive fires with no decode between
         static bool s_stuck_told  = false;
+        /* The count belongs to one radio. bench1 2026-12-26: 10 min on a QMX,
+         * then a QDX was attached, and 10 min later the notice said the QDX had
+         * been without decodes for over 20. */
+        static uint32_t s_stuck_gen = 0;
+        const uint32_t gen = cat_link_gen();
+        if (gen != s_stuck_gen) {
+            s_stuck_gen   = gen;
+            s_stuck_slots = s_stuck_fires = 0;
+            s_stuck_told  = false;
+            s_stuck_note[0] = '\0';
+        }
         const char *proto = ft8_op_mode_name();
         int stuck_thresh = FT8_STUCK_RESET_MS / ft8_op_mode_slot_ms();  // 8 FT8 / 16 FT4
         bool tx_or_qso = (ft8_tx_get_status(NULL, 0, NULL) != FT8_TX_IDLE) ||
@@ -4408,10 +4420,17 @@ static void decode_slot(worker_ctx_t *wctx, monitor_t *mon,
                     char msg[256];
                     snprintf(msg, sizeof(msg),
                              "No %s decodes for over %d min. Most likely the band is "
-                             "quiet - that is normal, leave it receiving. If you "
-                             "flashed or restarted the Tab5 since the QMX was last "
-                             "powered on, power-cycle the QMX.",
+                             "quiet - that is normal, leave it receiving.",
                              proto, mins);
+                    /* Only for a radio that was attached through the last Tab5
+                     * restart. One attached after it cannot be wedged by it. */
+                    if (gen == 0) {
+                        const size_t n = strlen(msg);
+                        snprintf(msg + n, sizeof(msg) - n,
+                                 " If you flashed or restarted the Tab5 since the %s "
+                                 "was last powered on, power-cycle the %s.",
+                                 cat_radio_name(), cat_radio_name());
+                    }
                     ESP_LOGW(TAG, "%s", msg);
                     ui_toast_ms(msg, 30000);
                     snprintf(s_stuck_note, sizeof(s_stuck_note), "%s", msg);
@@ -4739,6 +4758,47 @@ static void ft8_decode_task(void *arg)
 // Capture task
 // ---------------------------------------------------------------------------
 
+/* ⭐ WHAT WE SENT GOES IN THE CONVERSATION LIST TOO (operator, 2026-12-28, after
+ * a heartbeat: "there is no where to see it on Tab5"). The list only ever took
+ * decodes, so nothing on the page showed what had gone out once the status
+ * line cleared.
+ *
+ * Built BEFORE the burst and filed AFTER it, only when the whole frame went
+ * out. Before, because the free-text run's state belongs to the LVGL tick,
+ * which moves it on as soon as TX goes idle.
+ *
+ * A free-text message is one entry that grows frame by frame, keyed on the
+ * slot of its first frame like a received run. ft8_task only - no lock. */
+static EXT_RAM_BSS_ATTR js8_chat_msg_t s_js8_own;
+
+static bool js8_own_tx_prepare(const ft8_tx_request_t *req, int64_t slot_sec)
+{
+    if (!ftx_protocol_is_js8(req->protocol) || !js8_chat_init()) return false;
+
+    const int64_t run_first = s_js8_own.first_utc;
+    memset(&s_js8_own, 0, sizeof(s_js8_own));
+    s_js8_own.mine      = true;
+    s_js8_own.first_utc = slot_sec;
+    s_js8_own.last_utc  = slot_sec;
+    s_js8_own.freq_hz   = req->audio_freq_hz;
+    s_js8_own.frames    = 1;
+    s_js8_own.snr_db    = JS8_CHAT_NO_SNR;
+    s_js8_own.proto     = (uint8_t)req->protocol;
+    s_js8_own.dial_hz   = cat_get_frequency();
+    snprintf(s_js8_own.band, sizeof(s_js8_own.band), "%s",
+             s_js8_own.dial_hz ? adif_log_band_for_freq(s_js8_own.dial_hz) : "");
+
+    bool first = true;
+    if (js8_ftx_text_so_far(s_js8_own.text, sizeof(s_js8_own.text), &first)) {
+        s_js8_own.kind = JS8_CHAT_FREETEXT;
+        if (!first) s_js8_own.first_utc = run_first;
+    } else {
+        s_js8_own.kind = JS8_CHAT_DIRECTED;
+        snprintf(s_js8_own.text, sizeof(s_js8_own.text), "%s", req->display_text);
+    }
+    return true;
+}
+
 static void ft8_task(void *arg)
 {
     (void)arg;
@@ -4759,8 +4819,8 @@ static void ft8_task(void *arg)
     ESP_LOGI(TAG, "OSD order 0 enabled (max ndis %d)", FT8_OSD_MAX_NDIS);
 #endif
 
-    ft8_status_set("Waiting for QMX...");
-    ESP_LOGI(TAG, "waiting for CAT (QMX USB + Q9 1; handshake)...");
+    ft8_status_set("Waiting for the radio...");
+    ESP_LOGI(TAG, "waiting for radio CAT link...");
     wait_for_cat_ready();
 
     // Query the QMX's RTC first so we have a working time source even with
@@ -4769,9 +4829,12 @@ static void ft8_task(void *arg)
     // synced, since the QMX's onboard RTC is no more accurate than that and
     // (on a plain, non-GPS QMX) drifts freely. Report whichever source is
     // truly authoritative, not just "the CAT query worked".
-    ft8_status_set("Getting time from QMX...");
+    /* A QDX has no clock (TM; is refused), so it is not asked - straight to
+     * SNTP, and the status line never says "from QMX" on a QDX (2026-11-28). */
     bool applied_from_qmx = false;
-    if (set_time_from_qmx_rtc(&applied_from_qmx)) {
+    const bool has_qmx_rtc = !KX3_PORT_RECEIVE_ONLY && !cat_is_qdx();
+    if (has_qmx_rtc) ft8_status_set("Getting time from QMX...");
+    if (has_qmx_rtc && set_time_from_qmx_rtc(&applied_from_qmx)) {
         if (applied_from_qmx) {
             ft8_status_set("Time from QMX GPS/RTC");
             ESP_LOGI(TAG, "time set from QMX RTC/GPS");
@@ -4781,12 +4844,13 @@ static void ft8_task(void *arg)
         }
     } else {
         // QMX RTC unavailable (TM; not supported or no response) - fall back to SNTP.
-        ft8_status_set("Waiting for SNTP sync...");
-        ESP_LOGW(TAG, "QMX RTC query failed - waiting for SNTP (up to %d ms)",
+        ft8_status_set("Checking Tab5 clock...");
+        ESP_LOGI(TAG, "Waiting for valid system time (up to %d ms)",
                  SNTP_WAIT_TIMEOUT_MS);
         if (!wait_for_sntp(SNTP_WAIT_TIMEOUT_MS)) {
-            ESP_LOGE(TAG, "No time source (no QMX GPS/RTC, no SNTP) - check WiFi/QMX");
-            ft8_status_set("No time source - check WiFi/QMX");
+            ESP_LOGE(TAG, "No valid clock for slot timing");
+            ft8_status_set(!has_qmx_rtc ? "No time source - check WiFi"
+                                        : "No time source - check WiFi/QMX");
             /* Every other exit clears this; this one did not, so a boot with no
              * time source left the flag true for ever with no task behind it -
              * FT8 dead for the session AND the respawn watchdog refusing to
@@ -5135,10 +5199,12 @@ static void ft8_task(void *arg)
             }
             ft8_status_set("TX: %s", txreq.display_text);
             note_tx_slot(slot_sec, (int)(boundary_ms / period_ms));
+            const bool js8_own = js8_own_tx_prepare(&txreq, slot_sec);
             ft8_tx_run(&txreq);   // blocks ~12.7 s; always restores RX before returning
             // Arming the next KX3 frame resets its abort time to zero. Keep
             // this slot's result before the QSO handler can re-arm.
             const int ab_ms = ft8_tx_last_abort_ms();
+            if (js8_own && ft8_tx_last_complete()) js8_chat_add(&s_js8_own);
             ft8_qso_on_tx_complete();  // re-arm the current outgoing message
             ft8_screen_view_request_refresh();
             slot_used_by_tx = true;

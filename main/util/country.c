@@ -5,6 +5,11 @@
 #include "maidenhead.h"
 
 #include <string.h>
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"          /* EXT_RAM_BSS_ATTR */
+#else
+#define EXT_RAM_BSS_ATTR       /* host tools build this file too */
+#endif
 
 /* THE MORE SPECIFIC TABLE WINS (issue #36, Dan AD8LV). This used to ask dxcc.c
  * first and geo_coords.c only when dxcc.c had no row. dxcc.c has coarse rows
@@ -62,7 +67,7 @@ static const char *russia_by_area(const char *call)
  * and award tasks, read by the UI: a torn entry can only give one redraw the
  * wrong one of three names. */
 #define US_MOVED 48
-static struct { char call[14]; uint16_t dxcc; } s_moved[US_MOVED];
+static EXT_RAM_BSS_ATTR struct { char call[14]; uint16_t dxcc; } s_moved[US_MOVED];
 static int s_moved_next;
 
 static bool us_family(uint16_t d) { return d == 291 || d == 6 || d == 110; }

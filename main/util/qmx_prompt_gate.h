@@ -47,13 +47,21 @@ extern "C" {
 #endif
 
 // How long after start-up finishes the gate waits for WiFi before giving up on
-// it and showing the prompt anyway. See the header above for the measurement.
-#define QMX_PROMPT_WIFI_GRACE_MS 30000u
+// it and showing the prompt anyway. Was 30 s until 2026-12-26: the operator saw
+// the prompt before the IP address ("only 100% safe after the WiFi and IP
+// address has been shown"), and a slow association can pass 30 s. It remains
+// for the unit that never associates.
+#define QMX_PROMPT_WIFI_GRACE_MS 90000u
+
+// How long after the IP address arrives before the prompt may appear.
+#define QMX_PROMPT_IP_SETTLE_MS 5000u
 
 typedef struct {
     bool     latched;    // safe once, safe for the rest of the session
     bool     boot_seen;  // boot_ms below is meaningful
     uint32_t boot_ms;    // when start-up finished
+    bool     ip_seen;    // ip_ms below is meaningful
+    uint32_t ip_ms;      // when the current connection was first seen
 } qmx_prompt_gate_t;
 
 // One tick of the gate. `now_ms` is any monotonic millisecond count; the

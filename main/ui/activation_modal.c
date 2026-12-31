@@ -390,7 +390,7 @@ const char *activation_spot_values(char call[16], char ref[16], char mode[16], u
     if (!*hz) return "No radio frequency to spot";
     // RTTY, PSK31 and Olivia: spot the signal, the number Freq shows, not the dial.
     if (ui_mode_get() == UI_MODE_RTTY) *hz += rtty_screen_view_mark_offset_hz();
-    snprintf(mode, 16, "%s", self_spot_mode(spot_page_mode(), cat_get_mode_str()));
+    snprintf(mode, 16, "%s", self_spot_mode(spot_page_mode(), ui_demod_mode_str()));
     return NULL;
 }
 

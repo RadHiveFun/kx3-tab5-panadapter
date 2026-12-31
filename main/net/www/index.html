@@ -903,6 +903,7 @@
   /* A JS8 conversation line that names me, and the row it sits on - js8Poll(). */
   .js8-me     { background: var(--accent); color: #000; border-radius: 3px; }
   .js8-row-me { background: rgba(255, 185, 90, 0.13); }
+  .js8-row-tx { color: #7fd4ff; }   /* a message we sent */
   /* Count, not a binary active-colour: Dirk DK7CVD wanted the Options button to
      show something was on, Roy KI0ER pointed out a plain on/off colour would
      ALWAYS read "on" for an operator who runs filters permanently, telling him
@@ -1044,6 +1045,17 @@
     min-width: min(20rem, 92vw);
   }
   #tune-panel[hidden] { display: none; }
+  /* SWR sweep (F47), the same graph as the Tab5's window. */
+  #sweep-panel {
+    position: fixed; z-index: 950; left: 50%; top: 50%; transform: translate(-50%,-50%);
+    width: min(900px, 96vw); background: #1c2128; border: 2px solid #555; border-radius: 10px;
+    padding: 12px 14px; color: #fff;
+  }
+  #sweep-panel[hidden] { display: none; }
+  #sweep-panel canvas { display: block; width: 100%; cursor: crosshair; }
+  #sweep-panel .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 10px; }
+  #sweep-panel button, #sweep-panel select { font-size: 1rem; padding: 8px 18px; }
+  #sweep-sum { color: #c0c0c0; min-height: 1.3em; margin: 4px 0; }
   #tune-panel-head {
     color: #ff6060; font-weight: 700; letter-spacing: .06em;
     font-size: .95rem; margin-bottom: .55rem;
@@ -1270,6 +1282,19 @@
   @media (orientation: portrait) {
     html, body { overflow-y: auto; overflow-x: hidden; }
   }
+  /* QDX (Mark N8MH M8c, b527e996; missing here until his build-14 list,
+     2026-11-28): controls that drive the QMX's own menus or QMX-only CAT
+     commands. The 1 Hz status poll sets body.radio-qdx from /api/status
+     "radio". Greyed, not hidden, as on the Tab5 (operator, 2026-12-26); the
+     titles come from qdxSync(). The RIT pills are live readouts in a full top
+     bar, so those stay hidden. !important: some are shown and hidden by inline
+     style. */
+  body.radio-qdx #pause-btn, body.radio-qdx #term-btn, body.radio-qdx #sweep-btn,
+  body.radio-qdx #pwr-row, body.radio-qdx #gpio-pc-btn, body.radio-qdx #sstv-pick,
+  body.radio-qdx #sstv-go { opacity: .4; cursor: default; }
+  body.radio-qdx #pwr-slider { pointer-events: none; }
+  .set-off { opacity: .4; }
+  body.radio-qdx #pill-rit, body.radio-qdx #pill-ritpark { display: none !important; }
 
 /* ⭐ THE MODE BOARD (operator, 2026-12-18): the Tab5's tile wall, same 12 tiles,
    groups, colours and pictures. Opened by the MODE heading (not in JS8, where
@@ -1285,7 +1310,25 @@
 #mode-board { position: fixed; inset: 0; z-index: 9000; background: #05090d; overflow: auto; }
 #mode-board[hidden] { display: none; }
 #mode-board .mb-wrap { max-width: 1280px; margin: 0 auto; padding: 24px; }
-#mode-board .mb-h { font-size: 40px; font-weight: 700; color: #fff; margin: 4px 0 20px; }
+/* The Tab5's own typeface (Montserrat Medium, SIL OFL 1.1), ASCII only, for the
+   name, the status line and the splash. Made with: python -m fontTools.subset
+   managed_components/lvgl__lvgl/scripts/built_in_font/Montserrat-Medium.ttf
+   --unicodes=U+0020-007E --layout-features=kern --no-hinting --flavor=woff */
+@font-face { font-family: "MB Montserrat"; font-weight: 500; src: url(data:font/woff;base64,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) format("woff"); }
+#mode-board .mb-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 24px; margin: 4px 8px 28px; font-family: "MB Montserrat", sans-serif; font-weight: 500; }
+#mode-board .mb-brand { display: flex; align-items: flex-start; padding: 0; border: 0; background: none; color: #fff; font: inherit; font-size: 48px; line-height: 1.1; font-kerning: none; cursor: pointer; white-space: nowrap; }
+#mode-board .mb-brand span { font-size: 20px; margin: 4px 0 0 4px; }
+#mode-board .mb-status { display: flex; align-items: center; gap: 14px; color: #8fa3b8; font-size: 28px; line-height: 1.15; }
+#mode-board .mb-status[hidden] { display: none; }
+#mode-board .mb-status i { flex: none; box-sizing: border-box; width: 32px; height: 32px; border: 3px solid #8fa3b8; border-radius: 50%; background: #8fa3b8; }
+#mode-board .mb-status.starting i { background: none; }
+#mode-board .mb-status.act span { animation: mb-breathe .9s ease-in-out infinite alternate; }
+@keyframes mb-breathe { from { opacity: .4; } to { opacity: 1; } }
+/* The start-up splash, same 1280x720 layout as splash_show() in main/ui/ui.c:
+   never larger than on the Tab5, scaled down as a whole on a small window. */
+#mb-splash { position: fixed; inset: 0; z-index: 1; display: flex; align-items: center; justify-content: center; background: #05090d; cursor: pointer; }
+#mb-splash[hidden] { display: none; }
+#mb-splash svg { width: 100%; height: 100%; max-width: 1280px; max-height: 720px; fill: #5a96dc; font-family: "MB Montserrat", sans-serif; font-weight: 500; font-kerning: none; user-select: none; }
 #mode-board .mb-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 16px; }
 #mode-board .mb-tile { position: relative; display: block; text-align: left; background: #0b121a; border: 2px solid var(--g); border-radius: 20px; padding: 14px 18px 12px; min-height: 150px; cursor: pointer; font: inherit; }
 #mode-board .mb-tile:hover { background: #111b27; }
@@ -1294,10 +1337,11 @@
 #mode-board .mb-name { font-size: 28px; font-weight: 700; color: var(--n); }
 #mode-board .mb-art { display: block; width: 50%; margin: 12px 0 8px; }
 #mode-board .mb-sub { color: #9aa7b4; font-size: 15px; }
-#mode-board .mb-dot { position: absolute; right: 18px; top: 50%; width: 20px; height: 20px; margin-top: -10px; border-radius: 50%; background: #f0b429; }
+#mode-board .mb-dot { position: absolute; right: 18px; top: 50%; width: 32px; height: 32px; margin-top: -16px; border-radius: 50%; background: #f0b429; }
 #mode-board .mb-dot[hidden] { display: none; }
 #mode-board .mb-legend { display: flex; flex-wrap: wrap; gap: 8px 32px; margin: 22px 0 8px; color: #c8d2dc; font-size: 20px; }
 #mode-board .mb-lg i { display: inline-block; width: 32px; height: 32px; border-radius: 50%; vertical-align: middle; margin-right: 10px; }
+#mode-board .mb-last { margin-left: auto; }   /* right-hand end, as on the Tab5 */
 </style>
 </head>
 <body>
@@ -1308,9 +1352,7 @@
 <div id="no-persist-banner" style="display:none; position:fixed; left:0; right:0; top:0; z-index:9999;
      background:#962020; color:#fff; padding:8px 14px; font-size:14px; text-align:center;">
   <b>Settings cannot be saved on this unit.</b>
-  Nothing you enter here is kept. Re-flash with the QMX-Panadapter flasher and
-  choose <b>E</b> (clean) at the prompt - that rewrites the partition table.
-  Installing with the M5Launcher is the usual cause.
+  Nothing you enter here is kept. Back up your station data and check the firmware partition layout before USB recovery.
 </div>
 <!-- T207: a refused command said nothing here (Randy N4OPI, 2026-11-19, on
      the T206 TX interlock: "No TX from foreign network. However, no message
@@ -1451,7 +1493,7 @@
     </div>
   </div>
 
-  <div id="mode-board" hidden role="dialog" aria-label="Choose a mode"><div class="mb-wrap"><div class="mb-h">Choose a mode</div><div class="mb-grid"><button type="button" class="mb-tile" data-screen="panadapter" style="--g:#5aa9ff;--n:#FFFFFF"><span class="mb-dot" hidden></span><span class="mb-row"><svg class="mb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 13a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v6a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1l0 -6" /> <path d="M15 9a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v10a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1l0 -10" /> <path d="M9 5a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v14a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1l0 -14" /> <path d="M4 20h14" /></svg><span class="mb-name">PANADAPTER</span></span><svg style="color:#5aa9ff" class="mb-art" viewBox="0 0 148 44" fill="currentColor"><rect x="0" y="17" width="3" height="3" rx="1" opacity="0.5"/><rect x="5" y="14" width="3" height="6" rx="1" opacity="0.5"/><rect x="10" y="15" width="3" height="5" rx="1" opacity="0.5"/><rect x="15" y="16" width="3" height="4" rx="1" opacity="0.5"/><rect x="20" y="17" width="3" height="3" rx="1" opacity="0.5"/><rect x="25" y="14" width="3" height="6" rx="1" opacity="0.5"/><rect x="30" y="15" width="3" height="5" rx="1" opacity="0.5"/><rect x="35" y="16" width="3" height="4" rx="1" opacity="0.5"/><rect x="40" y="17" width="3" height="3" rx="1" opacity="0.5"/><rect x="45" y="14" width="3" height="6" rx="1" opacity="0.5"/><rect x="50" y="15" width="3" height="5" rx="1" opacity="0.5"/><rect x="55" y="16" width="3" height="4" rx="1" opacity="0.5"/><rect x="60" y="17" width="3" height="3" rx="1" opacity="0.5"/><rect x="65" y="14" width="3" height="6" rx="1" opacity="0.5"/><rect x="70" y="15" width="3" height="5" rx="1" opacity="0.5"/><rect x="75" y="16" width="3" height="4" rx="1" opacity="0.5"/><rect x="80" y="17" width="3" height="3" rx="1" opacity="0.5"/><rect x="85" y="14" width="3" height="6" rx="1" opacity="0.5"/><rect x="90" y="15" width="3" height="5" rx="1" opacity="0.5"/><rect x="95" y="16" width="3" height="4" rx="1" opacity="0.5"/><rect x="100" y="17" width="3" height="3" rx="1" opacity="0.5"/><rect x="105" y="14" width="3" height="6" rx="1" opacity="0.5"/><rect x="110" y="15" width="3" height="5" rx="1" opacity="0.5"/><rect x="115" y="16" width="3" height="4" rx="1" opacity="0.5"/><rect x="120" y="17" width="3" height="3" rx="1" opacity="0.5"/><rect x="125" y="14" width="3" height="6" rx="1" opacity="0.5"/><rect x="130" y="15" width="3" height="5" rx="1" opacity="0.5"/><rect x="135" y="16" width="3" height="4" rx="1" opacity="0.5"/><rect x="140" y="17" width="3" height="3" rx="1" opacity="0.5"/><rect x="145" y="14" width="3" height="6" rx="1" opacity="0.5"/><rect x="26" y="0" width="5" height="20" rx="2" opacity="1"/><rect x="25" y="24" width="7" height="20" rx="2" opacity="0.6"/><rect x="70" y="6" width="5" height="14" rx="2" opacity="1"/><rect x="69" y="24" width="7" height="20" rx="2" opacity="0.6"/><rect x="112" y="2" width="5" height="18" rx="2" opacity="1"/><rect x="111" y="24" width="7" height="20" rx="2" opacity="0.6"/><rect x="0" y="24" width="148" height="20" rx="3" opacity="0.2"/></svg><span class="mb-sub">Spectrum and waterfall</span></button><button type="button" class="mb-tile" data-screen="cw" style="--g:#5aa9ff;--n:#5CB4F0"><span class="mb-dot" hidden></span><span class="mb-row"><svg class="mb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3l-9.371 3.749a1 1 0 0 0 -.629 .928v11.323a1 1 0 0 0 1 1h14a1 1 0 0 0 1 -1v-11a1 1 0 0 0 -1 -1h-14.5" /> <path d="M4 12h16" /> <path d="M7 12v-2" /> <path d="M17 16v.01" /> <path d="M13 16v.01" /></svg><span class="mb-name">CW</span></span><svg style="color:#5aa9ff" class="mb-art" viewBox="0 0 148 44" fill="currentColor"><rect x="0" y="18" width="14" height="8" rx="3" opacity="1"/><rect x="19" y="18" width="5" height="8" rx="3" opacity="1"/><rect x="29" y="18" width="14" height="8" rx="3" opacity="1"/><rect x="48" y="18" width="5" height="8" rx="3" opacity="1"/><rect x="65" y="18" width="14" height="8" rx="3" opacity="1"/><rect x="84" y="18" width="14" height="8" rx="3" opacity="1"/><rect x="103" y="18" width="5" height="8" rx="3" opacity="1"/><rect x="113" y="18" width="14" height="8" rx="3" opacity="1"/></svg><span class="mb-sub">Send and decode</span></button><button type="button" class="mb-tile" data-screen="ft8" style="--g:#b48cff;--n:#FFD700"><span class="mb-dot" hidden></span><span class="mb-row"><svg class="mb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0" /> <path d="M12 7v5l3 3" /></svg><span class="mb-name">FT8</span></span><svg style="color:#b48cff" class="mb-art" viewBox="0 0 148 44" fill="currentColor"><rect x="0" y="19" width="5" height="4" rx="1" opacity="1"/><rect x="5" y="9" width="5" height="4" rx="1" opacity="1"/><rect x="10" y="29" width="5" height="4" rx="1" opacity="1"/><rect x="15" y="4" width="5" height="4" rx="1" opacity="1"/><rect x="20" y="34" width="5" height="4" rx="1" opacity="1"/><rect x="25" y="14" width="5" height="4" rx="1" opacity="1"/><rect x="30" y="39" width="5" height="4" rx="1" opacity="1"/><rect x="35" y="24" width="5" height="4" rx="1" opacity="1"/><rect x="0" y="40" width="40" height="3" rx="1" opacity="0.4"/><rect x="52" y="34" width="5" height="4" rx="1" opacity="1"/><rect x="57" y="14" width="5" height="4" rx="1" opacity="1"/><rect x="62" y="4" width="5" height="4" rx="1" opacity="1"/><rect x="67" y="29" width="5" height="4" rx="1" opacity="1"/><rect x="72" y="19" width="5" height="4" rx="1" opacity="1"/><rect x="77" y="39" width="5" height="4" rx="1" opacity="1"/><rect x="82" y="9" width="5" height="4" rx="1" opacity="1"/><rect x="87" y="24" width="5" height="4" rx="1" opacity="1"/><rect x="52" y="40" width="40" height="3" rx="1" opacity="0.4"/><rect x="104" y="9" width="5" height="4" rx="1" opacity="1"/><rect x="109" y="29" width="5" height="4" rx="1" opacity="1"/><rect x="114" y="19" width="5" height="4" rx="1" opacity="1"/><rect x="119" y="39" width="5" height="4" rx="1" opacity="1"/><rect x="124" y="4" width="5" height="4" rx="1" opacity="1"/><rect x="129" y="24" width="5" height="4" rx="1" opacity="1"/><rect x="134" y="34" width="5" height="4" rx="1" opacity="1"/><rect x="139" y="14" width="5" height="4" rx="1" opacity="1"/><rect x="104" y="40" width="40" height="3" rx="1" opacity="0.4"/></svg><span class="mb-sub">15 s slots</span></button><button type="button" class="mb-tile" data-screen="ft4" style="--g:#b48cff;--n:#FF6A00"><span class="mb-dot" hidden></span><span class="mb-row"><svg class="mb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 3l0 7l6 0l-8 11l0 -7l-6 0l8 -11" /></svg><span class="mb-name">FT4</span></span><svg style="color:#b48cff" class="mb-art" viewBox="0 0 148 44" fill="currentColor"><rect x="0" y="19" width="5" height="4" rx="1" opacity="1"/><rect x="5" y="9" width="5" height="4" rx="1" opacity="1"/><rect x="10" y="29" width="5" height="4" rx="1" opacity="1"/><rect x="15" y="4" width="5" height="4" rx="1" opacity="1"/><rect x="20" y="34" width="5" height="4" rx="1" opacity="1"/><rect x="25" y="14" width="5" height="4" rx="1" opacity="1"/><rect x="30" y="39" width="5" height="4" rx="1" opacity="1"/><rect x="35" y="24" width="5" height="4" rx="1" opacity="1"/><rect x="0" y="40" width="40" height="3" rx="1" opacity="0.4"/><rect x="52" y="34" width="5" height="4" rx="1" opacity="1"/><rect x="57" y="14" width="5" height="4" rx="1" opacity="1"/><rect x="62" y="4" width="5" height="4" rx="1" opacity="1"/><rect x="67" y="29" width="5" height="4" rx="1" opacity="1"/><rect x="72" y="19" width="5" height="4" rx="1" opacity="1"/><rect x="77" y="39" width="5" height="4" rx="1" opacity="1"/><rect x="82" y="9" width="5" height="4" rx="1" opacity="1"/><rect x="87" y="24" width="5" height="4" rx="1" opacity="1"/><rect x="52" y="40" width="40" height="3" rx="1" opacity="0.4"/><rect x="104" y="9" width="5" height="4" rx="1" opacity="1"/><rect x="109" y="29" width="5" height="4" rx="1" opacity="1"/><rect x="114" y="19" width="5" height="4" rx="1" opacity="1"/><rect x="119" y="39" width="5" height="4" rx="1" opacity="1"/><rect x="124" y="4" width="5" height="4" rx="1" opacity="1"/><rect x="129" y="24" width="5" height="4" rx="1" opacity="1"/><rect x="134" y="34" width="5" height="4" rx="1" opacity="1"/><rect x="139" y="14" width="5" height="4" rx="1" opacity="1"/><rect x="104" y="40" width="40" height="3" rx="1" opacity="0.4"/></svg><span class="mb-sub">7.5 s slots</span></button><button type="button" class="mb-tile" data-screen="js8" style="--g:#b48cff;--n:#E040FB"><span class="mb-dot" hidden></span><span class="mb-row"><svg class="mb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 14l-3 -3h-7a1 1 0 0 1 -1 -1v-6a1 1 0 0 1 1 -1h9a1 1 0 0 1 1 1v10" /> <path d="M14 15v2a1 1 0 0 1 -1 1h-7l-3 3v-10a1 1 0 0 1 1 -1h2" /></svg><span class="mb-name">JS8</span></span><svg style="color:#b48cff" class="mb-art" viewBox="0 0 148 44" fill="currentColor"><rect x="0" y="6" width="148" height="6" rx="3" opacity="1"/><rect x="0" y="20" width="108" height="6" rx="3" opacity="0.6"/><rect x="0" y="34" width="132" height="6" rx="3" opacity="0.6"/></svg><span class="mb-sub">Messages</span></button><button type="button" class="mb-tile" data-screen="wspr" style="--g:#b48cff;--n:#5CC060"><span class="mb-dot" hidden></span><span class="mb-row"><svg class="mb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 4v8" /> <path d="M16 4.5v7" /> <path d="M12 5v16" /> <path d="M8 5.5v5" /> <path d="M4 6v4" /> <path d="M20 8h-16" /></svg><span class="mb-name">WSPR</span></span><svg style="color:#b48cff" class="mb-art" viewBox="0 0 148 44" fill="currentColor"><rect x="30" y="1" width="3" height="6" rx="1" opacity="1"/><rect x="33" y="7" width="3" height="6" rx="1" opacity="1"/><rect x="31" y="13" width="3" height="6" rx="1" opacity="1"/><rect x="28" y="19" width="3" height="6" rx="1" opacity="1"/><rect x="27" y="25" width="3" height="6" rx="1" opacity="1"/><rect x="30" y="31" width="3" height="6" rx="1" opacity="1"/><rect x="32" y="37" width="3" height="6" rx="1" opacity="1"/><rect x="80" y="1" width="3" height="6" rx="1" opacity="1"/><rect x="79" y="7" width="3" height="6" rx="1" opacity="1"/><rect x="82" y="13" width="3" height="6" rx="1" opacity="1"/><rect x="84" y="19" width="3" height="6" rx="1" opacity="1"/><rect x="81" y="25" width="3" height="6" rx="1" opacity="1"/><rect x="82" y="31" width="3" height="6" rx="1" opacity="1"/><rect x="85" y="37" width="3" height="6" rx="1" opacity="1"/><rect x="126" y="1" width="3" height="6" rx="1" opacity="0.5"/><rect x="123" y="7" width="3" height="6" rx="1" opacity="0.5"/><rect x="124" y="13" width="3" height="6" rx="1" opacity="0.5"/><rect x="127" y="19" width="3" height="6" rx="1" opacity="0.5"/><rect x="125" y="25" width="3" height="6" rx="1" opacity="0.5"/><rect x="122" y="31" width="3" height="6" rx="1" opacity="0.5"/><rect x="121" y="37" width="3" height="6" rx="1" opacity="0.5"/></svg><span class="mb-sub">Beacons</span></button><button type="button" class="mb-tile" data-screen="rtty" style="--g:#ff9a62;--n:#E08AE0"><span class="mb-dot" hidden></span><span class="mb-row"><svg class="mb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 8a2 2 0 0 1 2 -2h16a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2l0 -8" /> <path d="M6 10l0 .01" /> <path d="M10 10l0 .01" /> <path d="M14 10l0 .01" /> <path d="M18 10l0 .01" /> <path d="M6 14l0 .01" /> <path d="M18 14l0 .01" /> <path d="M10 14l4 .01" /></svg><span class="mb-name">RTTY</span></span><svg style="color:#ff9a62" class="mb-art" viewBox="0 0 148 44" fill="currentColor"><rect x="0" y="6" width="148" height="6" rx="3" opacity="1"/><rect x="0" y="20" width="108" height="6" rx="3" opacity="0.6"/><rect x="0" y="34" width="132" height="6" rx="3" opacity="0.6"/></svg><span class="mb-sub">Radio teletype</span></button><button type="button" class="mb-tile" data-screen="psk31" style="--g:#ff9a62;--n:#E08AE0"><span class="mb-dot" hidden></span><span class="mb-row"><svg class="mb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12h-2c-.894 0 -1.662 -.857 -1.761 -2c-.296 -3.45 -.749 -6 -2.749 -6s-2.5 3.582 -2.5 8s-.5 8 -2.5 8s-2.452 -2.547 -2.749 -6c-.1 -1.147 -.867 -2 -1.763 -2h-2" /></svg><span class="mb-name">PSK31/63</span></span><svg style="color:#ff9a62" class="mb-art" viewBox="0 0 148 44" fill="currentColor"><rect x="0" y="6" width="148" height="6" rx="3" opacity="1"/><rect x="0" y="20" width="108" height="6" rx="3" opacity="0.6"/><rect x="0" y="34" width="132" height="6" rx="3" opacity="0.6"/></svg><span class="mb-sub">Phase-shift keying</span></button><button type="button" class="mb-tile" data-screen="olivia" style="--g:#ff9a62;--n:#E08AE0"><span class="mb-dot" hidden></span><span class="mb-row"><svg class="mb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20l1.3 -3.9c-2.324 -3.437 -1.426 -7.872 2.1 -10.374c3.526 -2.501 8.59 -2.296 11.845 .48c3.255 2.777 3.695 7.266 1.029 10.501c-2.666 3.235 -7.615 4.215 -11.574 2.293l-4.7 1" /></svg><span class="mb-name">OLIVIA</span></span><svg style="color:#ff9a62" class="mb-art" viewBox="0 0 148 44" fill="currentColor"><rect x="0" y="6" width="148" height="6" rx="3" opacity="1"/><rect x="0" y="20" width="108" height="6" rx="3" opacity="0.6"/><rect x="0" y="34" width="132" height="6" rx="3" opacity="0.6"/></svg><span class="mb-sub">Weak-signal text</span></button><button type="button" class="mb-tile" data-screen="sstv" style="--g:#4fd1a1;--n:#5FE0A0"><span class="mb-dot" hidden></span><span class="mb-row"><svg class="mb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 8h.01" /> <path d="M3 6a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v12a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3v-12" /> <path d="M3 16l5 -5c.928 -.893 2.072 -.893 3 0l5 5" /> <path d="M14 14l1 -1c.928 -.893 2.072 -.893 3 0l3 3" /></svg><span class="mb-name">SSTV</span></span><svg style="color:#4fd1a1" class="mb-art" viewBox="0 0 148 44" fill="currentColor"><rect x="1" y="1" width="146" height="42" rx="6" fill="currentColor" fill-opacity=".1" stroke="currentColor" stroke-width="2"/><circle cx="119" cy="15" r="7"/><polyline points="10,40 36,16 56,32 84,12 110,40" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="mb-sub">Slow-scan pictures</span></button><button type="button" class="mb-tile" data-screen="wefax" style="--g:#4fd1a1;--n:#5FE0A0"><span class="mb-dot" hidden></span><span class="mb-row"><svg class="mb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6.657 18c-2.572 0 -4.657 -2.007 -4.657 -4.483c0 -2.475 2.085 -4.482 4.657 -4.482c.393 -1.762 1.794 -3.2 3.675 -3.773c1.88 -.572 3.956 -.193 5.444 1c1.488 1.19 2.162 3.007 1.77 4.769h.99c1.913 0 3.464 1.56 3.464 3.486c0 1.927 -1.551 3.487 -3.465 3.487h-11.878" /></svg><span class="mb-name">WEFAX</span></span><svg style="color:#4fd1a1" class="mb-art" viewBox="0 0 148 44" fill="currentColor"><circle cx="74" cy="22" r="22.0" fill="none" stroke="currentColor" stroke-width="2" opacity="1"/><circle cx="74" cy="22" r="14.0" fill="none" stroke="currentColor" stroke-width="1" opacity="0.6"/><circle cx="74" cy="22" r="6.0" fill="none" stroke="currentColor" stroke-width="1" opacity="0.6"/><line x1="74" y1="0" x2="74" y2="44" stroke="currentColor" stroke-width="1" opacity=".4"/><line x1="52" y1="22" x2="96" y2="22" stroke="currentColor" stroke-width="1" opacity=".4"/><line x1="58" y1="6" x2="90" y2="38" stroke="currentColor" stroke-width="1" opacity=".4"/><line x1="90" y1="6" x2="58" y2="38" stroke="currentColor" stroke-width="1" opacity=".4"/><rect x="55" y="11" width="13" height="16" rx="6" opacity="0.8"/><rect x="70" y="3" width="7" height="8" rx="3" opacity="0.8"/><rect x="78" y="7" width="18" height="13" rx="6" opacity="0.8"/><rect x="82" y="24" width="10" height="8" rx="4" opacity="0.8"/></svg><span class="mb-sub">Weather charts</span></button><button type="button" class="mb-tile" data-screen="navtex" style="--g:#4fd1a1;--n:#5FE0A0"><span class="mb-dot" hidden></span><span class="mb-row"><svg class="mb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 20a2.4 2.4 0 0 0 2 1a2.4 2.4 0 0 0 2 -1a2.4 2.4 0 0 1 2 -1a2.4 2.4 0 0 1 2 1a2.4 2.4 0 0 0 2 1a2.4 2.4 0 0 0 2 -1a2.4 2.4 0 0 1 2 -1a2.4 2.4 0 0 1 2 1a2.4 2.4 0 0 0 2 1a2.4 2.4 0 0 0 2 -1" /> <path d="M4 18l-1 -5h18l-2 4" /> <path d="M5 13v-6h8l4 6" /> <path d="M7 7v-4h-1" /></svg><span class="mb-name">NAVTEX</span></span><svg style="color:#4fd1a1" class="mb-art" viewBox="0 0 148 44" fill="currentColor"><rect x="0" y="6" width="148" height="6" rx="3" opacity="1"/><rect x="0" y="20" width="108" height="6" rx="3" opacity="0.6"/><rect x="0" y="34" width="132" height="6" rx="3" opacity="0.6"/></svg><span class="mb-sub">Maritime text</span></button></div><div class="mb-legend"><span class="mb-lg"><i style="background:#5aa9ff"></i>Operate</span><span class="mb-lg"><i style="background:#b48cff"></i>Weak signal</span><span class="mb-lg"><i style="background:#ff9a62"></i>Keyboard text</span><span class="mb-lg"><i style="background:#4fd1a1"></i>Pictures and charts</span></div></div></div>
+  <div id="mode-board" hidden role="dialog" aria-label="Choose a mode"><div id="mb-splash" hidden><svg viewBox="0 0 1280 720" role="img" aria-label="QRP-ATLAS™"><text x="156" y="362" font-size="150">QRP-ATLAS</text><text x="1056" y="287" font-size="44">TM</text><text id="mb-splash-by" x="640" y="455" font-size="32" text-anchor="middle"></text></svg></div><div class="mb-wrap"><div class="mb-head"><button type="button" class="mb-brand" id="mb-brand" title="About">QRP-ATLAS<span>TM</span></button><div class="mb-status" id="mb-status" hidden><i></i><span></span></div></div><div class="mb-grid"><button type="button" class="mb-tile" data-screen="panadapter" style="--g:#5aa9ff;--n:#FFFFFF"><span class="mb-dot" hidden></span><span class="mb-row"><svg class="mb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 13a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v6a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1l0 -6" /> <path d="M15 9a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v10a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1l0 -10" /> <path d="M9 5a1 1 0 0 1 1 -1h4a1 1 0 0 1 1 1v14a1 1 0 0 1 -1 1h-4a1 1 0 0 1 -1 -1l0 -14" /> <path d="M4 20h14" /></svg><span class="mb-name">PANADAPTER</span></span><svg style="color:#5aa9ff" class="mb-art" viewBox="0 0 148 44" fill="currentColor"><rect x="0" y="17" width="3" height="3" rx="1" opacity="0.5"/><rect x="5" y="14" width="3" height="6" rx="1" opacity="0.5"/><rect x="10" y="15" width="3" height="5" rx="1" opacity="0.5"/><rect x="15" y="16" width="3" height="4" rx="1" opacity="0.5"/><rect x="20" y="17" width="3" height="3" rx="1" opacity="0.5"/><rect x="25" y="14" width="3" height="6" rx="1" opacity="0.5"/><rect x="30" y="15" width="3" height="5" rx="1" opacity="0.5"/><rect x="35" y="16" width="3" height="4" rx="1" opacity="0.5"/><rect x="40" y="17" width="3" height="3" rx="1" opacity="0.5"/><rect x="45" y="14" width="3" height="6" rx="1" opacity="0.5"/><rect x="50" y="15" width="3" height="5" rx="1" opacity="0.5"/><rect x="55" y="16" width="3" height="4" rx="1" opacity="0.5"/><rect x="60" y="17" width="3" height="3" rx="1" opacity="0.5"/><rect x="65" y="14" width="3" height="6" rx="1" opacity="0.5"/><rect x="70" y="15" width="3" height="5" rx="1" opacity="0.5"/><rect x="75" y="16" width="3" height="4" rx="1" opacity="0.5"/><rect x="80" y="17" width="3" height="3" rx="1" opacity="0.5"/><rect x="85" y="14" width="3" height="6" rx="1" opacity="0.5"/><rect x="90" y="15" width="3" height="5" rx="1" opacity="0.5"/><rect x="95" y="16" width="3" height="4" rx="1" opacity="0.5"/><rect x="100" y="17" width="3" height="3" rx="1" opacity="0.5"/><rect x="105" y="14" width="3" height="6" rx="1" opacity="0.5"/><rect x="110" y="15" width="3" height="5" rx="1" opacity="0.5"/><rect x="115" y="16" width="3" height="4" rx="1" opacity="0.5"/><rect x="120" y="17" width="3" height="3" rx="1" opacity="0.5"/><rect x="125" y="14" width="3" height="6" rx="1" opacity="0.5"/><rect x="130" y="15" width="3" height="5" rx="1" opacity="0.5"/><rect x="135" y="16" width="3" height="4" rx="1" opacity="0.5"/><rect x="140" y="17" width="3" height="3" rx="1" opacity="0.5"/><rect x="145" y="14" width="3" height="6" rx="1" opacity="0.5"/><rect x="26" y="0" width="5" height="20" rx="2" opacity="1"/><rect x="25" y="24" width="7" height="20" rx="2" opacity="0.6"/><rect x="70" y="6" width="5" height="14" rx="2" opacity="1"/><rect x="69" y="24" width="7" height="20" rx="2" opacity="0.6"/><rect x="112" y="2" width="5" height="18" rx="2" opacity="1"/><rect x="111" y="24" width="7" height="20" rx="2" opacity="0.6"/><rect x="0" y="24" width="148" height="20" rx="3" opacity="0.2"/></svg><span class="mb-sub">Spectrum and waterfall</span></button><button type="button" class="mb-tile" data-screen="cw" style="--g:#5aa9ff;--n:#5CB4F0"><span class="mb-dot" hidden></span><span class="mb-row"><svg class="mb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3l-9.371 3.749a1 1 0 0 0 -.629 .928v11.323a1 1 0 0 0 1 1h14a1 1 0 0 0 1 -1v-11a1 1 0 0 0 -1 -1h-14.5" /> <path d="M4 12h16" /> <path d="M7 12v-2" /> <path d="M17 16v.01" /> <path d="M13 16v.01" /></svg><span class="mb-name">CW</span></span><svg style="color:#5aa9ff" class="mb-art" viewBox="0 0 148 44" fill="currentColor"><rect x="0" y="18" width="14" height="8" rx="3" opacity="1"/><rect x="19" y="18" width="5" height="8" rx="3" opacity="1"/><rect x="29" y="18" width="14" height="8" rx="3" opacity="1"/><rect x="48" y="18" width="5" height="8" rx="3" opacity="1"/><rect x="65" y="18" width="14" height="8" rx="3" opacity="1"/><rect x="84" y="18" width="14" height="8" rx="3" opacity="1"/><rect x="103" y="18" width="5" height="8" rx="3" opacity="1"/><rect x="113" y="18" width="14" height="8" rx="3" opacity="1"/></svg><span class="mb-sub">Send and decode</span></button><button type="button" class="mb-tile" data-screen="ft8" style="--g:#b48cff;--n:#FFD700"><span class="mb-dot" hidden></span><span class="mb-row"><svg class="mb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 18 0a9 9 0 0 0 -18 0" /> <path d="M12 7v5l3 3" /></svg><span class="mb-name">FT8</span></span><svg style="color:#b48cff" class="mb-art" viewBox="0 0 148 44" fill="currentColor" aria-hidden="true"><rect x="0" y="0" width="148" height="44" rx="4" opacity=".14"/><rect x="8" y="1" width="11" height="12" rx="1.5"/><rect x="26" y="1" width="11" height="12" rx="1.5" opacity=".45"/><rect x="52" y="1" width="11" height="12" rx="1.5"/><rect x="68" y="1" width="11" height="12" rx="1.5"/><rect x="129" y="1" width="11" height="12" rx="1.5" opacity=".45"/><rect x="0" y="14" width="148" height="1" rx="0" opacity=".7"/><rect x="8" y="16" width="11" height="12" rx="1.5"/><rect x="92" y="16" width="11" height="12" rx="1.5" opacity=".45"/><rect x="110" y="16" width="11" height="12" rx="1.5"/><rect x="129" y="16" width="11" height="12" rx="1.5" opacity=".45"/><rect x="0" y="29" width="148" height="1" rx="0" opacity=".7"/><rect x="8" y="31" width="11" height="12" rx="1.5"/><rect x="26" y="31" width="11" height="12" rx="1.5" opacity=".45"/><rect x="52" y="31" width="11" height="12" rx="1.5"/><rect x="92" y="31" width="11" height="12" rx="1.5" opacity=".45"/><rect x="129" y="31" width="11" height="12" rx="1.5" opacity=".45"/></svg><span class="mb-sub">15 s slots</span></button><button type="button" class="mb-tile" data-screen="ft4" style="--g:#b48cff;--n:#FF6A00"><span class="mb-dot" hidden></span><span class="mb-row"><svg class="mb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 3l0 7l6 0l-8 11l0 -7l-6 0l8 -11" /></svg><span class="mb-name">FT4</span></span><svg style="color:#b48cff" class="mb-art" viewBox="0 0 148 44" fill="currentColor" aria-hidden="true"><rect x="0" y="0" width="148" height="44" rx="4" opacity=".14"/><rect x="8" y="1" width="11" height="12" rx="1.5"/><rect x="26" y="1" width="11" height="12" rx="1.5" opacity=".45"/><rect x="52" y="1" width="11" height="12" rx="1.5"/><rect x="68" y="1" width="11" height="12" rx="1.5"/><rect x="129" y="1" width="11" height="12" rx="1.5" opacity=".45"/><rect x="0" y="14" width="148" height="1" rx="0" opacity=".7"/><rect x="8" y="16" width="11" height="12" rx="1.5"/><rect x="92" y="16" width="11" height="12" rx="1.5" opacity=".45"/><rect x="110" y="16" width="11" height="12" rx="1.5"/><rect x="129" y="16" width="11" height="12" rx="1.5" opacity=".45"/><rect x="0" y="29" width="148" height="1" rx="0" opacity=".7"/><rect x="8" y="31" width="11" height="12" rx="1.5"/><rect x="26" y="31" width="11" height="12" rx="1.5" opacity=".45"/><rect x="52" y="31" width="11" height="12" rx="1.5"/><rect x="92" y="31" width="11" height="12" rx="1.5" opacity=".45"/><rect x="129" y="31" width="11" height="12" rx="1.5" opacity=".45"/></svg><span class="mb-sub">7.5 s slots</span></button><button type="button" class="mb-tile" data-screen="js8" style="--g:#b48cff;--n:#E040FB"><span class="mb-dot" hidden></span><span class="mb-row"><svg class="mb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 14l-3 -3h-7a1 1 0 0 1 -1 -1v-6a1 1 0 0 1 1 -1h9a1 1 0 0 1 1 1v10" /> <path d="M14 15v2a1 1 0 0 1 -1 1h-7l-3 3v-10a1 1 0 0 1 1 -1h2" /></svg><span class="mb-name">JS8</span></span><svg style="color:#b48cff" class="mb-art" viewBox="0 0 148 44" fill="currentColor"><rect x="0" y="6" width="148" height="6" rx="3" opacity="1"/><rect x="0" y="20" width="108" height="6" rx="3" opacity="0.6"/><rect x="0" y="34" width="132" height="6" rx="3" opacity="0.6"/></svg><span class="mb-sub">Messages</span></button><button type="button" class="mb-tile" data-screen="wspr" style="--g:#b48cff;--n:#5CC060"><span class="mb-dot" hidden></span><span class="mb-row"><svg class="mb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 4v8" /> <path d="M16 4.5v7" /> <path d="M12 5v16" /> <path d="M8 5.5v5" /> <path d="M4 6v4" /> <path d="M20 8h-16" /></svg><span class="mb-name">WSPR</span></span><svg style="color:#b48cff" class="mb-art" viewBox="0 0 148 44" fill="currentColor"><rect x="30" y="1" width="3" height="6" rx="1" opacity="1"/><rect x="33" y="7" width="3" height="6" rx="1" opacity="1"/><rect x="31" y="13" width="3" height="6" rx="1" opacity="1"/><rect x="28" y="19" width="3" height="6" rx="1" opacity="1"/><rect x="27" y="25" width="3" height="6" rx="1" opacity="1"/><rect x="30" y="31" width="3" height="6" rx="1" opacity="1"/><rect x="32" y="37" width="3" height="6" rx="1" opacity="1"/><rect x="80" y="1" width="3" height="6" rx="1" opacity="1"/><rect x="79" y="7" width="3" height="6" rx="1" opacity="1"/><rect x="82" y="13" width="3" height="6" rx="1" opacity="1"/><rect x="84" y="19" width="3" height="6" rx="1" opacity="1"/><rect x="81" y="25" width="3" height="6" rx="1" opacity="1"/><rect x="82" y="31" width="3" height="6" rx="1" opacity="1"/><rect x="85" y="37" width="3" height="6" rx="1" opacity="1"/><rect x="126" y="1" width="3" height="6" rx="1" opacity="0.5"/><rect x="123" y="7" width="3" height="6" rx="1" opacity="0.5"/><rect x="124" y="13" width="3" height="6" rx="1" opacity="0.5"/><rect x="127" y="19" width="3" height="6" rx="1" opacity="0.5"/><rect x="125" y="25" width="3" height="6" rx="1" opacity="0.5"/><rect x="122" y="31" width="3" height="6" rx="1" opacity="0.5"/><rect x="121" y="37" width="3" height="6" rx="1" opacity="0.5"/></svg><span class="mb-sub">Beacons</span></button><button type="button" class="mb-tile" data-screen="rtty" style="--g:#ff9a62;--n:#E08AE0"><span class="mb-dot" hidden></span><span class="mb-row"><svg class="mb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 8a2 2 0 0 1 2 -2h16a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2l0 -8" /> <path d="M6 10l0 .01" /> <path d="M10 10l0 .01" /> <path d="M14 10l0 .01" /> <path d="M18 10l0 .01" /> <path d="M6 14l0 .01" /> <path d="M18 14l0 .01" /> <path d="M10 14l4 .01" /></svg><span class="mb-name">RTTY</span></span><svg style="color:#ff9a62" class="mb-art" viewBox="0 0 148 44" fill="currentColor"><rect x="0" y="6" width="148" height="6" rx="3" opacity="1"/><rect x="0" y="20" width="108" height="6" rx="3" opacity="0.6"/><rect x="0" y="34" width="132" height="6" rx="3" opacity="0.6"/></svg><span class="mb-sub">Radio teletype</span></button><button type="button" class="mb-tile" data-screen="psk31" style="--g:#ff9a62;--n:#E08AE0"><span class="mb-dot" hidden></span><span class="mb-row"><svg class="mb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12h-2c-.894 0 -1.662 -.857 -1.761 -2c-.296 -3.45 -.749 -6 -2.749 -6s-2.5 3.582 -2.5 8s-.5 8 -2.5 8s-2.452 -2.547 -2.749 -6c-.1 -1.147 -.867 -2 -1.763 -2h-2" /></svg><span class="mb-name">PSK31/63</span></span><svg style="color:#ff9a62" class="mb-art" viewBox="0 0 148 44" fill="currentColor"><rect x="0" y="6" width="148" height="6" rx="3" opacity="1"/><rect x="0" y="20" width="108" height="6" rx="3" opacity="0.6"/><rect x="0" y="34" width="132" height="6" rx="3" opacity="0.6"/></svg><span class="mb-sub">Phase-shift keying</span></button><button type="button" class="mb-tile" data-screen="olivia" style="--g:#ff9a62;--n:#E08AE0"><span class="mb-dot" hidden></span><span class="mb-row"><svg class="mb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20l1.3 -3.9c-2.324 -3.437 -1.426 -7.872 2.1 -10.374c3.526 -2.501 8.59 -2.296 11.845 .48c3.255 2.777 3.695 7.266 1.029 10.501c-2.666 3.235 -7.615 4.215 -11.574 2.293l-4.7 1" /></svg><span class="mb-name">OLIVIA</span></span><svg style="color:#ff9a62" class="mb-art" viewBox="0 0 148 44" fill="currentColor"><rect x="0" y="6" width="148" height="6" rx="3" opacity="1"/><rect x="0" y="20" width="108" height="6" rx="3" opacity="0.6"/><rect x="0" y="34" width="132" height="6" rx="3" opacity="0.6"/></svg><span class="mb-sub">Weak-signal text</span></button><button type="button" class="mb-tile" data-screen="sstv" style="--g:#4fd1a1;--n:#5FE0A0"><span class="mb-dot" hidden></span><span class="mb-row"><svg class="mb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 8h.01" /> <path d="M3 6a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v12a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3v-12" /> <path d="M3 16l5 -5c.928 -.893 2.072 -.893 3 0l5 5" /> <path d="M14 14l1 -1c.928 -.893 2.072 -.893 3 0l3 3" /></svg><span class="mb-name">SSTV</span></span><svg style="color:#4fd1a1" class="mb-art" viewBox="0 0 148 44" fill="currentColor"><rect x="8" y="0" width="1.5" height="44" rx="0" opacity=".4"/><rect x="23" y="0" width="1.5" height="44" rx="0" opacity=".4"/><rect x="38" y="0" width="1.5" height="44" rx="0" opacity=".4"/><rect x="108.5" y="0" width="1.5" height="44" rx="0" opacity=".4"/><rect x="123.5" y="0" width="1.5" height="44" rx="0" opacity=".4"/><rect x="138.5" y="0" width="1.5" height="44" rx="0" opacity=".4"/><rect x="0" y="6" width="148" height="1.5" rx="0" opacity=".4"/><rect x="0" y="21" width="148" height="1.5" rx="0" opacity=".4"/><rect x="0" y="36" width="148" height="1.5" rx="0" opacity=".4"/><circle cx="74" cy="22" r="23.5" fill="#0b121a"/><circle cx="74" cy="22" r="21" opacity=".16"/><polygon points="60,6.3 63.5,3.8 67,2.2 70.5,1.3 74,1 77.5,1.3 81,2.2 84.5,3.8 88,6.3 88,9 84.5,9 81,9 77.5,9 74,9 70.5,9 67,9 63.5,9 60,9"/><polygon points="53,22 53.9,16 54.8,13.6 55.6,12 56.5,12 57.4,12 58.2,12 59.1,12 60,12 60,26 59.1,26 58.2,26 57.4,26 56.5,26 55.6,26 54.8,26 53.9,26 53,22" opacity=".95"/><polygon points="60,12 60.9,12 61.8,12 62.6,12 63.5,12 64.4,12 65.2,12 66.1,12 67,12 67,26 66.1,26 65.2,26 64.4,26 63.5,26 62.6,26 61.8,26 60.9,26 60,26" opacity=".7"/><polygon points="67,12 67.9,12 68.8,12 69.6,12 70.5,12 71.4,12 72.2,12 73.1,12 74,12 74,26 73.1,26 72.2,26 71.4,26 70.5,26 69.6,26 68.8,26 67.9,26 67,26" opacity=".45"/><polygon points="74,12 74.9,12 75.8,12 76.6,12 77.5,12 78.4,12 79.2,12 80.1,12 81,12 81,26 80.1,26 79.2,26 78.4,26 77.5,26 76.6,26 75.8,26 74.9,26 74,26" opacity=".6"/><polygon points="81,12 81.9,12 82.8,12 83.6,12 84.5,12 85.4,12 86.2,12 87.1,12 88,12 88,26 87.1,26 86.2,26 85.4,26 84.5,26 83.6,26 82.8,26 81.9,26 81,26" opacity=".35"/><polygon points="88,12 88.9,12 89.8,12 90.6,12 91.5,12 92.4,12 93.2,13.6 94.1,16 95,22 95,22 94.1,26 93.2,26 92.4,26 91.5,26 90.6,26 89.8,26 88.9,26 88,26" opacity=".85"/><polygon points="57,29 57.3,29 57.6,29 57.9,29 58.2,29 58.6,29 58.9,29 59.2,29 59.5,29 59.5,37.2 59.2,36.9 58.9,36.6 58.6,36.2 58.2,35.9 57.9,35.5 57.6,35.1 57.3,34.7 57,34.3" opacity=".9"/><polygon points="62,29 62.3,29 62.6,29 62.9,29 63.2,29 63.6,29 63.9,29 64.2,29 64.5,29 64.5,40.7 64.2,40.6 63.9,40.4 63.6,40.2 63.2,40 62.9,39.8 62.6,39.7 62.3,39.4 62,39.2" opacity=".9"/><polygon points="67,29 67.3,29 67.6,29 67.9,29 68.2,29 68.6,29 68.9,29 69.2,29 69.5,29 69.5,42.5 69.2,42.4 68.9,42.4 68.6,42.3 68.2,42.2 67.9,42.1 67.6,42 67.3,41.9 67,41.8" opacity=".9"/><polygon points="72,29 72.3,29 72.6,29 72.9,29 73.2,29 73.6,29 73.9,29 74.2,29 74.5,29 74.5,43 74.2,43 73.9,43 73.6,43 73.2,43 72.9,43 72.6,43 72.3,42.9 72,42.9" opacity=".9"/><polygon points="77,29 77.3,29 77.6,29 77.9,29 78.2,29 78.6,29 78.9,29 79.2,29 79.5,29 79.5,42.3 79.2,42.3 78.9,42.4 78.6,42.5 78.2,42.6 77.9,42.6 77.6,42.7 77.3,42.7 77,42.8" opacity=".9"/><polygon points="82,29 82.3,29 82.6,29 82.9,29 83.2,29 83.6,29 83.9,29 84.2,29 84.5,29 84.5,40.2 84.2,40.4 83.9,40.5 83.6,40.7 83.2,40.9 82.9,41 82.6,41.1 82.3,41.3 82,41.4" opacity=".9"/><polygon points="87,29 87.3,29 87.6,29 87.9,29 88.2,29 88.6,29 88.9,29 89.2,29 89.5,29 89.5,36.2 89.2,36.5 88.9,36.8 88.6,37.1 88.2,37.4 87.9,37.7 87.6,38 87.3,38.2 87,38.5" opacity=".9"/></svg><span class="mb-sub">Slow-scan pictures</span></button><button type="button" class="mb-tile" data-screen="wefax" style="--g:#4fd1a1;--n:#5FE0A0"><span class="mb-dot" hidden></span><span class="mb-row"><svg class="mb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6.657 18c-2.572 0 -4.657 -2.007 -4.657 -4.483c0 -2.475 2.085 -4.482 4.657 -4.482c.393 -1.762 1.794 -3.2 3.675 -3.773c1.88 -.572 3.956 -.193 5.444 1c1.488 1.19 2.162 3.007 1.77 4.769h.99c1.913 0 3.464 1.56 3.464 3.486c0 1.927 -1.551 3.487 -3.465 3.487h-11.878" /></svg><span class="mb-name">WEFAX</span></span><svg style="color:#4fd1a1" class="mb-art" viewBox="0 0 148 44" fill="currentColor" aria-hidden="true"><polyline points="38,0 39.7,2 41.1,4 42.4,6 43.5,8 44.5,10 45.2,11.9 45.9,13.9 46.3,15.9 46.6,17.8 46.7,19.7 46.7,21.6 46.5,23.5 46.2,25.4 45.7,27.2 45.1,29 44.4,30.8 43.5,32.6 42.5,34.3 41.4,36 40.1,37.7 38.8,39.3 37.3,40.9 35.7,42.5 34,44" fill="none" stroke="currentColor" stroke-width="2" opacity=".45"/><polyline points="88,0 89.7,2 91.1,4 92.4,6 93.5,8 94.4,10 95.2,11.9 95.8,13.9 96.1,15.9 96.4,17.8 96.4,19.7 96.3,21.6 96,23.5 95.5,25.4 94.9,27.2 94.1,29 93.2,30.8 92.1,32.6 90.8,34.3 89.4,36 87.8,37.7 86.1,39.3 84.2,40.9 82.2,42.5 80,44" fill="none" stroke="currentColor" stroke-width="2" opacity=".45"/><polyline points="0,9 4,10.1 8,11.3 12,12.4 16,13.5 20,14.6 24,15.7 28,16.7 32,17.8 36,18.7 40,19.7 44,20.6 48,21.5 52,22.3 56,23.1 60,23.9 64,24.5 68,25.2 72,25.7 76,26.2 80,26.7 84,27.1 88,27.4 92,27.6 96,27.8 100,27.9 104,28 108,27.9 112,27.6 116,27.1 120,26.3 124,25.2 128,23.9 132,22.4 136,20.6 140,18.6 144,16.3 148,13.8" fill="none" stroke="currentColor" stroke-width="3"/><polygon points="34.7,18.5 35,16.8 34.9,15 34.5,13.3 33.8,11.7 32.7,10.2 31.4,9 29.9,8.1 28.3,7.5 26.5,7.2 24.8,7.3 23.1,7.7 21.5,8.4 20,9.5 18.8,10.8 17.9,12.3 17.3,13.9"/><polygon points="51.1,22.3 68.9,25.4 57.9,35.7"/><polygon points="103,28.2 102.9,26.4 102.5,24.7 101.7,23.1 100.7,21.7 99.3,20.5 97.8,19.6 96.2,19 94.4,18.8 92.7,18.8 90.9,19.3 89.4,20 87.9,21.1 86.8,22.4 85.9,23.9 85.3,25.6 85,27.3"/><polygon points="117.4,27.4 134.6,21.8 129.7,36"/><rect x="4" y="26" width="5" height="18" rx="0"/><rect x="4" y="39" width="14" height="5" rx="0"/></svg><span class="mb-sub">Weather charts</span></button><button type="button" class="mb-tile" data-screen="navtex" style="--g:#4fd1a1;--n:#5FE0A0"><span class="mb-dot" hidden></span><span class="mb-row"><svg class="mb-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 20a2.4 2.4 0 0 0 2 1a2.4 2.4 0 0 0 2 -1a2.4 2.4 0 0 1 2 -1a2.4 2.4 0 0 1 2 1a2.4 2.4 0 0 0 2 1a2.4 2.4 0 0 0 2 -1a2.4 2.4 0 0 1 2 -1a2.4 2.4 0 0 1 2 1a2.4 2.4 0 0 0 2 1a2.4 2.4 0 0 0 2 -1" /> <path d="M4 18l-1 -5h18l-2 4" /> <path d="M5 13v-6h8l4 6" /> <path d="M7 7v-4h-1" /></svg><span class="mb-name">NAVTEX</span></span><svg style="color:#4fd1a1" class="mb-art" viewBox="0 0 148 44" fill="currentColor"><rect x="0" y="6" width="148" height="6" rx="3" opacity="1"/><rect x="0" y="20" width="108" height="6" rx="3" opacity="0.6"/><rect x="0" y="34" width="132" height="6" rx="3" opacity="0.6"/></svg><span class="mb-sub">Maritime text</span></button></div><div class="mb-legend"><span class="mb-lg"><i style="background:#5aa9ff"></i>Operate</span><span class="mb-lg"><i style="background:#b48cff"></i>Weak signal</span><span class="mb-lg"><i style="background:#ff9a62"></i>Keyboard text</span><span class="mb-lg"><i style="background:#4fd1a1"></i>Pictures and charts</span><span class="mb-lg mb-last"><i style="background:#f0b429"></i>Last active mode</span></div></div></div>
   <div id="mode-banner" style="display:none"></div>
 
   <div id="spec-wrap"><canvas id="spec" width="1024" height="200"></canvas><button type="button" id="modes-btn" title="Open the mode board">Modes</button><div class="tune-overlay" id="spec-overlay"></div><div id="spec-wait" hidden>Waiting for the spectrum from the Tab5&hellip;</div></div>
@@ -1502,6 +1544,10 @@
                the ONLY way a report leaves the station by hand now: a row click
                selects (ft8RowClicked). Ryan KK6DZB: "we need a button that will
                send the SNR and a button to send GRID as macros". -->
+          <!-- One heartbeat per press. Left of the target on purpose: it is
+               not addressed to that station, SNR/GRID/CMD are. -->
+          <button type="button" id="js8-hb" class="bot-btn" style="margin-right:8px"
+                  title="Send one heartbeat (HB) with your callsign and grid">Send HB</button>
           <a href="#" id="js8-target" title="The station you are working - click to clear"
              style="color:#e040fb; margin-right:8px; text-decoration:none;">&gt; click a station</a>
           <button type="button" id="js8-snr"  class="bot-btn" disabled
@@ -1847,6 +1893,14 @@
                   style="margin-top:6px; background:#1e242b; color:#ddd; border:1px solid #3a4149; border-radius:4px; padding:3px 10px; cursor:pointer; font-size:13px">Clear decodes</button>
         </div>
       </div>
+      <!-- The Tab5's carpet (T-WSPR-WF, Mark N8MH): the same bytes the Tab5
+           paints, from GET /api/wspr_wf, newest row at the top. The spectrum
+           stream is paused on this page, so this has its own feed. -->
+      <div id="wspr-wf-wrap" style="margin:4px 0 8px;">
+        <div id="wspr-wf-box" style="position:relative"><canvas id="wspr-wf" width="198" height="264"
+                style="display:block; width:100%; height:220px; background:#000; border:1px solid #2a3038; border-radius:3px"></canvas><div id="wspr-wf-ov" style="position:absolute; inset:0; pointer-events:none; overflow:hidden"></div></div>
+        <div id="wspr-wf-axis" style="position:relative; height:16px; font-size:11px; color:var(--dim);"></div>
+      </div>
       <div id="wspr-scroll">
         <table id="wspr-table" style="width:100%; border-collapse:collapse; font-size:13px; font-family:ui-monospace,'DejaVu Sans Mono',Consolas,monospace;">
           <thead><tr id="wspr-head"></tr></thead>
@@ -1908,7 +1962,7 @@
     <div class="bot-menu-wrap">
       <button type="button" class="bot-btn" id="files-group-btn">Files &#9650;</button>
       <div class="bot-menu" id="files-menu">
-        <a href="/api/config" id="config-download-link" download="qmx-config.txt" title="Download all settings + memory channels as an editable text file.&#10;&#10;!CONTAINS SECRETS IN CLEAR TEXT! - your WiFi password, QRZ key, eQSL password and your LoTW PRIVATE KEY. Treat the file like a password list.">Config download &#8595;</a>
+        <a href="/api/config" id="config-download-link" download title="Download all settings + memory channels as an editable text file.&#10;&#10;!CONTAINS SECRETS IN CLEAR TEXT! - your WiFi password, QRZ key, eQSL password and your LoTW PRIVATE KEY. Treat the file like a password list.">Config download &#8595;</a>
         <a href="#" id="cfg-up-link" title="Upload an edited config file (merges; restart to apply)">Config upload &#8593;</a>
         <a href="#" id="diag-both-link" title="Download BOTH diagnostic logs: live (RAM, full session) + saved (flash/SD copy that survives power-off, e.g. POTA) in one zip.&#10;&#10;Chrome may say &quot;Insecure download blocked&quot;: the Tab5 page is plain http, and Chrome warns about downloads from http pages (a saved screenshot too). Choose Keep - the file is only the Tab5's own logs.">Diagnostic download &#8595;</a>
         <a href="/files" target="_blank" title="Browse the microSD card in your browser: download, upload and delete files. Works on any OS, no setup.">SD Files &#128193;</a>
@@ -1930,7 +1984,7 @@
         <a href="#" id="poweroff-link" class="danger" title="Shut the Tab5 down. The radio is put back into receive FIRST, so a transmission in progress cannot be left keyed. It does NOT come back on its own - someone has to press the button, or cut and restore its power.">Power off the Tab5</a>
         <a href="#" id="reset-settings-link" class="danger" title="Reset all app settings + memory channels to defaults (keeps the QSO log and WiFi). Clears a stuck stored value without an esptool full-erase. Reboots.">Reset settings</a>
         <a href="#" id="reset-network-link" class="danger" title="Clear stored WiFi/network state (keeps app settings). Clears a stuck WiFi/link state a normal reflash leaves in place. Reboots.">Reset WiFi</a>
-        <a href="#" id="usb-shut-link" title="Close the USB host cleanly before you unplug the radio or flash the Tab5, so the QMX is not left in a half-open state that needs a power cycle to clear">Prepare for flashing</a>
+        <a href="#" id="usb-shut-link" title="Close the USB host cleanly before you unplug the radio or flash the Tab5, so the radio is not left in a half-open state that needs a power cycle to clear">Prepare for flashing</a>
         <a href="#" id="spot-alert-btn" title="The Tab5 shows a notice when a call or prefix on your list is spotted or decoded">Spot alerts</a>
         <a href="#" id="sc-btn" title="Assign Ctrl and Alt shortcuts on the Tab5's snap-on keyboard - which key opens the radio menus, the manual, the log, and so on">Keyboard shortcuts</a>
         <!-- QRZ.com Callbook (XML) lookup credentials - separate from the QRZ
@@ -1982,11 +2036,11 @@
              The exception is the "Only drive the selected pin" setting, which
              leaves the OTHER pin hi-Z for a shared PORT.A (Randy N4OPI runs a
              Unit GPS on 54 and an opto-isolator on 53). -->
-        <div id="gpio-row" title="!Experimenter feature!&#10;Pulse a Tab5 GPIO pin to trigger an external relay wired to your QMX's PWR_ON/GND signals - for power-cycling it after a remote firmware upgrade with nobody at the bench.&#10;&#10;!Note! The QMX does not natively have a PWR_ON/GND jack. You would need to extend those signals from the main circuit board or front panel to an external connector.&#10;&#10;The pins rest as driven outputs, not floating.">
+        <div id="gpio-row" title="!Experimenter feature!&#10;Pulse a Tab5 GPIO pin to trigger an external relay wired to your radio, for example a QMX's PWR_ON/GND signals - for power-cycling it after a remote firmware upgrade with nobody at the bench.&#10;&#10;!Note! The QMX does not natively have a PWR_ON/GND jack. You would need to extend those signals from the main circuit board or front panel to an external connector.&#10;&#10;The pins rest as driven outputs, not floating.">
           <span>Remote relay:</span>
           <select id="gpio-pin"><option value="53">GPIO53</option><option value="54">GPIO54</option></select>
           <select id="gpio-level"><option value="1">active HIGH</option><option value="0">active LOW</option></select>
-          <input id="gpio-ms" type="number" min="50" max="5000" step="50" value="1000" title="How long to hold the pulse, in milliseconds - long enough for your relay/QMX to register it, no longer.">ms
+          <input id="gpio-ms" type="number" min="50" max="5000" step="50" value="1000" title="How long to hold the pulse, in milliseconds - long enough for your relay and radio to register it, no longer.">ms
           <button type="button" id="gpio-pulse-btn">Pulse</button>
           <button type="button" id="gpio-pc-btn" title="A single Pulse on a PWR_ON line only TOGGLES the QMX - one click turns it off, the next back on, with nothing saying which. This does the deterministic sequence instead: off-pulse (the ms above), wait 1s, on-pulse 500ms, wait, then confirms over CAT and reports whether the QMX answered.">Power-cycle QMX</button>
           <span id="gpio-result"></span>
@@ -2054,6 +2108,7 @@
         <a href="#" id="memory-btn" title="Your 32 memory channels - click one to tune to it">Memory channels</a>
         <a href="#" id="pause-btn" title="Stops the Tab5 talking to the radio, so its own menus and the Band Configuration terminal app behave normally. Nothing is decoded until you hand it back">Let me use the QMX menus</a>
         <a href="#" id="tune-ant-btn" style="display:none" title="Antenna Tune (QMX 1.04+): keys the radio with a steady carrier and shows live power and SWR. Auto-stops after 60 s.">Antenna Tune</a>
+        <a href="#" id="sweep-btn" style="display:none" title="SWR against frequency across a band (QMX 1.04+). Transmits a short tune carrier at every point.">SWR sweep</a>
         <a href="#" id="act-btn" title="POTA / SOTA activation: every QSO logged while one is running claims that reference, so start it when you arrive and stop it when you leave">Activation</a>
         <a href="#" id="log-btn" title="Log a CW or SSB contact you worked by hand - callsign and the two reports; the radio supplies the frequency, mode, band, date, time and the running activation">Log a contact</a>
         <a href="#" id="sched-btn" title="What is on: the contest calendar and announced POTA / SOTA activations, on one timeline, soonest first">Scheduled events</a>
@@ -2068,6 +2123,23 @@
     <input type="file" id="award-ref-file" accept=".adi,.adif,text/plain" style="display:none">
   </div>
 
+  <div id="sweep-panel" hidden>
+    <div><b>SWR sweep</b></div>
+    <div id="sweep-sum"></div>
+    <canvas id="sweep-cv" width="870" height="340"></canvas>
+    <div class="row">
+      <select id="sweep-band" title="Band"></select>
+      <select id="sweep-range" title="Range"></select>
+      <label>From <input type="number" id="sweep-from" step="0.001" style="width:6.5em"></label>
+      <label>To <input type="number" id="sweep-to" step="0.001" style="width:6.5em"> MHz</label>
+      <select id="sweep-step" title="Step"></select>
+      <span style="color:#c0c0c0">&#9888; Transmits at every point</span>
+      <span style="margin-left:auto"></span>
+      <button type="button" id="sweep-tune">Tune here</button>
+      <button type="button" id="sweep-go">Start sweep</button>
+      <button type="button" id="sweep-close">Close</button>
+    </div>
+  </div>
   <!-- Antenna Tune live readout. Filled by tuneAntSync() from /api/status's
        "tune" object, which only exists while a web tune is running - so the
        panel's visibility is driven by the DEVICE's idea of whether it is
@@ -2405,7 +2477,7 @@
   <div id="t5-modal" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,.72); z-index:1001;">
     <div style="max-width:760px; margin:4vh auto; background:#161616; border:1px solid #494949; border-radius:10px; padding:16px 20px; color:#ddd; font-size:14px; max-height:88vh; display:flex; flex-direction:column;">
       <div style="display:flex; align-items:center; margin-bottom:6px;">
-        <strong style="color:#ffa040; font-size:17px;">Tab5 config &mdash; Basic / Advanced</strong>
+        <strong style="color:#ffa040; font-size:17px;">Tab5 config &mdash; Basic / Advanced / Favourites</strong>
         <div style="flex:1"></div>
         <span id="t5-status" style="color:var(--dim); font-size:13px; margin-right:10px"></span>
         <button id="t5-save" class="btn-ok" style="margin-right:6px">Save</button>
@@ -2413,13 +2485,14 @@
       </div>
       <p style="color:var(--dim); font-size:13px; margin:0 0 10px">
         The Tab5's settings drawer has a BASIC / ADVANCED button at the top. Tick where each
-        setting should appear. Both is fine; neither hides it completely. The order is always
-        the drawer's own.
+        setting should appear. Both is fine; neither leaves it out of both views. A favourite is
+        always on the drawer's Favourites page, whatever the other two say. Change the order of
+        the favourites on the Tab5: hold a card, then drag it.
       </p>
       <div style="display:flex; gap:8px; margin-bottom:8px;">
         <button type="button" class="btn-neutral" id="t5-all-adv">All in Advanced</button>
         <button type="button" class="btn-neutral" id="t5-none-basic">None in Basic</button>
-        <button type="button" class="btn-neutral" id="t5-defaults">Restore defaults</button>
+        <button type="button" class="btn-neutral" id="t5-defaults" title="All three columns, and the order of the favourites">Restore defaults</button>
       </div>
       <div id="t5-body" style="overflow:auto; flex:1; border-top:1px solid #333;"></div>
     </div>
@@ -2473,19 +2546,14 @@
       </div>
       <!-- Gyula HA3HZ, #178610: "you cannot edit the cells in them. I use the
            AdifMaster windows application to correct it." Four fields are
-           editable and the rest deliberately are not, so the page says which
-           and why - an editable-looking cell that refuses is worse than one
-           that never invited the click. The boundary is not caution for its
-           own sake: CALL/BAND/MODE/QSO_DATE/TIME_ON are the fields QRZ, eQSL
-           and LoTW MATCH a contact on, and a LoTW record is signed over
-           exactly those, so changing one orphans the record rather than
-           correcting it. Delete and re-log is the route for those, and it is
-           already here. -->
+           editable in the row; the pencil edits all of them (operator,
+           2026-09-07: "It is not up to us to rule what to be edited"). This
+           text said "cannot be edited" for months after that. -->
       <div style="margin:0 0 10px; color:#888; font-size:12px; line-height:1.5;">
         Click a <span style="border-bottom:1px dotted #666">dotted</span> cell to correct it &mdash;
-        reports, grid and park reference. Call, band, mode, date and time cannot be edited:
-        they are what QRZ, eQSL and LoTW match a contact on, so changing one would orphan the
-        record rather than correct it. Delete the QSO and log it again if one of those is wrong.
+        reports, grid and park reference. Click the pencil to edit every field. QRZ, eQSL and
+        LoTW match a contact on call, band, mode, date and time: a QSO already uploaded keeps
+        the old values there.
       </div>
       <div style="max-height:62vh; overflow:auto; border:1px solid #333; border-radius:6px;">
         <table id="adifv-table">
@@ -2719,7 +2787,9 @@ function applyKx3PortUi(on) {
 
   const hide = (id) => { const e = document.getElementById(id); if (e) e.style.display = "none"; };
   ["gpio-row", "pause-btn", "tune-ant-btn", "term-btn", "tune-panel",
-   "wspr-pa", "wspr-lasttx", "pwr-row"].forEach(hide);
+   "wspr-pa", "wspr-lasttx", "pwr-row", "sweep-btn"].forEach(hide);
+  const brand = document.getElementById("mb-brand");
+  if (brand && brand.textContent !== productName()) brand.textContent = productName();
 
   const cfg = document.getElementById("config-download-link");
   if (cfg) cfg.download = "kx3-config.txt";
@@ -2734,6 +2804,7 @@ function applyKx3PortUi(on) {
 }
 
 const KX3_HIDDEN_SETTINGS = new Set([
+  "ota_autodl", "qdx_model",
   "swr_limit_x10", "qmx_vol_db",
   "qmx_rf_gain_db", "cw_tx_offset_hz", "rit_pill_show", "cw_pitch_hz",
   "wspr_pa_reduce", "cw_mon_abs",
@@ -2762,6 +2833,7 @@ let lastBandplan     = null;   // {lo, hi, segs:[{lo,hi,c,l}]} or null if off-ba
    device has no way of knowing. */
 let lastSpots        = [];
 let lastSpotsV       = -1;     // version we hold; sent back so the device can skip resending
+let lastRadio        = "";     // "KX3" / "QMX" / "QDX" from /api/status (QDX text and hiding)
 let lastTimeSrc      = "";     // what maintains the Tab5 clock: NTP/GPS/QMX/RTC/FT8
 let spotBoxes        = [];     // hit-test rects in CANVAS px: {x,y,w,h,hz,mode}
 let spotOffBoxes     = [];     // the two off-screen counters, same shape
@@ -4109,11 +4181,11 @@ function adifImportMessage(j) {
         out.textContent = "power-cycling…";
       } else if (pc === "ok") {
         btn.disabled = false; pcBtn.disabled = false;
-        out.textContent = "QMX responded";
+        out.textContent = "radio responded";
         setTimeout(() => { out.textContent = ""; }, 6000);
       } else if (pc === "failed") {
         btn.disabled = false; pcBtn.disabled = false;
-        out.textContent = "no response from QMX";
+        out.textContent = "no response from the radio";
         setTimeout(() => { out.textContent = ""; }, 6000);
       }
     };
@@ -4515,15 +4587,26 @@ function adifImportMessage(j) {
   /* Write one field without reloading the list or alerting - the panel saves
      several at once, so it needs to know which failed and to reload once at the
      end. postEdit() below stays as it is for the single-cell path. */
+  /* "" = done, else why not. The Tab5 answers HTTP 200 with {"ok":false} when
+     it could not write its log, so the status alone is not the result: an edit
+     refused that way vanished without a word (Gyula HA3HZ, 2026-12-29). */
+  async function adifResult(resp) {
+    const t = await resp.text();
+    let j = null;
+    try { j = JSON.parse(t); } catch (err) { /* a plain-text refusal */ }
+    if (resp.ok && j && j.ok) return "";
+    return (j && j.error) || t || ("HTTP " + resp.status);
+  }
+
   async function putField(r, field, val) {
     try {
       const resp = await fetch("/api/adif/edit?idx=" + r._idx +
                                "&call=" + encodeURIComponent(r.CALL) +
                                "&field=" + field +
                                "&value=" + encodeURIComponent(val), { method: "POST" });
-      return resp.ok;
+      return await adifResult(resp);
     } catch (err) {
-      return false;
+      return err.message || "no answer from the Tab5";
     }
   }
 
@@ -4579,25 +4662,33 @@ function adifImportMessage(j) {
 
     const close = () => back.remove();
     back.querySelector("#qe-cancel").onclick = close;
-    back.addEventListener("click", (ev) => { if (ev.target === back) close(); });
+    /* A click outside does NOT close this one: it threw away what was typed, and
+       marking text in a field and letting go outside the box is such a click. */
 
-    back.querySelector("#qe-save").onclick = async () => {
-      let changed = 0, failed = 0;
-      for (const [k] of QSO_EDIT_FIELDS) {
+    back.querySelector("#qe-save").onclick = async (ev) => {
+      let changed = 0;
+      const failed = [];
+      ev.target.disabled = back.querySelector("#qe-cancel").disabled = true;
+      ev.target.textContent = "Saving\u2026";      /* one log rewrite per field */
+      for (const [k, label] of QSO_EDIT_FIELDS) {
         const el = back.querySelector("#qe-" + k);
         if (!el) continue;
         const v = el.value.trim();
         if (v === (r[k] || "")) continue;    /* untouched - do not rewrite it */
         changed++;
-        if (!(await putField(r, k, v))) failed++;
+        const why = await putField(r, k, v);
+        if (why) failed.push(label + ": " + why);
+        /* The device checks idx+CALL: after a callsign change the fields that
+           follow must send the NEW one, or every one of them is refused. */
+        else if (k === "CALL") r.CALL = v;
       }
       close();
       if (changed) load();
       /* Silent when nothing was typed. Loud when something was asked for and
          did not happen - the failure mode this whole thread is about is an edit
          that quietly does not stick. */
-      if (failed) alert(failed + " of " + changed + " change(s) could not be saved. " +
-                        "The log may have changed since this page loaded - reload and try again.");
+      if (failed.length) alert(failed.length + " of " + changed + " change(s) not saved.\n\n" +
+                               failed.join("\n"));
     };
   }
 
@@ -4612,9 +4703,9 @@ function adifImportMessage(j) {
                                "&value=" + encodeURIComponent(val), { method: "POST" });
       if (resp.status === 409)
         alert("The log changed since this page loaded — reloading the list, try again.");
-      else if (!resp.ok) {
-        const t = await resp.text();
-        throw new Error(t || ("HTTP " + resp.status));
+      else {
+        const why = await adifResult(resp);
+        if (why) throw new Error(why);
       }
     } catch (err) {
       alert("Edit failed: " + err.message);
@@ -4703,7 +4794,10 @@ function adifImportMessage(j) {
                                "&call=" + encodeURIComponent(r.CALL), { method: "POST" });
       if (resp.status === 409)
         alert("The log changed since this page loaded — reloading the list, try again.");
-      else if (!resp.ok) throw new Error("HTTP " + resp.status);
+      else {
+        const why = await adifResult(resp);
+        if (why) throw new Error(why);
+      }
     } catch (err) {
       alert("Delete failed: " + err.message);
     }
@@ -4747,7 +4841,7 @@ function adifImportMessage(j) {
     const now = new Date();
     const pad = n => String(n).padStart(2, "0");
     const stamp = now.getUTCFullYear() + pad(now.getUTCMonth() + 1) + pad(now.getUTCDate());
-    const program = isKx3Port ? "KX3-Panadapter" : "QMX-Panadapter";
+    const program = isKx3Port ? "RadHive KX3 Panadapter" : "QMX-Panadapter";
     const body = program + " selected QSOs" + String.fromCharCode(10) +
       "<ADIF_VER:5>3.1.4 <PROGRAMID:" + program.length + ">" + program + " <EOH>" + String.fromCharCode(10) +
       chosen.map(r => r._raw + "<EOR>").join(String.fromCharCode(10)) + String.fromCharCode(10);
@@ -5990,10 +6084,13 @@ const SET_FIELDS = [
      name - the rest of their own group was already here. */
   ["Radio & display", "rx_source", "sel", "Audio source",
      "Where the receiver takes its signal from. ⚠ A change is STORED but does not take effect until the Tab5 restarts - unlike the Tab5's own Audio Settings window, which restarts for you",
-     [["qmx_usb","QMX over USB"],["line_in","Line-in (3.5 mm jack)"]]],
+     [["qmx_usb","QMX / QDX over USB"],["line_in","Line-in (3.5 mm jack)"]]],
   ["Radio & display", "line_in_gain_db", "sel", "Line-in gain",
      "Analogue gain on the 3.5 mm input, in the 3 dB steps the ES7210 actually has. Takes effect immediately when line-in is running. 0 dB is the deliberate default - 30 dB on all channels is what made the first mic build unusable",
      [["0","0 dB"],["3","3 dB"],["6","6 dB"],["9","9 dB"],["12","12 dB"],["15","15 dB"],["18","18 dB"],["21","21 dB"],["24","24 dB"],["27","27 dB"],["30","30 dB"]]],
+  ["Radio & display", "qdx_model", "sel", "QDX model",
+     "Which QDX is connected. The radio cannot report it, so set it here: a QDX transmits only on the bands its own filters are built for, and the Tab5 refuses to key it anywhere else. Receive is not limited. The IARU band guard still applies on top. Ignored with a QMX",
+     [["low","QDX 80-20 m (80/60/40/30/20)"],["high","QDX 20-10 m (20/17/15/12/10)"],["m80","QDX-M 80 m"],["m60","QDX-M 60 m"],["m40","QDX-M 40 m"],["m30","QDX-M 30 m"],["m20","QDX-M 20 m"],["m17","QDX-M 17 m"],["m15","QDX-M 15 m"],["m12","QDX-M 12 m"],["m10","QDX-M 10 m"]]],
   ["Radio & display", "display.wf_rows_per_s", "sel", "Waterfall rate",
      "Waterfall rows per second. Faster spreads a signal out in time; slower fits more history on screen and costs the Tab5 less to draw. Off freezes the waterfall on both the Tab5 and this page, which is the way to see what the spectrum does with the whole frame to itself. The spectrum and S-meter are unaffected. Both screens now follow this setting. ⚠ The stream is a fixed 10 frames/s, so 10 is the ceiling of DISTINCT rows: 20/30/40 repeat the newest row to scroll faster, on the Tab5 and here alike",
      [["0","Off (frozen)"],["1","1 row/s"],["2","2 rows/s"],["3","3 rows/s"],["4","4 rows/s"],["5","5 rows/s"],["6","6 rows/s"],["7","7 rows/s"],["8","8 rows/s"],["9","9 rows/s"],["10","10 rows/s (normal)"],["20","20 rows/s"],["30","30 rows/s"],["40","40 rows/s"]]],
@@ -6022,9 +6119,9 @@ const SET_FIELDS = [
      "The SWR at which a transmit burst is cut short and the transmitter latched off until you clear it",
      [["0","Off"],["20","Stop above 2.0:1"],["25","Stop above 2.5:1"],
       ["30","Stop above 3.0:1"],["40","Stop above 4.0:1"]]],
-  ["Radio & display", "bt_mouse_en",       "bool", "Bluetooth mouse",
-     "Takes effect after a restart. Then put the mouse in pairing mode; it reconnects by itself from then on"],
-  ["Radio & display", "qmx_vol_db",        "num",  "QMX volume (dB)", "0-50, the same number the radio shows on its own LCD"],
+  ["Radio & display", "bt_mouse_en",       "bool", "Bluetooth mouse + keyboard",
+     "Takes effect after a restart. Then put the mouse or keyboard in pairing mode; it reconnects by itself from then on"],
+  ["Radio & display", "qmx_vol_db",        "num",  "Radio AF gain (dB)", "0-50, the same number the radio shows on its own LCD"],
   /* RF gain is read from the radio, not stored here - it is per band, so a
      remembered number would belong to whichever band you were on last. -1 means
      the radio has not answered yet. */
@@ -6058,7 +6155,7 @@ const SET_FIELDS = [
   /* Per-unit calibration - set once, then forgotten. Exactly the kind of thing you
      should not have to walk to the Tab5 for. Both clamp on the device. */
   ["Radio & display", "cw_pitch_hz",        "num",  "CW pitch (Hz)",
-     "The radio's achievable CW filter centres are 500-950 in 25 Hz steps, and which of them are offered depends on the CW passband in use - the QMX picks the nearest achievable one. Also sets the radio's own CW centre, so its sidetone and offset follow"],
+     "The radio's achievable CW filter centres are 500-950 in 25 Hz steps, and which of them are offered depends on the CW passband in use - a QMX picks the nearest achievable one. Also sets the radio's own CW centre, so its sidetone and offset follow"],
   ["Radio & display", "if_cal_hz",          "num",  "IF calibration (Hz)",
      "Per-unit trim, -200 to +200, so a CW signal sits exactly under the cursor. Default -60"],
   /* Keyer speed (Ralph Hellmig, 2026-10-10). Goes straight to the radio over
@@ -6066,7 +6163,7 @@ const SET_FIELDS = [
      what was typed. Not stored here - the radio owns it, and its own encoder
      changes it behind the browser's back. */
   ["Radio & display", "keyer_wpm",          "num",  "CW keyer speed (WPM)",
-     "Sent to the radio over CAT and read back, so this shows what the QMX accepted. 0 selects Straight Key mode regardless of the keyer mode setting, which is the quick way to key down for a tune-up. Needs the CAT link up"],
+     "On a QMX: sent over CAT and read back, so this shows what the radio accepted. On a QDX the Tab5 keys CW itself at this speed. 0 selects Straight Key mode regardless of the keyer mode setting, which is the quick way to key down for a tune-up. Needs the CAT link up"],
 
   /* F36 (Michael KZ4LY): two speeds. The Tab5 keeps this one. */
   ["Radio & display", "cw_send_wpm",        "num",  "CW send speed (WPM)",
@@ -6496,6 +6593,121 @@ async function wf8Poll() {
 }
 setInterval(wf8Poll, 500);
 
+/* WSPR carpet. The device sends its whole history (264 rows x 198 columns,
+   newest first) only when its sequence number moved; an unchanged poll is an
+   8-byte header. 255 is the cycle-boundary line. Colours are the Tab5's own
+   ramp (wf_rgb565 in wspr_screen_view.c) so the two pictures read alike. */
+const WSPR_WF_LO = 1360, WSPR_WF_HI = 1650;
+let wsprWfSeq = -1, wsprWfBusy = false, wsprWfRows = null, wsprWfCols = 198;
+/* Letters over the carpet, same rule as the Tab5 (wspr_screen_view.c): the k-th
+   boundary line from the top closes boundary_cycle - k*120; the letters of a
+   cycle sit BELOW its line, decodes first, a '?' within one transmission width
+   of a mark already placed is the same signal and is dropped, a clash steps
+   down a row. Drawn only when the marks belong to the image we hold. */
+async function wsprMarksDraw() {
+  const ov = document.getElementById("wspr-wf-ov"), cv = document.getElementById("wspr-wf");
+  if (!ov || !cv || !wsprWfRows) return;
+  let j;
+  try { j = await (await fetch("/api/wspr_marks", { cache: "no-store" })).json(); } catch (e) { return; }
+  /* ⛔ NOT "wf_seq === wsprWfSeq": the sequence advances with EVERY carpet row
+     (~1.5 per second while capturing), so the image and the marks never share
+     one and no letter was ever drawn (bench1, 2026-12-21). A boundary line
+     appears once per two minutes; a mismatch in that window lasts one poll
+     and is redrawn from fresh data on the next. */
+  const cols = wsprWfCols, rows = wsprWfRows.length / cols, H = cv.clientHeight, W = cv.clientWidth;
+  const rowH = 16, HALF = 2.2;
+  const lines = [];
+  let prev = false;
+  for (let r = 0; r < rows; r++) {
+    const m = wsprWfRows[r * cols] === 255;
+    if (m && !prev) lines.push(r);
+    prev = m;
+  }
+  const html = [];
+  lines.forEach((r, k) => {
+    const y = r * H / rows;
+    if (y + 3 + rowH > H) return;
+    const cyc = j.boundary_cycle - k * 120;
+    if (j.boundary_cycle > 0) {
+      const d = new Date(cyc * 1000), mm = d.getUTCMinutes();
+      html.push('<span style="position:absolute;left:2px;top:' + (y + 3) + 'px;font:12px monospace;color:#c8c8c8;background:#000;padding:0 2px">' +
+        String(mm).padStart(2, "0") + "-" + String((mm + 2) % 60).padStart(2, "0") + "</span>");
+    }
+    const c = (j.cycles || []).find(x => x.cycle === cyc);
+    if (!c) return;
+    const placed = [];
+    for (let pass = 0; pass < 2; pass++) {
+      for (const m of c.marks) {
+        const dec = m.ch !== "?";
+        if (dec !== (pass === 0)) continue;
+        if (!dec && placed.some(p => Math.abs(p.hz - m.hz) < 2 * HALF)) continue;
+        const cx = (m.hz + HALF - WSPR_WF_LO) * W / (WSPR_WF_HI - WSPR_WF_LO);
+        const x = Math.max(0, Math.min(W - 14, cx - 7));
+        let row = 0;
+        while (y + 3 + (row + 1) * rowH <= H &&
+               placed.some(p => p.row === row && x < p.x + 14 && p.x < x + 14)) row++;
+        if (y + 3 + (row + 1) * rowH > H) continue;
+        placed.push({ hz: m.hz, x, row });
+        html.push('<span style="position:absolute;left:' + x + 'px;top:' + (y + 3 + row * rowH) +
+          'px;width:14px;text-align:center;font:bold 13px monospace;color:#000;background:#fff">' + m.ch + "</span>");
+      }
+    }
+  });
+  ov.innerHTML = html.join("");
+}
+function wsprWfRgb(v) {
+  if (v === 255) return [100, 100, 100];
+  if (v < 64)  return [0, 0, v * 3];
+  if (v < 128) return [0, (v - 64) * 4, 255];
+  if (v < 192) return [(v - 128) * 4, 255, 255 - (v - 128) * 4];
+  return [255, 255 - (v - 192) * 4, 0];
+}
+function wsprWfAxis() {
+  const ax = document.getElementById("wspr-wf-axis");
+  if (!ax || ax.dataset.built) return;
+  ax.dataset.built = "1";
+  for (let hz = 1400; hz <= 1600; hz += 50) {
+    const s = document.createElement("span");
+    s.textContent = hz;
+    s.style.cssText = "position:absolute; transform:translateX(-50%); left:" +
+      (100 * (hz - WSPR_WF_LO) / (WSPR_WF_HI - WSPR_WF_LO)) + "%";
+    ax.appendChild(s);
+  }
+}
+async function wsprWfPoll() {
+  const cv = document.getElementById("wspr-wf");
+  if (wsprWfBusy || document.hidden || !cv || cv.offsetParent === null) return;
+  wsprWfBusy = true;
+  try {
+    wsprWfAxis();
+    const b = await (await fetch("/api/wspr_wf?seq=" + wsprWfSeq, { cache: "no-store" })).arrayBuffer();
+    const v = new DataView(b);
+    const seq = v.getUint32(0, true), rows = v.getUint16(4, true), cols = v.getUint16(6, true);
+    if (rows && b.byteLength >= 8 + rows * cols) {
+      if (cv.width !== cols || cv.height !== rows) { cv.width = cols; cv.height = rows; }
+      const ctx = cv.getContext("2d");
+      const img = ctx.createImageData(cols, rows);
+      const u = new Uint8Array(b, 8);
+      for (let i = 0; i < rows * cols; i++) {
+        const c = wsprWfRgb(u[i]);
+        img.data[i * 4] = c[0]; img.data[i * 4 + 1] = c[1];
+        img.data[i * 4 + 2] = c[2]; img.data[i * 4 + 3] = 255;
+      }
+      ctx.putImageData(img, 0, 0);
+      wsprWfRows = u.slice(0, rows * cols); wsprWfCols = cols;
+      wsprWfSeq = seq;
+    } else if (!rows) {
+      wsprWfSeq = seq;       /* nothing new, or the carpet is still empty */
+    }
+  } catch (e) {
+    /* Transient - keep the last picture. */
+  } finally {
+    wsprWfBusy = false;
+    wsprMarksDraw();
+  }
+}
+setInterval(wsprWfPoll, 1500);
+
 /* The same rows under the tone picker's strip, on the strip's own Hz axis. */
 function toneWfDraw() {
   const cv = document.getElementById("tone-wf");
@@ -6670,6 +6882,20 @@ function setPut(obj, path, val) {
 // a screen that only applies to FT8 mode in the first place. ft8Opts selects
 // which world this call renders: true for the Options panel (only those
 // groups), false/omitted for the general Settings modal (everything else).
+/* QDX: settings only a QMX acts on - QMX CAT commands (refused on a QDX) or
+   QMX transmit protection that reads the QMX's own SWR/power. Greyed on a QDX
+   and without a data-path, so setSave() does not post them. Mark N8MH's M8c list.
+   cw_tx_offset_hz is the QMX split (SP/FB, cat.c cw_split_maintain); the QDX
+   CW path (qdx_cw_tx.c) never reads it. */
+const QDX_OFF_FIELDS = new Set([
+  "swr_limit_x10", "qmx_vol_db", "qmx_rf_gain_db", "cw_tx_offset_hz",
+  "rit_pill_show", "wspr_pa_reduce",
+]);
+function setRowOff(row) {
+  row.classList.add("set-off");
+  row.title = "Not available on a QDX";
+  row.querySelectorAll("input,select,button").forEach((x) => { x.disabled = true; });
+}
 function setBuildForm(cfg, ft8Opts) {
   const body = document.getElementById("set-body");
   let html = "", group = null;
@@ -6687,6 +6913,9 @@ function setBuildForm(cfg, ft8Opts) {
     const inFt8Opts = FT8_OPTS_GROUPS.includes(grp);
     if (ft8Opts ? !inFt8Opts : inFt8Opts) continue;
     if (kx3SettingHidden(grp, path)) continue;
+    /* And the reverse: the QDX model row only with a QDX, as the Tab5 drawer
+       does (Mark N8MH saw it with a QMX+ attached, 2026-12-11). */
+    if (cfg.radio !== "QDX" && path === "qdx_model") continue;
     /* FT8/FT4 hopping rows only when the device sends them - it does not while
        hopping is switched off in the firmware (FT8_HOP_ENABLED, settings.h). */
     if (path.startsWith("ft8_hop_") && setGet(cfg, path) === undefined) continue;
@@ -6763,6 +6992,16 @@ function setBuildForm(cfg, ft8Opts) {
      one-control-per-line renderer has no shape for. General settings only -
      it has nothing to do with FT8 options. */
   if (!ft8Opts) cwProfRender(cfg, body);
+  if (cfg.radio === "QDX") {
+    body.querySelectorAll("[data-path]").forEach((el) => {
+      if (!QDX_OFF_FIELDS.has(el.getAttribute("data-path"))) return;
+      el.removeAttribute("data-path");
+      setRowOff(el.parentElement);
+    });
+    /* The profiles are filter widths written to the QMX's own menus. */
+    const cwp = document.getElementById("cwp-name-0");
+    if (cwp) setRowOff(cwp.closest(".cwp-wrap"));
+  }
   /* The four dB-range presets the Tab5's Spectrum group offers as buttons.
      They are not a setting of their own - each one is just a (floor, ceiling,
      smoothing) triple, and all three already have rows above - so this fills
@@ -6836,6 +7075,7 @@ function cwProfRender(cfg, body) {
   if (!profs.length) return;
 
   const wrap = document.createElement("div");
+  wrap.className = "cwp-wrap";
   let h = '<div style="margin:14px 0 6px"><strong style="color:#ffa040">CW profiles</strong></div>' +
           '<div style="color:var(--dim);font-size:13px;margin-bottom:8px">' +
           'A CW centre and the filter widths to offer with it. Centre ' +
@@ -6995,7 +7235,15 @@ async function setSave() {
     const path = el.getAttribute("data-path"), t = el.getAttribute("data-type");
     let v;
     if (t === "bool") v = el.checked;
-    else if (t === "num") v = Number(el.value);
+    else if (t === "num") {
+      /* Every <select> is tagged "num", but some have TEXT values (qdx_model
+         "high", rx_source "line_in"). Number("high") is NaN, which JSON turns
+         into null, and the device ignores a null: the choice was accepted,
+         saved and silently dropped (Mark N8MH, QDX model, 2026-12-18). Send
+         the text when it is not a number. */
+      const n = Number(el.value);
+      v = Number.isFinite(n) ? n : el.value;
+    }
     else v = el.value;
     // A blank password means "keep the stored one" - the GET never returns it,
     // so sending "" would look like an instruction to erase it.
@@ -7075,7 +7323,7 @@ document.getElementById("settings-btn").addEventListener("click", () => setOpen(
 document.getElementById("ft8opts-btn").addEventListener("click", () => setOpen(true));
 document.getElementById("set-save").addEventListener("click", setSave);
 
-/* ---- Tab5 config: Basic / Advanced membership -----------------------------
+/* ---- Tab5 config: Basic / Advanced / Favourite membership ------------------
    Rows come from the device in drawer order (/api/drawer_map). Nothing about
    the grouping, the labels or the order is duplicated here - if a section is
    added to the firmware it appears in this table with no change to this page,
@@ -7088,7 +7336,7 @@ function t5Render() {
   let lastGroup = null;
   const head = document.createElement("div");
   head.style.cssText = "display:flex; position:sticky; top:0; background:#161616; padding:6px 4px; border-bottom:1px solid #333; color:var(--dim); font-size:12px;";
-  head.innerHTML = "<div style='flex:1'>Setting</div><div style='width:64px; text-align:center'>Basic</div><div style='width:80px; text-align:center'>Advanced</div>";
+  head.innerHTML = "<div style='flex:1'>Setting</div><div style='width:64px; text-align:center'>Basic</div><div style='width:80px; text-align:center'>Advanced</div><div style='width:84px; text-align:center'>Favourite</div>";
   body.appendChild(head);
 
   t5Rows.forEach((r, i) => {
@@ -7106,7 +7354,7 @@ function t5Render() {
     name.textContent = r.label;
     const mk = (checked, key) => {
       const w = document.createElement("div");
-      w.style.cssText = (key === "basic" ? "width:64px" : "width:80px") + "; text-align:center";
+      w.style.cssText = ({ basic: "width:64px", adv: "width:80px", fav: "width:84px" })[key] + "; text-align:center";
       const cb = document.createElement("input");
       cb.type = "checkbox";
       cb.checked = !!checked;
@@ -7117,6 +7365,7 @@ function t5Render() {
     row.appendChild(name);
     row.appendChild(mk(r.basic, "basic"));
     row.appendChild(mk(r.adv, "adv"));
+    row.appendChild(mk(r.fav, "fav"));
     body.appendChild(row);
   });
 }
@@ -7127,6 +7376,7 @@ async function t5Load(note) {
   try {
     const d = await (await fetch("/api/drawer_map")).json();
     t5Rows = (d && d.items) || [];
+    t5Rows.forEach(r => { r.fav0 = !!r.fav; });
     t5Render();
     st.textContent = note || "";
   } catch (e) {
@@ -7144,7 +7394,7 @@ async function t5Post(payload, note) {
       body: JSON.stringify(payload)
     });
     const d = await r.json();
-    st.textContent = (d && d.ok) ? (note || "Saved") : "Refused";
+    st.textContent = (d && d.ok) ? (note || "Saved") : ("Not saved: " + ((d && d.error) || "refused"));
     return !!(d && d.ok);
   } catch (e) {
     st.textContent = "Save failed";
@@ -7162,9 +7412,16 @@ document.getElementById("t5-close").addEventListener("click", () => {
 document.getElementById("t5-modal").addEventListener("click", (e) => {
   if (e.target.id === "t5-modal") document.getElementById("t5-modal").style.display = "none";
 });
-document.getElementById("t5-save").addEventListener("click", () => {
-  t5Post({ items: t5Rows.map(r => ({ id: r.id, basic: !!r.basic, adv: !!r.adv })) },
-         "Saved - the Tab5 drawer is already re-laid out");
+document.getElementById("t5-save").addEventListener("click", async () => {
+  /* A star can also be tapped on the Tab5 while this table is open, so only a
+     favourite changed HERE is sent; the device keeps the others as they are. */
+  const items = t5Rows.map(r => {
+    const o = { id: r.id, basic: !!r.basic, adv: !!r.adv };
+    if (!!r.fav !== r.fav0) o.fav = !!r.fav;
+    return o;
+  });
+  const note = "Saved - the Tab5 drawer is already re-laid out";
+  if (await t5Post({ items }, note)) t5Load(note);
 });
 document.getElementById("t5-all-adv").addEventListener("click", () => {
   t5Rows.forEach(r => { r.adv = true; }); t5Render();
@@ -7552,7 +7809,13 @@ async function pollWspr() {
        its Protection menu. */
     const pa = document.getElementById("wspr-pa");
     pa.textContent = (typeof j.pa_voltage_x10 === "number" && j.pa_voltage_x10 >= 0)
-      ? "PA " + (j.pa_voltage_x10 / 10).toFixed(1) + " V" : "";
+      ? "PA " + (j.pa_voltage_x10 / 10).toFixed(1) + " V" +
+        (typeof j.pa_w_x100 === "number"
+          ? " = " + (j.pa_w_x100 < 100 ? (j.pa_w_x100 * 10) + " mW" : (j.pa_w_x100 / 100).toFixed(1) + " W")
+          : "") : "";
+    /* Same colours as the Tab5 line: green fine, amber from 33 dBm, red from 37. */
+    pa.style.color = (typeof j.pa_dbm === "number" && j.pa_dbm >= 0)
+      ? (j.pa_dbm >= 37 ? "#FF4010" : j.pa_dbm >= 33 ? "#FFA040" : "#40D060") : "";
     const lt = document.getElementById("wspr-lasttx");
     lt.textContent = (j.last_tx_watts > 0)
       ? "last TX " + j.last_tx_watts.toFixed(1) + " W  SWR " + (j.last_tx_swr || 0).toFixed(2)
@@ -8122,6 +8385,27 @@ function js8SubmodeClose() {
   if (pop) pop.remove();
 }
 
+function psk31SpeedPopup(anchor) {
+  const pop = document.createElement("div");
+  pop.id = "submode-pop";
+  [false, true].forEach((is63) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = is63 ? "PSK63" : "PSK31";
+    if (is63 === !!rttyPsk63) b.classList.add("active");
+    b.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      js8SubmodeClose();
+      rttyReq({ psk63: is63 });
+    });
+    pop.appendChild(b);
+  });
+  const r = anchor.getBoundingClientRect();
+  pop.style.left = Math.round(r.left + window.scrollX) + "px";
+  pop.style.top  = Math.round(r.bottom + window.scrollY + 4) + "px";
+  document.body.appendChild(pop);
+}
+
 function js8SubmodePopup(anchor) {
   if (document.getElementById("submode-pop")) { js8SubmodeClose(); return; }
   const pop = document.createElement("div");
@@ -8200,6 +8484,13 @@ document.addEventListener("click", (e) => {
     /* ⛔ ft8Proto() ALONE IS NOT "WE ARE ON JS8": lastFtProto keeps the last
        FT8-page protocol for ever, so on WSPR, RTTY, PSK31... it still said JS8
        and the submode list flashed up (operator, 2026-12-18). Ask the page too. */
+    /* PSK31/63: the same two clicks as JS8 (operator, 2026-12-22). */
+    if (lastScreen === "rtty" && rttyVarName === "psk31") {
+      if (document.getElementById("submode-pop")) { js8SubmodeClose(); modeBoardOpen(); return; }
+      e.stopPropagation();
+      psk31SpeedPopup(mb);
+      return;
+    }
     if (lastScreen !== "ft8" || ft8Proto() !== "JS8") { modeBoardOpen(); return; }   /* every other page: the heading opens the mode board */
     /* JS8: the first click opens the submode list, a second click on the open
        heading goes on to the mode board (operator, 2026-12-18). */
@@ -8228,12 +8519,20 @@ document.getElementById("js8-target").addEventListener("click", async (e) => {
 for (const [id, act, what] of [["js8-snr", "js8_snr", "signal report"],
                                ["js8-grid", "js8_grid", "grid"]]) {
   document.getElementById(id).addEventListener("click", async () => {
-    if (!js8Target) return;
+    /* SNR also answers a station that asked. The button was live for that and
+       this handler returned without a word. */
+    const to = js8Target || (act === "js8_snr" ? js8SnrReq : "");
+    if (!to) return;
     const wr = document.getElementById("ft8-webr");
-    if (wr) wr.textContent = "Sending your " + what + " to " + js8Target + "...";
+    if (wr) wr.textContent = "Sending your " + what + " to " + to + "...";
     await sendCmd({ action: act });
   });
 }
+document.getElementById("js8-hb").addEventListener("click", async () => {
+  const wr = document.getElementById("ft8-webr");
+  if (wr) wr.textContent = "Sending one heartbeat...";
+  await sendCmd({ action: "js8_hb" });
+});
 
 /* ---- the macro sheet -------------------------------------------------
    ⭐ THE SAME TWELVE THE TAB5 SHOWS, in the same two groups and the same
@@ -8593,13 +8892,14 @@ async function js8Poll() {
     const tap = who ? ' style="cursor:pointer"' : "";
     let body = js8Esc(t || " ");
     let mine = false;
-    if (meRe) {
+    const sent = mi >= 0 && !!(j.mine || [])[mi];
+    if (meRe && !sent) {
       const marked = body.replace(meRe, '$1<b class="js8-me">$2</b>');
       mine = marked !== body;
       body = marked;
     }
     return '<span data-mi="' + mi + '" data-call="' + js8Esc(who) + '"' +
-           (mine ? ' class="js8-row-me"' : '') + tap + '>' + body + "</span>";
+           (sent ? ' class="js8-row-tx"' : mine ? ' class="js8-row-me"' : '') + tap + '>' + body + "</span>";
   }).join("\n");
   js8Hint(j);
 }
@@ -8907,6 +9207,37 @@ document.getElementById("help-open-manual").addEventListener("click", () => {
   if (!document.getElementById("help-open-manual").onclick) helpShowContents();
 });
 
+/* What a QDX cannot do is greyed (CSS, body.radio-qdx) and says so when it is
+   pointed at. The click is stopped in the capture phase, so no handler of the
+   control itself has to know about the radio. */
+const QDX_OFF_IDS = ["pause-btn", "term-btn", "sweep-btn", "pwr-row", "gpio-pc-btn", "sstv-pick", "sstv-go"];
+const QDX_RX_ONLY = ["olivia", "sstv"];   /* mode board tiles that cannot send */
+let qdxShown = false;
+function qdxSync() {
+  const q = lastRadio === "QDX";
+  if (q === qdxShown) return;
+  qdxShown = q;
+  document.body.classList.toggle("radio-qdx", q);
+  const say = (el, t) => {
+    if (el._title === undefined) el._title = el.title;
+    el.title = q ? t : el._title;
+  };
+  QDX_OFF_IDS.forEach((id) => say(document.getElementById(id), "Not available on a QDX"));
+  say(document.getElementById("tune-ant-btn"),
+      "Antenna Tune: sends a steady 1500 Hz tone through the QDX. Stops by itself after 15 s. A QDX does not measure power or SWR.");
+  QDX_RX_ONLY.forEach((k) => {
+    const sub = document.querySelector('#mode-board .mb-tile[data-screen="' + k + '"] .mb-sub');
+    if (sub._text === undefined) sub._text = sub.textContent;
+    sub.textContent = q ? "Receive only on QDX" : sub._text;
+  });
+}
+document.addEventListener("click", (e) => {
+  if (lastRadio !== "QDX" || !e.target.closest) return;
+  if (!e.target.closest(QDX_OFF_IDS.map((id) => "#" + id).join(","))) return;
+  e.preventDefault();
+  e.stopPropagation();
+}, true);
+
 /* Antenna Tune (QMX 1.04+). KEYS THE RADIO with a steady carrier, so it
    confirms, shows a live power/SWR readout while running, and both ends have a
    60 s safety stop - the device's own timer fires even if this tab dies. */
@@ -8917,7 +9248,10 @@ function tuneAntSync(s) {
   const panel = document.getElementById("tune-panel");
   if (s.tune) {
     tuneAntRunning = true;
-    btn.textContent = "STOP Tune  " + (s.tune.watts || 0).toFixed(1) + " W  SWR " +
+    /* No watts from a QDX: it measures neither power nor SWR. */
+    const meters = typeof s.tune.watts === "number";
+    btn.textContent = !meters ? "STOP Tune" :
+                      "STOP Tune  " + s.tune.watts.toFixed(1) + " W  SWR " +
                       (s.tune.swr ? s.tune.swr.toFixed(2) : "-");
     btn.style.color = "#ff4040"; btn.style.borderColor = "#ff4040";
     /* The panel says the same thing without the menu having to stay open.
@@ -8933,7 +9267,7 @@ function tuneAntSync(s) {
                       : s.tune.swr < 2.5 ? "var(--accent)"
                                          : "#ff6060";
     document.getElementById("tune-watts").textContent =
-      (s.tune.watts || 0).toFixed(1) + " W";
+      meters ? s.tune.watts.toFixed(1) + " W" : "--";
     /* secs is absent on a device running firmware older than this change; show
        a dash rather than "undefined" or a wrong zero. */
     const secs = document.getElementById("tune-secs");
@@ -8950,6 +9284,8 @@ function tuneAntSync(s) {
      drift out of step with /api/status - including when this page is opened
      while a tune started somewhere else is already running. */
   panel.hidden = !s.tune;
+  if (s.tune) document.getElementById("tune-panel-head").textContent =
+    s.tune.prep ? "ANTENNA TUNE \u2014 PREPARING" : "\u26A0 ANTENNA TUNE \u2014 TRANSMITTING";
 }
 /* Stopping from the panel is the SAME command the menu item sends - one path,
    so the two controls cannot end up disagreeing about how a tune is stopped.
@@ -8966,6 +9302,176 @@ document.getElementById("tune-ant-btn").addEventListener("click", async () => {
      end of the coax. The 60 s limit in ft8_tx/tune_modal is the real safety
      net, and unlike a dialog it still works when nobody is watching. */
   await sendCmd({ action: "tune_start" });
+});
+
+/* SWR sweep (F47). The Tab5 does the work; this only asks and draws. */
+const sweep = { band: -1, range: 0, from: 0, to: 0, step: 0, d: null, sel: -1, timer: null, mine: false };
+function sweepSync(s) {
+  document.getElementById("sweep-btn").style.display = (s.tune_ok || s.radio === "QDX") ? "" : "none";
+  /* A sweep started elsewhere opens the panel: the radio is transmitting. */
+  if (s.sweep && !sweep.timer) sweepOpen();
+}
+async function sweepLoad(extra) {
+  const q = Object.assign({ action: "sweep_get" }, sweepChoice(), extra || {});
+  const j = await sendCmd(q, { quiet: true });
+  if (!j || !j.ok) return;
+  sweep.d = j;
+  if (j.band >= 0) { sweep.band = j.band; sweep.range = j.range; }
+  /* A sweep started on the Tab5 may lie outside what is chosen here. */
+  if (j.band >= 0 && j.state === 1 && j.pts.length && (j.pts[0][0] < j.lo || j.pts[0][0] > j.hi)) {
+    sweep.range = 4; sweep.from = j.pts[0][0]; sweep.to = 0;
+  }
+  sweepDraw();
+}
+function sweepChoice() {
+  return { band: sweep.band, range: sweep.range, from: sweep.from, to: sweep.to, step: sweep.step };
+}
+function sweepOpen() {
+  document.getElementById("sweep-panel").hidden = false;
+  if (!sweep.timer) sweep.timer = setInterval(() => sweepLoad(), 700);
+  sweepLoad();
+}
+function sweepClose() {
+  if (sweep.mine) sendCmd({ action: "sweep_stop" });
+  sweep.mine = false;
+  document.getElementById("sweep-panel").hidden = true;
+  clearInterval(sweep.timer);
+  /* A running sweep is not hidden for good: sweepSync() opens it again. */
+  sweep.timer = null;
+}
+const sweepX = f => 50 + (f - sweep.d.lo) / (sweep.d.hi - sweep.d.lo) * 800;
+const sweepTop = () => sweep.d && sweep.d.limit > 3 ? 4 : 3;
+const sweepY = v => 10 + (sweepTop() - Math.min(sweepTop(), Math.max(1, v))) / (sweepTop() - 1) * 290;
+function sweepPts() {
+  const d = sweep.d;
+  return d ? d.pts.filter(p => p[0] >= d.lo && p[0] <= d.hi) : [];
+}
+function sweepDraw() {
+  const d = sweep.d, c = document.getElementById("sweep-cv").getContext("2d");
+  const sum = document.getElementById("sweep-sum");
+  c.clearRect(0, 0, 870, 340);
+  if (!d || d.band < 0) { sum.textContent = "Set the IARU region first, or tune to an amateur band."; return; }
+  const sel = document.getElementById("sweep-band");
+  if (sel.options.length !== d.bands.length) {
+    sel.innerHTML = "";
+    d.bands.forEach((n, i) => sel.add(new Option(n, i)));
+  }
+  sel.value = d.band;
+  const run = d.state === 1;
+  const rs = document.getElementById("sweep-range");
+  const names = ["All", "CW", "Digi", "Phone", "Custom"];
+  const fill = (el, opts) => {
+    const key = opts.map(o => o.join("=")).join();
+    if (el.dataset.key === key) return;          /* do not rebuild an open list */
+    el.dataset.key = key; el.innerHTML = "";
+    opts.forEach(o => el.add(new Option(o[0], o[1])));
+  };
+  fill(rs, d.ranges.map(r => [names[r], r]));
+  rs.value = d.range;
+  const ss = document.getElementById("sweep-step");
+  fill(ss, [["Step: auto " + d.auto_step / 1000 + " kHz", 0]]
+    .concat(d.steps.map(v => ["Step: " + v / 1000 + " kHz", v])));
+  ss.value = d.steps.includes(sweep.step) ? sweep.step : 0;
+  [["sweep-from", d.lo], ["sweep-to", d.hi]].forEach(([id, hz]) => {
+    const el = document.getElementById(id);
+    if (document.activeElement !== el) el.value = (hz / 1e6).toFixed(3);
+  });
+  const go = document.getElementById("sweep-go");
+  go.textContent = run ? "Stop" : "Start sweep";
+  go.style.background = run ? "#ff6020" : "#2a6fb0";
+  c.font = "14px sans-serif"; c.lineWidth = 1;
+  c.textAlign = "right";
+  for (let v = 1; v <= sweepTop(); v += 0.5) {
+    c.strokeStyle = "#555";
+    c.beginPath(); c.moveTo(50, sweepY(v)); c.lineTo(850, sweepY(v)); c.stroke();
+    c.fillStyle = "#c0c0c0"; c.fillText(v.toFixed(1), 42, sweepY(v) + 5);
+  }
+  if (d.limit) {          /* the SWR protection limit; none when it is off */
+    c.strokeStyle = "#ffb020"; c.setLineDash([8, 6]);
+    c.beginPath(); c.moveTo(50, sweepY(d.limit)); c.lineTo(850, sweepY(d.limit)); c.stroke();
+    c.setLineDash([]);
+  }
+  c.textAlign = "center";
+  for (let i = 0; i < 5; i++) {
+    const x = 50 + i * 200, f = d.lo + (d.hi - d.lo) * i / 4;
+    c.strokeStyle = "#555"; c.beginPath(); c.moveTo(x, 10); c.lineTo(x, 300); c.stroke();
+    c.fillStyle = "#c0c0c0"; c.fillText((f / 1e6).toFixed(3), x, 322);
+  }
+  const pts = sweepPts();
+  c.strokeStyle = "#00ff66"; c.fillStyle = "#00ff66"; c.lineWidth = 3;
+  let prev = null;
+  pts.forEach(p => {
+    if (!p[1]) { prev = null; return; }          /* gap, not a guess */
+    const x = sweepX(p[0]), y = sweepY(p[1]);
+    if (prev) { c.beginPath(); c.moveTo(prev[0], prev[1]); c.lineTo(x, y); c.stroke(); }
+    c.beginPath(); c.arc(x, y, 4, 0, 7); c.fill();
+    prev = [x, y];
+  });
+  let best = null;
+  pts.forEach(p => { if (p[1] && (!best || p[1] < best[1])) best = p; });
+  const pick = pts[sweep.sel];
+  if (pick && pick[1]) {
+    c.strokeStyle = "#fff"; c.beginPath(); c.arc(sweepX(pick[0]), sweepY(pick[1]), 10, 0, 7); c.stroke();
+  }
+  const fmt = p => (p[0] / 1e6).toFixed(3) + "  SWR " + p[1].toFixed(2);
+  sum.textContent = d.state === 4 ? d.msg
+    : run ? (d.keyed ? "Transmitting " : "Sweeping ") + d.pts.length + " of " + d.n
+    : pick && pick[1] ? fmt(pick)
+    : best ? "Best " + fmt(best) : "Press Start sweep";
+}
+document.getElementById("sweep-btn").addEventListener("click", e => { e.preventDefault(); sweepOpen(); });
+document.getElementById("sweep-close").addEventListener("click", sweepClose);
+document.getElementById("sweep-band").addEventListener("change", e => {
+  sweep.band = Number(e.target.value); sweep.sel = -1;
+  if (sweep.range === 4) sweep.range = 0;
+  sweep.from = sweep.to = 0; sweepLoad();
+});
+document.getElementById("sweep-range").addEventListener("change", e => {
+  sweep.range = Number(e.target.value); sweep.sel = -1;
+  if (sweep.range === 4 && sweep.d) { sweep.from = sweep.d.lo; sweep.to = sweep.d.hi; }
+  else sweep.from = sweep.to = 0;
+  sweepLoad();
+});
+["sweep-from", "sweep-to"].forEach(id => document.getElementById(id).addEventListener("change", e => {
+  const hz = Math.round(Number(e.target.value) * 1e6);
+  if (!(hz > 0) || !sweep.d) return;
+  const from = id === "sweep-from";
+  if (sweep.range !== 4) { sweep.from = sweep.d.lo; sweep.to = sweep.d.hi; }
+  sweep.range = 4; sweep.sel = -1;
+  if (from) sweep.from = hz; else sweep.to = hz;
+  /* Outside this band: the other end belongs to the old one, so drop it. */
+  if (hz < sweep.d.lo - 1000 || hz > sweep.d.hi + 1000) {
+    if (from) sweep.to = 0; else sweep.from = 0;
+  }
+  sweepLoad();
+}));
+document.getElementById("sweep-step").addEventListener("change", e => {
+  sweep.step = Number(e.target.value); sweepLoad();
+});
+document.getElementById("sweep-go").addEventListener("click", async () => {
+  if (sweep.d && sweep.d.state === 1) { await sendCmd({ action: "sweep_stop" }); }
+  else {
+    sweep.sel = -1;
+    const j = await sendCmd(Object.assign({ action: "sweep_start" }, sweepChoice()));
+    sweep.mine = !!(j && j.ok);
+  }
+  sweepLoad();
+});
+document.getElementById("sweep-cv").addEventListener("click", e => {
+  if (!sweep.d) return;
+  const r = e.target.getBoundingClientRect(), mx = (e.clientX - r.left) * 870 / r.width;
+  let dist = 1e9;
+  sweepPts().forEach((p, i) => {
+    const d = Math.abs(sweepX(p[0]) - mx);
+    if (p[1] && d < dist) { dist = d; sweep.sel = i; }
+  });
+  sweepDraw();
+});
+document.getElementById("sweep-tune").addEventListener("click", async () => {
+  const pts = sweepPts();
+  let p = pts[sweep.sel];
+  if (!p) pts.forEach(q => { if (q[1] && (!p || q[1] < p[1])) p = q; });
+  if (p) await sendCmd({ action: "set_freq", hz: p[0] });
 });
 
 /* Release the radio / take it back (Stan's pause button, via Samuel W7STF).
@@ -9271,7 +9777,7 @@ function rttyRender(r) {
   if (!tx.keyed) rttyMacro = null;
   document.querySelectorAll("#rtty-tx-btns button[data-macro]").forEach((bt) => {
     const m = bt.dataset.macro;
-    bt.classList.toggle("dim", m !== "cq" && !r.call);
+    bt.classList.toggle("dim", (m !== "cq" && !r.call) || (r.var === "olivia" && lastRadio === "QDX"));
     bt.classList.toggle("sending", !!tx.keyed && m === rttyMacro);
   });
   const stop = document.getElementById("rtty-stop");
@@ -9432,17 +9938,48 @@ async function rttySend(body, poll = true) {
 
 /* ⭐ THE MODE BOARD - see the CSS note. Same destinations as the Switch-to
    links (set_screen), Esc or a click on
-   the empty background closes it without choosing. */
-function modeBoardOpen() { const b = document.getElementById("mode-board"); if (b) b.hidden = false; }
-function modeBoardClose() { const b = document.getElementById("mode-board"); if (b) b.hidden = true; }
+   the empty background closes it without choosing.
+
+   ONE BOARD, NOT TWO (operator, 2026-12-27): it is open on the Tab5 and in
+   every browser at the same time, also at start-up. The device owns the state
+   (s.mode_board). A change made here shows at once, and polls that still
+   report the old state are ignored until the Tab5 has followed, 5 s at most. */
+let mbWant = null, mbWantUntil = 0, mbReady = true;
+function modeBoardShow(on) { const b = document.getElementById("mode-board"); if (b) b.hidden = !on; if (!on) modeBoardSplash(false); }
+/* Click the name: the start-up splash. Click again (or Esc): gone. This browser
+   only, as a tap on the Tab5 shows it only there. */
+function modeBoardSplash(on) { const p = document.getElementById("mb-splash"); if (p) p.hidden = !on; }
+function modeBoardWant(on) { modeBoardShow(on); mbWant = on; mbWantUntil = Date.now() + 5000; }
+function modeBoardStarting() {
+  if (!mbReady) cmdRefusalShow({ error: "The Tab5 is still starting. Try again in a few seconds." });
+  return !mbReady;
+}
+function modeBoardOpen() { modeBoardWant(true); sendCmd({ action: "mode_board", open: true }); }
+function modeBoardClose() {
+  const b = document.getElementById("mode-board");
+  if (!b || b.hidden || modeBoardStarting()) return;
+  modeBoardWant(false);
+  sendCmd({ action: "mode_board", open: false });
+}
 function modeBoardSync(s) {
-  /* The corner pill is the Panadapter's door only: CW and the RTTY family show
-     the spectrum too, but they have their MODE heading. */
+  /* The corner pill: Panadapter only. Every other page has its MODE heading,
+     which opens the board - CW too (operator, 2026-12-23). */
   const pill = document.getElementById("modes-btn");
   if (pill) pill.style.display = (s.screen || "panadapter") === "panadapter" ? "" : "none";
+  mbReady = s.home_ready !== false;
+  if (typeof s.mode_board === "boolean") {
+    if (mbWant !== null && (s.mode_board === mbWant || Date.now() >= mbWantUntil)) mbWant = null;
+    if (mbWant === null) modeBoardShow(s.mode_board);
+  }
   const b = document.getElementById("mode-board");
   if (!b || b.hidden) return;
-  const page = s.rtty_var || s.screen || "panadapter";
+  const st = document.getElementById("mb-status");   /* the Tab5's own words, 0..3 = mb_status_paint() */
+  st.hidden = !s.home_status;
+  st.lastElementChild.textContent = s.home_status || "";
+  st.classList.toggle("starting", s.home_state === 0);
+  st.classList.toggle("act", s.home_state === 1 || s.home_state === 2);
+  document.getElementById("mb-splash-by").textContent = s.splash_by || "";
+  const page = (s.screen === "rtty" && s.rtty_var) || s.screen || "panadapter"; /* rtty_var keeps its last value on other pages */
   b.querySelectorAll(".mb-tile").forEach((t) => {
     const k = t.dataset.screen;
     const here = page === "ft8" ? k === ft8Proto().toLowerCase() : k === page;
@@ -9454,13 +9991,18 @@ function modeBoardSync(s) {
   if (!b) return;
   const mbtn = document.getElementById("modes-btn");
   if (mbtn) mbtn.addEventListener("click", modeBoardOpen);
+  document.getElementById("mb-brand").addEventListener("click", () => modeBoardSplash(true));
+  document.getElementById("mb-splash").addEventListener("click", () => modeBoardSplash(false));
   b.addEventListener("click", async (e) => {
     const t = e.target.closest(".mb-tile");
     if (!t) { if (e.target === b || e.target.classList.contains("mb-wrap")) modeBoardClose(); return; }
-    modeBoardClose();
-    await sendCmd({ action: "set_screen", screen: t.dataset.screen }, { quiet: true });
+    if (modeBoardStarting()) return;
+    modeBoardWant(false);   /* set_screen closes the Tab5's board too */
+    const r = await sendCmd({ action: "set_screen", screen: t.dataset.screen });
+    if (r && r.ok === false) { mbWant = null; modeBoardShow(true); }   /* refused: still choosing */
   });
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") modeBoardClose(); });
+  document.addEventListener("keydown", (e) => { if (e.key !== "Escape") return;
+    if (!document.getElementById("mb-splash").hidden) modeBoardSplash(false); else modeBoardClose(); });
 })();
 
 (function wireScreenLinks() {
@@ -9632,8 +10174,27 @@ function buildBwDropdown() {
   const isCW  = m.indexOf("CW")  >= 0;
   const isSSB = m.indexOf("USB") >= 0 || m.indexOf("LSB") >= 0;
   const isAM  = m.indexOf("AM")  >= 0;
+  /* QDX: the Tab5's own filter, so the Tab5's own lists - qdx_cw_bw and
+     qdx_ssb_bw in ui.c bw_popup_open(). Keep the two in step. The QMX lists
+     below are the radio's and are wrong for a QDX (N8MH 2026-12-05: the Tab5
+     offered up to 1.0 kHz, the web page stopped at 500 Hz). */
+  const qdx = (lastRadio === "QDX");
 
-  if (isCW) {
+  if (qdx && (isCW || isSSB)) {
+    const widths = isCW ? [50, 100, 200, 300, 500, 800, 1000]
+                        : [1800, 2100, 2400, 2700, 3000];
+    widths.forEach(w => {
+      const btn = document.createElement("button");
+      btn.textContent = w >= 1000 ? (w / 1000).toFixed(1) + " kHz" : w + " Hz";
+      if (Math.abs(lastPassbandHz - w) < 10) btn.classList.add("active");
+      btn.onclick = (e) => {
+        e.stopPropagation();
+        closeAllDropdowns();
+        sendCmd({ action: "set_bw", hz: w });
+      };
+      dd.appendChild(btn);
+    });
+  } else if (isCW) {
     /* Only the widths the RADIO has enabled (#350, Uwe DL8UG) - the same list
        the Tab5's own BW popup offers, from the same mask, so the two screens
        cannot disagree about what the radio will accept.
@@ -9915,6 +10476,8 @@ async function tick() {
        before anyone reads a stale wattage as a device fault. */
     updateOutPwrPill();
     lastQmxFw      = s.qmx_fw      || "";
+    lastRadio      = s.radio || "";
+    qdxSync();
     lastCwPitchHz  = s.cw_pitch_hz || 700;
     lastIfCalHz    = s.if_cal_hz   || 0;
     lastZoom       = s.zoom        || 1.0;
@@ -9952,7 +10515,7 @@ async function tick() {
          FT4 or JS8 "the button to select FT8 is greyed out"). The sub-mode is
          already here in lastFtProto, so ask the page which of the three it is
          and dim only that one. */
-      const page = s.rtty_var || s.screen || "panadapter";
+      const page = (s.screen === "rtty" && s.rtty_var) || s.screen || "panadapter"; /* rtty_var keeps its last value on other pages */
       const here = page === "ft8"
                  ? a.dataset.screen === ft8Proto().toLowerCase()
                  : a.dataset.screen === page;
@@ -9961,6 +10524,7 @@ async function tick() {
     modeBoardSync(s);
     picSync(s);
     tuneAntSync(s);
+    sweepSync(s);
     // #216 (Samuel W7STF): out of band the Tab5 keeps the strip and turns it
     // into a centre-detented coarse tuner, but the browser used to hide it
     // outright - the one place you most want a way back was the one place with
@@ -10052,6 +10616,7 @@ async function tick() {
           const pill = document.getElementById("pill-" + id);
           if (pill) pill.style.display = TOP_PILL_HIDDEN[id] ? "none" : "";
         }
+        if (TOP_PILL_HIDDEN.rit) ritArmed = false;   /* never armed out of sight */
         updateRitParkPill();   /* Park follows RIT's screen rule */
       }
       /* Mode is its own rule, not folded into the list above: it hides on
@@ -10186,7 +10751,7 @@ async function tick() {
         mb.title = pick
           ? "JS8 speed - click to change. Both stations must use the same one."
           : "";
-        if (!pick) js8SubmodeClose();
+        if (!pick && !(screen === "rtty" && rttyVarName === "psk31")) js8SubmodeClose();
       }
       /* ⭐ ONE element, relocated - not a second copy. On FT8 it joins the
          status box so the mode sits on the same line as "RX: N decoded"; on
@@ -11967,7 +12532,9 @@ function updateRitParkPill() {
      a parked one to put back. A control that says "nothing" all day trains
      you to stop reading it - the same rule the activation pill follows. */
   const canPark    = !!lastRitHz;
-  const canRestore = !canPark && !!lastRitParkedHz;
+  /* No Restore on the keyboard pages, they have no RIT. Park stays: it is the
+     only way here to stand down an offset that is still engaged. */
+  const canRestore = !canPark && !!lastRitParkedHz && lastScreen !== "rtty";
   /* Never on a decode page: RIT itself is hidden there (TOP_PILL_HIDDEN). */
   const decodePage = lastScreen === "ft8" || lastScreen === "wspr";
   pill.style.display = (!decodePage && (canPark || canRestore)) ? "" : "none";
@@ -12331,6 +12898,12 @@ function updateOutPwrPill() {
   const sameBand = outPwrInfo && typeof outPwrInfo.band === "string" &&
                    outPwrInfo.band.toUpperCase() === (lastBandStr || "").toUpperCase();
   document.getElementById("pwr-band").textContent = lastBandStr ? "(" + lastBandStr + ")" : "";
+  if (lastRadio === "QDX") {
+    sl.hidden = true;
+    val.classList.add("say");
+    val.textContent = "not available on a QDX";
+    return;
+  }
   const ok = !isKx3Port && outPwrInfo && outPwrInfo.calibrated && sameBand;
   const saying = Date.now() < pwrSayUntil;
   /* An uncalibrated band has no levels to offer, and a watts box there would
@@ -13443,9 +14016,12 @@ document.getElementById("wsjtx-udp-btn").addEventListener("click", async (e) => 
         pauseWs();
         try {
           const files = [];
-          for (const [url, name] of jobs) {
+          for (let [url, name] of jobs) {
             const r = await fetch(url, { cache: "no-store" });
             if (!r.ok) throw new Error(name + ": HTTP " + r.status);
+            /* The server names the file (qdx-log.txt on a QDX), so take it. */
+            const cd = /filename=([^;]+)/.exec(r.headers.get("Content-Disposition") || "");
+            if (cd) name = cd[1].trim();
             const u8 = new Uint8Array(await r.arrayBuffer());
             if (!u8.length) throw new Error(name + ": empty");
             files.push([name, u8]);
@@ -13735,13 +14311,14 @@ function passbandBins() {
    needing a power cycle (#74). That is why installing and restarting are two
    separate steps: the operator picks the moment. */
 async function otaInstall(latest) {
+  if (isKx3Port) return;
   const msg = "Download and install " + (latest || "the latest firmware") + "?" + "\n" + "\n"
             + "It installs in the background and does NOT restart on its own - "
             + "you choose when." + "\n" + "\n"
             + "The Tab5 screen may flicker while it writes. That is normal." + "\n" + "\n"
             + "Your settings, QSO log and LoTW certificate are not touched.";
   if (!confirm(msg)) return;
-  const url = "https://github.com/SteffenLav/qmx-panadapter/releases/download/"
+  const url = "https://github.com/SteffenLav/QRP-Atlas/releases/download/"
             + latest + "/qmx_panadapter.bin";
   const r = await sendCmd({ action: "ota_install", url: url }, { quiet: true }); /* T207: shows the reason in place, so no banner too */
   if (r && r.ok === false) alert("Cannot update right now:" + "\n" + "\n" + (r.error || "unknown reason"));
@@ -13859,13 +14436,17 @@ function paintUpdateNotice(s) {
   const ota = u.ota || "idle";
   checkPageIsStale(u.running);
 
-  /* This branch has its own release stream.  Showing the upstream QMX update
-     action would offer an image the KX3 build intentionally refuses. */
+  // KX3 firmware changes require confirmation on the Tab5 itself.
   if (isKx3Port) {
-    el.textContent = s.tab5_fw || u.running || "";
-    el.style.color = "";
+    const target = u.ota_ver || u.latest || "";
+    el.textContent = ota === "running" ? "Updating " + (u.ota_pct || 0) + "%" :
+                     ota === "done" ? target + " ready on Tab5" :
+                     ota === "failed" ? "Update failed" :
+                     u.available ? "Update " + target : s.tab5_fw || u.running || "";
+    el.style.color = ota === "failed" ? "#ff6060" : ota === "done" ? "#8fe0a0" :
+                     u.available ? "#40d8e0" : "";
     el.style.cursor = "";
-    el.title = "KX3 port firmware";
+    el.title = "Tap the version on the Tab5 to manage KX3 firmware";
     el.onclick = null;
     return;
   }
@@ -14232,6 +14813,24 @@ function drawBandplanOob(ctx, W, H, dpr) {
     if (lastScreen === "rtty" && lastBandplan) bpRttyFrozen = bpRttyTrack(lastBandplan);
     canvas.setPointerCapture(e.pointerId);
     e.preventDefault();
+    /* The slider goes to the pointer on the press, as ui.c does; a drag then
+       continues from there. Not out of band: a tapped x has no meaning. */
+    if (lastBandplan) {
+      const rect = canvas.getBoundingClientRect();
+      const r = bpEffectiveRange(lastBandplan);
+      const hz = clamp(r.lo + (startX - rect.left) * (r.hi - r.lo) / rect.width);
+      if (lastView && typeof lastView.span === "number") {
+        const d = hz - lastFreqHz;
+        lastView = { ...lastView, lo: lastView.lo + d, hi: lastView.hi + d,
+                     capLo: (typeof lastView.capLo === "number") ? lastView.capLo + d : lastView.capLo,
+                     capHi: (typeof lastView.capHi === "number") ? lastView.capHi + d : lastView.capHi };
+        startCenter = targetCenter = lastView.lo + lastView.span / 2;
+      } else {
+        startCenter = targetCenter = hz;
+      }
+      startFreq = targetHz = hz;
+      commit(hz);
+    }
   });
 
   canvas.addEventListener("pointermove", (e) => {
@@ -14241,6 +14840,9 @@ function drawBandplanOob(ctx, W, H, dpr) {
       if (dx > -BP_DRAG_THRESHOLD_PX && dx < BP_DRAG_THRESHOLD_PX) return;
       bpDragging = true;
       canvas.classList.add("dragging");
+      /* The device has usually reported the new window by now; start from it. */
+      if (lastBandplan && lastView && typeof lastView.span === "number")
+        startCenter = lastView.lo + lastView.span / 2;
     }
     const rectW = canvas.getBoundingClientRect().width;
 
@@ -14347,11 +14949,6 @@ function drawBandplanOob(ctx, W, H, dpr) {
       bpDragging = false;      /* before the fade starts, or alpha stays pinned at 0 */
       bpStartFade();
       commitCenter(targetCenter);
-    } else {
-      const rect = canvas.getBoundingClientRect();
-      const r = bpEffectiveRange(lastBandplan);
-      const hzPerPx = (r.hi - r.lo) / rect.width;
-      commit(clamp(r.lo + (startX - rect.left) * hzPerPx));
     }
     bpDragging = false;
     bpRttyFrozen = null;   /* commit*() above drew with the frozen track; the next poll recomputes */
@@ -14596,6 +15193,28 @@ function drawPassbandEdges(sctx, W, H) {
   sctx.globalAlpha = prev;
 }
 
+/* The filled trace, for both spectrum modes. yAt(px) = the y, null = no data there.
+   Each run of columns with data is its own shape, closed straight down at BOTH
+   ends. It used to start at the first trace point and close from the bottom right
+   corner: with a signal at the left edge that closing line was a green slope
+   across the whole view (operator 2026-12-28, NAVTEX at zoom 4.7). A run before a
+   gap was not filled at all, and the trace line was drawn across the gap. */
+function drawTraceFilled(sctx, W, H, yAt) {
+  const line = new Path2D(), area = new Path2D();
+  let open = false;
+  for (let i = 0; i <= W; i++) {
+    const y = i < W ? yAt(i) : null;
+    if (y === null) {
+      if (open) { area.lineTo(i - 1, H); area.closePath(); open = false; }
+      continue;
+    }
+    if (!open) { line.moveTo(i, y); area.moveTo(i, H); open = true; } else line.lineTo(i, y);
+    area.lineTo(i, y);
+  }
+  sctx.fillStyle = "#003800"; sctx.fill(area);
+  sctx.strokeStyle = "#07e007"; sctx.lineWidth = 1.5; sctx.stroke(line);
+}
+
 function drawSpectrumFlat(bytes) {
   if (isKx3Port) {
     if (!specSmoothReady) {
@@ -14667,20 +15286,9 @@ function drawSpectrumFlat(bytes) {
 
   drawNoDataHatch(sctx, W, H);
 
-  sctx.beginPath();
-  let penDown = false;
-  for (let i = 0; i < W; i++) {
-    const y = yOf(i);
-    if (y === null) { if (penDown) { sctx.stroke(); sctx.beginPath(); penDown = false; } continue; }
-    if (!penDown) { sctx.moveTo(i, y); penDown = true; } else sctx.lineTo(i, y);
-  }
-  sctx.lineTo(W, H); sctx.closePath();
-  sctx.fillStyle = "#003800"; sctx.fill();
+  drawTraceFilled(sctx, W, H, yOf);
 
   const peakOnF = peakBegin(W, H, "flat|" + (frameDialHz || radioFreqHz) + "|" + lastZoom + "|" + lastPanBins + "|" + lastZoomDecim);
-  sctx.beginPath(); sctx.moveTo(0, yOf(0));
-  for (let i = 1; i < W; i++) sctx.lineTo(i, yOf(i));
-  sctx.strokeStyle = "#07e007"; sctx.lineWidth = 1.5; sctx.stroke();
   if (peakOnF) { for (let i = 0; i < W; i++) peakFeed(i, yOf(i)); peakStroke(W); }
 
   drawPassbandEdges(sctx, W, H);
@@ -14739,25 +15347,10 @@ function drawSpectrumRaw(bytes) {
 
   drawNoDataHatch(sctx, W, H);
 
-  sctx.beginPath(); sctx.moveTo(0, H);
-  for (let i = 0; i < W; i++) {
-    const b = getBinR(i);
-    if (b === null) { sctx.stroke(); sctx.beginPath(); continue; }  /* leave it empty */
-    sctx.lineTo(i, byteY(bytes[b]));
-  }
-  sctx.lineTo(W, H); sctx.closePath();
-  sctx.fillStyle = "#003800"; sctx.fill();
-
-  sctx.beginPath();
-  sctx.moveTo(0, byteY(bytes[getBinR(0)]));
-  for (let i = 1; i < W; i++)
-    sctx.lineTo(i, byteY(bytes[getBinR(i)]));
-  sctx.strokeStyle = "#07e007"; sctx.lineWidth = 1.5; sctx.stroke();
+  const yOfR = (px) => { const b = getBinR(px); return b === null ? null : byteY(bytes[b]); };
+  drawTraceFilled(sctx, W, H, yOfR);
   if (peakBegin(W, H, "raw|" + (frameDialHz || radioFreqHz) + "|" + lastZoom + "|" + lastPanBins + "|" + lastZoomDecim + "|" + rng.lo + "|" + rng.hi)) {
-    for (let i = 0; i < W; i++) {
-      const b = getBinR(i);
-      peakFeed(i, b === null ? null : byteY(bytes[b]));
-    }
+    for (let i = 0; i < W; i++) peakFeed(i, yOfR(i));
     peakStroke(W);
   }
 
@@ -15372,10 +15965,11 @@ async function termOpenModal() {
     document.getElementById("term-err").innerHTML =
       "<b>The radio is not offering a second USB serial port.</b> It is off by default.<br><br>" +
       "On the QMX, set:<br>" +
-      "<pre style='margin:6px 0 6px 12px; color:#ffd090;'>System config\n" +
-      "  &rarr; GPS &amp; Ser. ports\n" +
-      "    &rarr; USB serial ports\n" +
-      "      &rarr; 2</pre>" +
+      "<pre style='margin:6px 0 6px 12px; color:#ffd090;'>Configuration\n" +
+      "  &rarr; System config\n" +
+      "    &rarr; GPS &amp; Ser. ports\n" +
+      "      &rarr; USB serial ports\n" +
+      "        &rarr; 2</pre>" +
       "You only have to do this once &mdash; it survives a power cycle. Then reopen this page.<br><br>" +
       "<span style='color:#c0c0c0;'>The panadapter keeps working while you are in the radio's menus, " +
       "because they run on different ports.</span><br><br>" +
@@ -15584,7 +16178,8 @@ async function gpsPoll() {
     gpsShowGrid(false);
     gpsMsg("No GPS receiver is setting the clock, so there is nothing to show. "
          + "The clock is on NTP, the on-board RTC, FT8 or whatever you set by hand. "
-         + "Attach a Module GPS or a Unit GPS, or let the QMX's own receiver take over.");
+         + (lastRadio === "QDX" ? "Attach a Module GPS or a Unit GPS."
+            : "Attach a Module GPS or a Unit GPS, or let the QMX's own receiver take over."));
     return;
   }
 
@@ -17383,7 +17978,7 @@ connectWs();
     j.slots.forEach((s, i) => {
       const r = rows.children[i];
       r.querySelector(".len").textContent = j.sending === i + 1 ? "ON AIR" : s.seconds ? s.seconds + " s" : "empty";
-      const can = s.seconds > 0 && !j.sending;
+      const can = s.seconds > 0 && !j.sending && lastRadio !== "QDX";   /* a QDX cannot send voice */
       r.querySelector(".play").disabled = !s.seconds;
       r.querySelector(".send").disabled = !can;
     });

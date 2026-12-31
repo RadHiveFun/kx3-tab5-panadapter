@@ -3,6 +3,7 @@
 #include "util/mem_ledger.h"   // DMA-pool bracket, 2026-10-04
 #include "util/hosted_watchdog.h"   // when the link is declared dead
 #include "ui.h"                       // ui_toast_ms - the operator has to be told
+#include "cat/cat.h"                  // cat_radio_name - the toast names the attached radio
 #include "settings.h"
 #include "net/mdns_svc.h"   // qmx.local, announced once we have an IP
 #include <stdbool.h>
@@ -1094,10 +1095,10 @@ static hosted_wd_t s_hosted_wd;
 static void hosted_relink(void)
 {
     ESP_LOGE(TAG, "the hosted WiFi link is not answering and cannot be revived "
-                  "in place - restart the Tab5 to bring WiFi back. (Your QMX "
+                  "in place - restart the Tab5 to bring WiFi back. (Your radio "
                   "will need a power cycle after the restart, as always.)");
     ui_toast_ms("WiFi has stopped answering and cannot be restarted on its own. "
-                "Restart the Tab5 to bring it back - your QMX will need a power "
+                "Restart the Tab5 to bring it back - your radio will need a power "
                 "cycle afterwards.", 15000);
 }
 
@@ -1302,8 +1303,11 @@ static void wifi_task(void *arg)
                 ESP_LOGE(TAG, "silent-connect watchdog: %d re-issued connects got no "
                               "answer from the WiFi co-processor - a restart is needed",
                          WIFI_SILENT_MAX_KICKS);
-                ui_toast_ms("WiFi is not answering. Restart the Tab5 to bring it back - "
-                            "your QMX will need a power cycle afterwards.", 15000);
+                char wmsg[128];
+                snprintf(wmsg, sizeof wmsg, "WiFi is not answering. Restart the Tab5 to bring "
+                         "it back - your %s will need a power cycle afterwards.",
+                         cat_radio_name());
+                ui_toast_ms(wmsg, 15000);
             }
         }
 

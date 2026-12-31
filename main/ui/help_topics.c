@@ -121,7 +121,7 @@ static const help_entry_t s_topics[] = {
     { HELP_TROUBLE_WIFI,        "reference/troubleshooting.md", "WiFi won't connect",        "WiFi problems"        },
     { HELP_TROUBLE_NO_DECODES,  "reference/troubleshooting.md", "decoding is slow or stops", "No FT8 decodes"       },
     { HELP_TROUBLE_TIME,        "reference/troubleshooting.md", "Time is wrong",             "Clock is wrong"       },
-    { HELP_TROUBLE_NO_TX,       "reference/troubleshooting.md", "doesn't key the QMX",       "TX not keying"        },
+    { HELP_TROUBLE_NO_TX,       "reference/troubleshooting.md", "doesn't key the radio",       "TX not keying"        },
     { HELP_TROUBLE_FLAT,        "reference/troubleshooting.md", "Spectrum is flat",          "No signal on screen"  },
     { HELP_TROUBLE_IQ,          "reference/troubleshooting.md", "shifted/mirrored",          "Spectrum looks wrong" },
     { HELP_SD_BENEFITS,         "guide/settings.md",            "Benefits of a microSD card","microSD benefits"     },
@@ -356,6 +356,12 @@ int help_triage_collect(help_triage_row_t *out, int max)
                                  c->topic == HELP_LOGGING || c->topic == HELP_UPLOADS;
 #endif
             if (!on_this_screen) continue;
+            /* QDX: topics about what only a QMX has - SWR protection (a QDX
+             * reports no SWR), and its own menus. From Mark Hammond N8MH's
+             * M8b (c3d085d6), less the TX and Tune rows: a QDX transmits now. */
+            if (cat_is_qdx() && (c->topic == HELP_SWR_PROTECTION ||
+                                 c->topic == HELP_RELEASE_RADIO  ||
+                                 c->topic == HELP_RADIO_MENUS)) continue;
             bool now = c->happening_now ? c->happening_now() : false;
             if (now != want_flagged) continue;
             out[n].topic   = c->topic;

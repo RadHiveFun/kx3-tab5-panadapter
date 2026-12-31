@@ -16,6 +16,7 @@
 #include <time.h>
 #include <sys/time.h>
 #include <stdbool.h>
+#include "esp_attr.h"
 #include "esp_timer.h"
 
 #include "esp_log.h"
@@ -646,6 +647,7 @@ static void js8_tx_bar_sync(void);
  * presses them too and needs the refusal text - see their definitions. */
 static bool js8_send_snr(char *out, size_t out_len);
 static bool js8_send_grid(char *out, size_t out_len);
+static bool js8_send_hb(char *out, size_t out_len);
 /* The macro SHEET's sends - every directive that is not the report or the
  * grid. One worker for both surfaces, same as the two above. */
 static bool js8_send_directive(const char *cmd_text, char *out, size_t out_len);
@@ -1617,8 +1619,8 @@ static volatile bool s_web_js8_flush_pending;
 static char          s_web_ftx_text[256];
 static volatile bool s_web_ftx_pending;
 static char          s_web_ftx_result[64];
-/* The JS8 SNR/GRID macros from the browser. -1 = nothing pending, 0 = SNR,
- * 1 = GRID. Same deferral and the same reason as the free text above. */
+/* The JS8 SNR/GRID/HB macros from the browser. -1 = nothing pending, 0 = SNR,
+ * 1 = GRID, 2 = HB. Same deferral and the same reason as the free text above. */
 static volatile int  s_web_js8_macro = -1;
 /* The macro SHEET's directive, from the browser. A STRING rather than an
  * index, for the same reason js8_send_directive() takes one: there is no
@@ -2270,16 +2272,19 @@ static void t_clock_cb(lv_timer_t *t)
         s_web_js8_macro = -1;
         if (!js8_mode_now()) {
             web_result_set("Not in JS8 mode");
-        } else if (!js8_target_any()) {
-            web_result_set("Click a station first");
         } else {
-            /* ⛔ REPORT WHAT HAPPENED, not that it was asked for. The arm can
+            /* No check for a selected station here. SNR also answers a station
+             * that ASKED, and HB needs no station; a check here refused both.
+             * Each worker decides for itself and says why.
+             *
+             * ⛔ REPORT WHAT HAPPENED, not that it was asked for. The arm can
              * still be refused (busy, station aged out of the heard table, no
              * grid set) and the browser operator is the one person who cannot
              * see the radio - so the refusal is the message, verbatim. */
             char msg[80];
             bool ok = (which == 0) ? js8_send_snr(msg, sizeof(msg))
-                                   : js8_send_grid(msg, sizeof(msg));
+                    : (which == 1) ? js8_send_grid(msg, sizeof(msg))
+                                   : js8_send_hb(msg, sizeof(msg));
             web_result_set("%s%s", ok ? "" : "Refused: ", msg);
         }
     }
@@ -2342,7 +2347,12 @@ static void t_clock_cb(lv_timer_t *t)
     // Web reply request: consumed even when FT8 is not up, same reasoning as the
     // CQ flag - a stale TX request firing minutes later, unasked, is the one
     // failure mode this deferral must never have.
-    if (s_web_preset_hz) {
+    /* ⛔ THE PAGE FIRST, THEN THE PRESET. set_screen queues both and two timers
+     * drain them. When this one won, the page switch then restored the FT8
+     * page's saved dial over the preset: "FT8" sat on 14.080 for its first
+     * slot, and the page left behind saved 14.074 as its own dial (bench1,
+     * 2026-12-27). Any radio, not only a QDX. */
+    if (s_web_preset_hz && !ui_page_switch_pending()) {
         uint32_t hz  = s_web_preset_hz;
         ft8_op_mode_t mode = s_web_preset_mode;
         s_web_preset_hz = 0;                    // consume before acting
@@ -2371,8 +2381,16 @@ static void t_clock_cb(lv_timer_t *t)
             // the API agree with it. A band with no standard frequency for that
             // protocol keeps the current dial rather than jumping bands.
             uint32_t want = calling_freq_for(mode, hz);
+            /* A dial on no amateur band (NAVTEX, WeFax, broadcast) has no calling
+             * frequency, so FT8 opened on 8415.5 kHz after NAVTEX and stored that
+             * as its own dial (bench1, 2026-12-28). Go to the band this mode was
+             * last on, or 20 m. FT8 has an entry for every band, hence the test. */
+            if (!want && !calling_freq_for(FT8_OP_MODE_FT8, hz)) {
+                want = calling_freq_for(mode, settings_get_ftx_freq_hz((uint8_t)mode));
+                if (!want) want = calling_freq_for(mode, 14074000u);
+            }
             if (want && want != hz) {
-                ESP_LOGW(TAG, "API preset: %s calling frequency on this band is %lu Hz",
+                ESP_LOGW(TAG, "API preset: %s calling frequency is %lu Hz",
                          ftx_protocol_name(mode_protocol(mode)), (unsigned long)want);
                 hz = want;
             }
@@ -2810,8 +2828,8 @@ static void t_clock_cb(lv_timer_t *t)
             // very first burst. Aligned under s_lbl_tx each tick so it follows
             // the (variable-height) TRANSMITTING text.
             float pw = -1.0f, sw = -1.0f;
-            (void)ft8_tx_get_last_power_swr(&pw, &sw);
-            if (s_lbl_tx_pswr && pw >= 0.0f && sw >= 0.0f) {
+            const float age = ft8_tx_get_last_power_swr(&pw, &sw);   /* < 0: none from this radio */
+            if (s_lbl_tx_pswr && age >= 0.0f && pw >= 0.0f && sw >= 0.0f) {
                 char pswr[40];
                 snprintf(pswr, sizeof(pswr), "PWR %.1fW  SWR %.2f", (double)pw, (double)sw);
                 lv_label_set_text(s_lbl_tx_pswr, pswr);
@@ -3333,7 +3351,7 @@ void ft8_screen_view_cancel_freetext(void)
 
 void ft8_screen_view_request_js8_macro(int which)
 {
-    if (which != 0 && which != 1) return;
+    if (which < 0 || which > 2) return;
     s_web_js8_macro = which;
 }
 
@@ -3836,7 +3854,21 @@ static void submode_popup_close(void)
     if (s_submode_popup) { lv_obj_del(s_submode_popup); s_submode_popup = NULL; }
 }
 
-static void submode_overlay_cb(lv_event_t *e) { (void)e; submode_popup_close(); }
+/* A second tap on the title, while the list is open, goes on to the mode
+ * board (operator, 2026-12-22) - the same two taps as the browser heading.
+ * The overlay covers the title, so the tap arrives here. */
+static void submode_overlay_cb(lv_event_t *e)
+{
+    (void)e;
+    lv_point_t p = { 0, 0 };
+    lv_indev_t *in = lv_indev_active();
+    if (in) lv_indev_get_point(in, &p);
+    lv_area_t a = { 0 };
+    if (s_lbl_mode_hit) lv_obj_get_coords(s_lbl_mode_hit, &a);
+    submode_popup_close();
+    if (s_lbl_mode_hit && p.x >= a.x1 && p.x <= a.x2 && p.y >= a.y1 && p.y <= a.y2)
+        ui_left_drawer_open();
+}
 
 static void submode_pick_cb(lv_event_t *e)
 {
@@ -4124,7 +4156,7 @@ static void ft8_freq_label_clicked_cb(lv_event_t *e);
  * what makes a global hit test possible at all. */
 #define PRESET_MAX_ROWS 48
 
-static struct {
+static EXT_RAM_BSS_ATTR struct {
     lv_obj_t     *btn;
     lv_obj_t     *lbl;
     uint32_t      hz;
@@ -4590,6 +4622,7 @@ static void conv_row_clicked_cb(lv_event_t *e)
     if (row < 0 || row >= JS8_PAGE_ROWS) return;
     int mi = s_conv->row_msg[row];
     if (mi < 0 || mi >= JS8_CHAT_MAX_MSGS) return;
+    if (s_conv->msgs[mi].mine) return;      /* our own message - no target */
     const char *call = s_conv->msgs[mi].sender;
     if (!call || !call[0]) {
         ui_toast("No callsign on that message");
@@ -4622,6 +4655,7 @@ static lv_obj_t *s_js8_chip;       /* who is selected; tap to clear */
 static lv_obj_t *s_js8_chip_lbl;
 static lv_obj_t *s_btn_js8_snr;
 static lv_obj_t *s_btn_js8_grid;
+static lv_obj_t *s_btn_js8_hb;     /* one heartbeat; needs no station, never greyed */
 
 /* Grey a macro button out when there is nobody to send it to. Disabled state
  * AND opacity: LV_STATE_DISABLED alone still looks pressable on this theme. */
@@ -4798,6 +4832,52 @@ static bool js8_send_grid(char *out, size_t out_len)
     return true;
 }
 
+/* HB: ONE heartbeat, "HB <me> <grid>" (GitHub issue 40, Hoshnasi). JS8Call
+ * stations with heartbeat acknowledgements on answer it with a report, so it
+ * shows who hears us without calling CQ.
+ *
+ * ⛔ ONE PRESS, ONE HEARTBEAT. Nothing repeats it - no timer, no CQ run. A
+ * periodic heartbeat is a transmitter that keys itself, and that is a
+ * different decision (docs/unattended-tx-inventory.md).
+ *
+ * The small settings accessors, not settings_load_all(): this holds an
+ * ft8_tx_request_t on taskLVGL - see js8_send_directive() below. */
+static bool js8_send_hb(char *out, size_t out_len)
+{
+    char my_call[FT8_CALL_MAX_LEN] = "";
+    char my_grid[12] = "";
+    settings_get_my_callsign(my_call, sizeof(my_call));
+    settings_get_my_grid(my_grid, sizeof(my_grid));
+    if (!my_call[0] || !my_grid[0]) {
+        snprintf(out, out_len, "Set your callsign and grid first");
+        return false;
+    }
+    char line[32];
+    snprintf(line, sizeof(line), "HB %s %.4s", my_call, my_grid);
+
+    ft8_tx_request_t req;
+    char err[64] = "";
+    if (!ft8_tx_build_request_text(line, ft8_tx_pick_heartbeat_tone_hz(), &req,
+                                   err, sizeof(err)) ||
+        !js8_arm_one(&req, err, sizeof(err))) {
+        snprintf(out, out_len, "%s", err[0] ? err : "Could not send the heartbeat");
+        ESP_LOGW(TAG, "JS8 HB refused: %s", err);
+        return false;
+    }
+    snprintf(out, out_len, "Armed: %s", req.display_text);
+    ESP_LOGI(TAG, "JS8 HB armed: '%s' @ %d Hz", req.display_text, req.audio_freq_hz);
+    return true;
+}
+
+static void js8_hb_btn_cb(lv_event_t *e)
+{
+    (void)e;
+    char msg[80];
+    bool ok = js8_send_hb(msg, sizeof(msg));
+    ui_toast(msg);
+    if (!ok && strstr(msg, "Set your")) identity_config_modal_show();
+}
+
 /* ⭐ EVERY OTHER DIRECTIVE - GRID? INFO? STATUS? HEARING? HW CPY? QSL AGN?
  * YES NO 73 RR73. One worker, called by the macro sheet on the Tab5 and by
  * /api/cmd from the browser, so a refusal reads the same on both.
@@ -4904,7 +4984,6 @@ static void js8_chip_cb(lv_event_t *e)
     (void)e;
     if (!js8_target_any()) return;
     js8_target_set(NULL);
-    ui_toast("Showing all stations");
     conv_repaint();
     js8_tx_bar_sync();
 }
@@ -4946,6 +5025,11 @@ static void conv_repaint(void)
      * are never created, so there is nothing to hide. */
     for (int r = 0; r < JS8_CONV_ROWS; r++) {
         if (s_conv_rows[r] && strcmp(s_conv->shown[r], s_conv->lines[r]) != 0) {
+            /* Our own transmissions in their own colour, all their rows. */
+            const int mi = s_conv->row_msg[r];
+            const bool mine = mi >= 0 && mi < have && s_conv->msgs[mi].mine;
+            lv_obj_set_style_text_color(s_conv_rows[r],
+                                        lv_color_hex(mine ? 0x7FD4FF : 0xD8D8D8), 0);
             lv_label_set_text(s_conv_rows[r], s_conv->lines[r]);
             memcpy(s_conv->shown[r], s_conv->lines[r], JS8_PAGE_COLS + 1);
         }
@@ -5089,30 +5173,35 @@ static void build_js8_tabs(void)
      * 400 px in this row, and the chip is where it does the most good: at
      * 136 px the target text was clipped to "> tap a stat..." on the glass
      * (2026-10-13) and had to be shortened to fit. The LABEL's width has to
-     * move with the object or it stays clipped at the old 136. */
+     * move with the object or it stays clipped at the old 136.
+     *
+     * Send HB took 144 px of that: the chip is 352..744. It stands LEFT of the
+     * chip because it is not addressed to the station the chip names; SNR and
+     * GRID, right of it, are. */
     {
         s_js8_chip = lv_obj_create(s_tabbar);
         lv_obj_remove_style_all(s_js8_chip);
-        lv_obj_set_size(s_js8_chip, 536, 40);
-        lv_obj_set_pos(s_js8_chip, 208, 2);
+        lv_obj_set_size(s_js8_chip, 392, 40);
+        lv_obj_set_pos(s_js8_chip, 352, 2);
         lv_obj_clear_flag(s_js8_chip, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(s_js8_chip, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(s_js8_chip, js8_chip_cb, LV_EVENT_CLICKED, NULL);
         s_js8_chip_lbl = lv_label_create(s_js8_chip);
         lv_label_set_long_mode(s_js8_chip_lbl, LV_LABEL_LONG_DOT);
-        lv_obj_set_width(s_js8_chip_lbl, 536);
+        lv_obj_set_width(s_js8_chip_lbl, 392);
         lv_obj_set_style_text_font(s_js8_chip_lbl, &lv_font_montserrat_20, 0);
         lv_obj_set_style_text_color(s_js8_chip_lbl, lv_color_hex(JS8_ACCENT_HEX), 0);
         lv_label_set_text(s_js8_chip_lbl, "> tap a station");
         lv_obj_center(s_js8_chip_lbl);
 
-        struct { lv_obj_t **out; const char *text; int x; lv_event_cb_t cb; } mac[2] = {
-            { &s_btn_js8_snr,  "SNR",  752, js8_snr_btn_cb  },
-            { &s_btn_js8_grid, "GRID", 852, js8_grid_btn_cb },
+        struct { lv_obj_t **out; const char *text; int x; int w; lv_event_cb_t cb; } mac[3] = {
+            { &s_btn_js8_hb,   "Send HB", 208, 136, js8_hb_btn_cb   },
+            { &s_btn_js8_snr,  "SNR",     752,  92, js8_snr_btn_cb  },
+            { &s_btn_js8_grid, "GRID",    852,  92, js8_grid_btn_cb },
         };
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < 3; i++) {
             lv_obj_t *b = lv_btn_create(s_tabbar);
-            lv_obj_set_size(b, 92, 40);
+            lv_obj_set_size(b, mac[i].w, 40);
             lv_obj_set_pos(b, mac[i].x, 2);
             lv_obj_set_style_radius(b, 6, 0);
             lv_obj_set_style_border_width(b, 2, 0);
@@ -5124,7 +5213,7 @@ static void build_js8_tabs(void)
             lv_label_set_text(l, mac[i].text);
             lv_obj_set_style_text_font(l, &lv_font_montserrat_24, 0);
             lv_obj_set_style_text_color(l, lv_color_hex(0xFFFFFF), 0);
-            lv_obj_set_width(l, 92);
+            lv_obj_set_width(l, mac[i].w);
             lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
             lv_obj_center(l);
             *mac[i].out = b;

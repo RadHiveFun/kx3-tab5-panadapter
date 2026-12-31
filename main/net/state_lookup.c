@@ -11,6 +11,7 @@
 // does, next to the account fields.
 #include "util/country.h"
 #include "state_lookup.h"
+#include "../kx3_identity.h"
 #include "state_parse.h"
 
 #include <ctype.h>
@@ -195,7 +196,7 @@ static bool http_get(const char *url, char *rx)
         .user_data = &r,
         .crt_bundle_attach = esp_crt_bundle_attach,
         .timeout_ms = 10000,
-        .user_agent = "qmx-panadapter",
+        .user_agent = KX3_PRODUCT,
     };
     esp_http_client_handle_t c = esp_http_client_init(&cfg);
     if (!c) return false;
@@ -265,7 +266,7 @@ static sp_result_t hamqth(const char *call, const char *tag, char *val, size_t v
         int64_t now = esp_timer_get_time() / 1000;
         if ((!s_hq_sid[0] || now - s_hq_sid_ms > HQ_SESSION_MS) && !hq_login(rx)) return SP_RETRY;
         char url[160];
-        snprintf(url, sizeof url, "https://www.hamqth.com/xml.php?id=%s&callsign=%s&prg=qmx-panadapter",
+        snprintf(url, sizeof url, "https://www.hamqth.com/xml.php?id=%s&callsign=%s&prg=" KX3_PRODUCT,
                  s_hq_sid, call);
         if (!http_get(url, rx)) return SP_RETRY;
         char err[96];

@@ -402,10 +402,16 @@ static void render_task(void *arg)
          * render 36.5 %. The search took 12.8 s, about twice its own compute;
          * T193's "search grew from 9.5 s to 13-16 s" was this task, not the
          * search. CW stays: that page shows the spectrum. */
+        /* QDX TX (Mark N8MH, 2026-11-19): paused while a QDX is keyed. It
+         * sends only zeros then, and the Panadapter page's redraw load starved
+         * the TX audio to ~44 k of 48 k samples/s - the QDX's "audio level too
+         * low" LED and 0-3 W on Tune. The floors re-seed after the burst
+         * (cat_qdx_tx_exit). */
         const ui_mode_t mode_now = ui_mode_get();
         bool pan_visible = (mode_now != UI_MODE_FT8) && (mode_now != UI_MODE_WSPR)
                            && !ui_any_overlay_active() && !ui_get_server_mode()
-                           && !ui_mode_holds_tx_spectrum(mode_now);
+                           && !ui_mode_holds_tx_spectrum(mode_now)
+                           && !cat_qdx_keyed() && !ui_freq_keypad_pauses_pan();
         bool have_spectrum = false;
 
         if (pan_visible) {

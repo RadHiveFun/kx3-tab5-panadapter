@@ -11,6 +11,7 @@
 #if defined(ESP_PLATFORM)
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
+#include "esp_attr.h"          /* EXT_RAM_BSS_ATTR */
 static int64_t wspr_now_us(void) { return esp_timer_get_time(); }
 /* The FFT/stage1/stage2 scratch below is hundreds of KB to ~1.3 MB - plain
  * malloc() leaves it to CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL's threshold
@@ -23,6 +24,7 @@ static void *wspr_big_alloc(size_t n) {
 }
 #else
 #include <time.h>
+#define EXT_RAM_BSS_ATTR       /* host harnesses: ordinary .bss */
 static int64_t wspr_now_us(void) {
     return (int64_t)((double)clock() * (1000000.0 / (double)CLOCKS_PER_SEC));
 }
@@ -975,13 +977,16 @@ static int is_legal_power(int dbm)
     return 0;
 }
 
-/* A clean decode converges fast — every genuine signal found in the
- * reference WAV (see wspr_decode.h) took 82-102 Fano cycles; the file's
- * own strongest candidate, which fails to decode plausibly (cause not
- * confirmed - frequency drift was tried and did NOT explain it, see
- * docs/wspr-phase1-status.md), took 49400. Picked with real margin: ~20x
- * the clean cluster's ceiling, far below any observed false-decode cycle
- * count. */
+/* ⛔ A SLOW DECODE IS NOT A WRONG ONE. Until 2026-12-27 anything above 2000
+ * Fano cycles was rejected outright. Measured on 17 recordings (68 stations
+ * confirmed by wsprd): ten stations were decoded CORRECTLY after 1212..32003
+ * cycles and thrown away here. The cycle count only says that the search had
+ * to back up often, which is what a weak or fading signal makes it do.
+ *
+ * What separates them is the audio. On 25 files at 200 frequencies each, wrong
+ * messages (494 of them) reached agree_soft 0.628 at most, and the slow or
+ * type 2/3 correct ones had 0.653 or more. So a slow decode must pass the
+ * stricter WSPR_AGREE_MIN_STRICT; a quick one the ordinary WSPR_AGREE_MIN. */
 #define WSPR_CYCLES_SUSPECT 2000
 
 /* ⛔ LEGAL IS NOT THE SAME AS PLAUSIBLE. The protocol allows 0..60 dBm, and
@@ -1040,6 +1045,9 @@ static int callsign_shape_ok(const char *call)
 {
     if (!call || !call[0]) return 0;
     if (call[0] == '0' || call[0] == '1') return 0;
+    /* No ITU prefix has two digits first (2E0, 3DA0, 4X1, 9A1 all have a letter
+     * second), but the encoding allows it: `446HOS`, `740UIU`, `805KIM`. */
+    if (call[0] <= '9' && call[1] >= '0' && call[1] <= '9') return 0;
     /* A real call has both: all-letters or all-digits is not a callsign. */
     int letters = 0, digits = 0;
     for (const char *c = call; *c; c++) {
@@ -1050,6 +1058,49 @@ static int callsign_shape_ok(const char *call)
     return letters > 0 && digits > 0;
 }
 
+#ifndef WSPR_AGREE_MIN_STRICT
+#define WSPR_AGREE_MIN_STRICT 0.64f     /* see WSPR_CYCLES_SUSPECT */
+#endif
+
+/* ---- CALLS HEARD, BY HASH ------------------------------------------------
+ *
+ * A type 3 message names its station only by a 15-bit hash, so the call has to
+ * have been heard in full before (types 1 and 2). Filled from accepted decodes
+ * only, oldest replaced first. 4 KB in PSRAM; used by the decode task only.
+ *
+ * ⛔ A HASH MATCH IS NOT PROOF: 256 calls in 32768 values give a stranger one
+ * chance in 128 of being named as somebody else. Where the call was heard with
+ * a grid, the first four characters must match too; otherwise it stays
+ * WSPR_CALL_UNKNOWN and is not reported. */
+#define WSPR_HEARD_MAX 256
+typedef struct { uint16_t hash; char call[WSPR_CALL_LEN]; char grid[5]; } wspr_heard_t;
+static EXT_RAM_BSS_ATTR wspr_heard_t s_heard[WSPR_HEARD_MAX];
+static int s_heard_next;
+
+static void heard_lookup(uint16_t hash, const char *grid6, char call_out[WSPR_CALL_LEN])
+{
+    for (int i = 0; i < WSPR_HEARD_MAX; i++) {
+        const wspr_heard_t *h = &s_heard[i];
+        if (!h->call[0] || h->hash != hash) continue;
+        if (h->grid[0] && strncmp(h->grid, grid6, 4) != 0) continue;
+        snprintf(call_out, WSPR_CALL_LEN, "%s", h->call);
+        return;
+    }
+}
+
+static void heard_add(const char *call, const char *grid)
+{
+    if (call[0] == '<' || strlen(grid) > 4) return;     /* that was a type 3 */
+    int at = -1;
+    for (int i = 0; i < WSPR_HEARD_MAX && at < 0; i++)
+        if (!strcmp(s_heard[i].call, call)) at = i;
+    if (at < 0) { at = s_heard_next; s_heard_next = (at + 1) % WSPR_HEARD_MAX; }
+    wspr_heard_t *h = &s_heard[at];
+    h->hash = wspr_call_hash(call);
+    snprintf(h->call, sizeof(h->call), "%s", call);
+    snprintf(h->grid, sizeof(h->grid), "%s", grid);
+}
+
 /* Runs the three shared plausibility checks (message shape, legal power
  * quantization, Fano convergence speed - see wspr_decode.h) and fills
  * *result if a decoded message passes all three. Shared by both decode
@@ -1057,14 +1108,14 @@ static int callsign_shape_ok(const char *call)
 /* Re-encode the decoded message and score it against the audio we received.
  * See wspr_decode_result_t for why this is the only check that can catch a
  * wrong codeword. Fills result->agree_hard / agree_soft. */
-static void score_agreement(const char *call, const char *grid, int dbm,
+static void score_agreement(const wspr_msg_bytes_t *msg,
                              wspr_tp_t tp[WSPR_NSYM][4], double noise_ref,
                              wspr_decode_result_t *result)
 {
     result->agree_hard = 0.0f;
     result->agree_soft = 0.0f;
     uint8_t tones[WSPR_NSYM];
-    if (!wspr_tones_from_message(call, grid, dbm, tones)) return;
+    wspr_tones_from_bits(msg, tones);
 
     /* The same soft symbol the decoder used, normalised the same way, so the
      * two numbers are directly comparable across captures and stations. */
@@ -1261,22 +1312,39 @@ static int accept_if_plausible(const wspr_msg_bytes_t *msg, unsigned int cycles,
                                 wspr_decode_result_t *result)
 {
     result->cycles = cycles;
-    char call[7], grid[5];
-    int dbm;
-    if (!wspr_unpack_message(msg, call, grid, &dbm)) return 0;
-    if (strlen(call) < 3) return 0;
-    if (!callsign_shape_ok(call)) return 0;
-    if (!is_legal_power(dbm)) return 0;
-    if (dbm > WSPR_PLAUSIBLE_MAX_DBM) return 0;
-    if (cycles > WSPR_CYCLES_SUSPECT) return 0;
-    wspr_msg_bytes_t repack;
-    if (!wspr_pack_message(call, grid, dbm, &repack)) return 0;
+    wspr_message_t m;
+    if (!wspr_unpack_any(msg, &m)) return 0;
+    if (m.type != 3) {
+        if (strlen(m.callsign) < 3) return 0;
+        /* Of a compound call, test the six-character call and not the add-on:
+         * `G6E/001AIV` starts well and is still impossible. */
+        const char *base = m.callsign, *slash = strchr(m.callsign, '/');
+        char left[WSPR_CALL_LEN];
+        if (slash && strlen(slash + 1) >= 3) base = slash + 1;
+        else if (slash) {
+            snprintf(left, sizeof(left), "%.*s", (int)(slash - m.callsign), m.callsign);
+            base = left;
+        }
+        if (!callsign_shape_ok(base)) return 0;
+    }
+    if (!is_legal_power(m.power_dbm)) return 0;
+    if (m.power_dbm > WSPR_PLAUSIBLE_MAX_DBM) return 0;
+    if (m.type == 1) {
+        wspr_msg_bytes_t repack;
+        if (!wspr_pack_message(m.callsign, m.grid, m.power_dbm, &repack)) return 0;
+    }
 
-    score_agreement(call, grid, dbm, tp, noise_ref, result);
+    score_agreement(msg, tp, noise_ref, result);
+    /* Types 2 and 3 have fewer fields that can look wrong, so they get the
+     * stricter test too. */
+    if ((cycles > WSPR_CYCLES_SUSPECT || m.type != 1) &&
+        result->agree_soft < WSPR_AGREE_MIN_STRICT) return 0;
 
-    strcpy(result->callsign, call);
-    strcpy(result->grid, grid);
-    result->power_dbm = dbm;
+    if (m.type == 3) heard_lookup(m.hash, m.grid, m.callsign);
+    snprintf(result->callsign, sizeof(result->callsign), "%s", m.callsign);
+    snprintf(result->grid, sizeof(result->grid), "%s", m.grid);
+    result->power_dbm = m.power_dbm;
+    result->msg = *msg;
     result->ok = 1;
     return 1;
 }
@@ -1388,8 +1456,8 @@ static int accept_if_plausible(const wspr_msg_bytes_t *msg, unsigned int cycles,
  *
  * The decode starves the capture task, so the window arms seconds late. A
  * WSPR transmission starts at +1 s, so it began BEFORE the window opened -
- * and the start-time search runs `for (dt = 0; dt <= slack_dec; ...)`, upward
- * only, so a negative DT cannot be reached. Every candidate then fails at
+ * and the start-time search ran upward from 0 only (fixed 2026-12-27, see
+ * WSPR_DT_MIN_DEC), so a negative DT cannot be reached. Every candidate then fails at
  * every DT and the Fano search runs to its ceiling, which is the
  * `cycles=1620001` on every line of those logs.
  *
@@ -1482,6 +1550,13 @@ static int accept_if_plausible(const wspr_msg_bytes_t *msg, unsigned int cycles,
 #endif
 #define WSPR_SOFT_DELTA   (WSPR_SOFT_DELTA_BITS * WSPR_METRIC_SCALE)
 
+/* Longest Fano search, in cycles per message bit (81 bits). It was 20000.
+ * Measured on the 17 recordings: 1000 costs at most one station and bounds the
+ * worst case at 81 thousand cycles per attempt instead of 1.6 million. */
+#ifndef WSPR_FANO_MAXC
+#define WSPR_FANO_MAXC 1000
+#endif
+
 /* Deep searches left this cycle - see WSPR_DEEP_MAX_PER_CYCLE. */
 static int s_deep_left = WSPR_DEEP_MAX_PER_CYCLE;
 /* The ration itself, settable at RUNTIME via the wspr_guards dev action.
@@ -1508,6 +1583,9 @@ int wspr_decode_get_deep_used(void)
     return used < 0 ? 0 : used;
 }
 
+static int decode_soft_symbols(const double fsym[WSPR_NSYM], wspr_tp_t tp[WSPR_NSYM][4],
+                               double noise_ref, wspr_decode_result_t *result);
+
 static int try_soft_decision(wspr_tp_t tp[WSPR_NSYM][4], double noise_ref,
                              wspr_decode_result_t *result)
 {
@@ -1532,7 +1610,83 @@ static int try_soft_decision(wspr_tp_t tp[WSPR_NSYM][4], double noise_ref,
         double a0 = sqrt(sync ? tp[i][1] : tp[i][0]);
         fsym[i] = a1 - a0;
     }
+    return decode_soft_symbols(fsym, tp, noise_ref, result);
+}
 
+/* ---- THREE SYMBOLS AT A TIME ---------------------------------------------
+ *
+ * WSPR is continuous-phase, so over a few symbols the phase of the signal is
+ * predictable. Detecting three symbols together therefore adds their voltages
+ * where the single-symbol detector above adds powers, which pays on a weak
+ * signal; it pays nothing when the phase moves within 2 s, which is why the
+ * single-symbol detector is still tried first. wsprd does the same (its
+ * "block demodulation").
+ *
+ * For each block all 8 data patterns are tried (the sync bit is known), and
+ * bit b gets max|sum| over the patterns with b=1 minus the same for b=0. The
+ * tone table starts every symbol at phase 0, so at a frequency offset df from
+ * the mixer the symbols differ by 2*pi*df*T; the tone spacing is 1/T and adds
+ * whole turns only. */
+#define WSPR_BLOCK 3
+static EXT_RAM_BSS_ATTR float s_corr[WSPR_NSYM][4][2];
+
+static void extract_tone_corr(const baseband_t *bb, const tone_tw_t *tw, long start_dec)
+{
+    WSPR_CORR_TICK(1);
+    for (int sym = 0; sym < WSPR_NSYM; sym++) {
+        const long base = start_dec + (long)sym * WSPR_DEC_SPS;
+        const long j0 = base < 0 ? -base : 0;
+        long j1 = WSPR_DEC_SPS;
+        if (base + j1 > bb->n) j1 = bb->n - base;
+        float re[4] = { 0 }, im[4] = { 0 };
+        for (long j = j0; j < j1; j++) {
+            const float xi = bb->i[base + j], xq = bb->q[base + j];
+            const float *c = tw->cos_tab[j], *s = tw->sin_tab[j];
+            for (int k = 0; k < 4; k++) {
+                re[k] += xi * c[k] + xq * s[k];
+                im[k] += xq * c[k] - xi * s[k];
+            }
+        }
+        for (int k = 0; k < 4; k++) { s_corr[sym][k][0] = re[k]; s_corr[sym][k][1] = im[k]; }
+    }
+}
+
+static int try_block_decision(const baseband_t *bb, const tone_tw_t *tw, long dt, double df,
+                              wspr_tp_t tp[WSPR_NSYM][4], double noise_ref,
+                              wspr_decode_result_t *result)
+{
+    extract_tone_corr(bb, tw, dt);
+    const double ph = 2.0 * M_PI * df * WSPR_DEC_SPS / WSPR_DEC_RATE_HZ;
+    float rc[WSPR_BLOCK], rs[WSPR_BLOCK];
+    for (int b = 0; b < WSPR_BLOCK; b++) {
+        rc[b] = (float)cos(ph * b);
+        rs[b] = (float)sin(ph * b);
+    }
+    double fsym[WSPR_NSYM];                       /* 162 = 54 blocks exactly */
+    for (int i = 0; i + WSPR_BLOCK <= WSPR_NSYM; i += WSPR_BLOCK) {
+        float best[WSPR_BLOCK][2] = { { 0 } };
+        for (int q = 0; q < (1 << WSPR_BLOCK); q++) {
+            float x = 0, y = 0;
+            for (int b = 0; b < WSPR_BLOCK; b++) {
+                const float *z = s_corr[i + b][wspr_sync_vector[i + b] + 2 * ((q >> b) & 1)];
+                x += z[0] * rc[b] + z[1] * rs[b];
+                y += z[1] * rc[b] - z[0] * rs[b];
+            }
+            const float p = sqrtf(x * x + y * y);
+            for (int b = 0; b < WSPR_BLOCK; b++) {
+                const int bit = (q >> b) & 1;
+                if (p > best[b][bit]) best[b][bit] = p;
+            }
+        }
+        for (int b = 0; b < WSPR_BLOCK; b++) fsym[i + b] = best[b][1] - best[b][0];
+    }
+    return decode_soft_symbols(fsym, tp, noise_ref, result);
+}
+
+/* The common second half: soft symbols (channel order) to message. */
+static int decode_soft_symbols(const double fsym[WSPR_NSYM], wspr_tp_t tp[WSPR_NSYM][4],
+                               double noise_ref, wspr_decode_result_t *result)
+{
     double sum = 0, sq = 0;
     for (int i = 0; i < WSPR_NSYM; i++) { sum += fsym[i]; sq += fsym[i] * fsym[i]; }
     double mean = sum / WSPR_NSYM;
@@ -1564,7 +1718,7 @@ static int try_soft_decision(wspr_tp_t tp[WSPR_NSYM][4], double noise_ref,
 
     wspr_msg_bytes_t msg;
     unsigned int metric = 0, cycles = 0;
-    if (!wspr_fano_decode_weighted(branch_metric, WSPR_SOFT_DELTA, 20000,
+    if (!wspr_fano_decode_weighted(branch_metric, WSPR_SOFT_DELTA, WSPR_FANO_MAXC,
                                    &msg, &metric, &cycles)) {
         result->cycles = cycles;
         return 0;
@@ -1605,130 +1759,23 @@ static int try_hard_decision(wspr_tp_t tp[WSPR_NSYM][4], double noise_ref,
     wspr_build_hard_metric_table(mettab);
     wspr_msg_bytes_t msg;
     unsigned int metric = 0, cycles = 0;
-    if (!wspr_fano_decode(soft, mettab, 2, 20000, &msg, &metric, &cycles)) {
+    if (!wspr_fano_decode(soft, mettab, 2, WSPR_FANO_MAXC, &msg, &metric, &cycles)) {
         result->cycles = cycles;
         return 0;
     }
     return accept_if_plausible(&msg, cycles, tp, noise_ref, result);
 }
 
-/* PER-SYMBOL reliability-weighted decision - targets a specific failure
- * mode the hard-decision path can't handle at all: real HF fading (QSB)
- * WITHIN a single 110 s transmission (test/wspr_diag_candidate0.c,
- * docs/wspr-phase1-status.md). A signal can be strong for half the
- * transmission and near-noise for the other half; hard-decision (and the
- * reverted per-CAPTURE soft table) both give every symbol the same
- * weight regardless of which half it came from, so ~40+ genuinely
- * unreliable symbols from the weak half poison the decode even though
- * the strong half alone would likely be enough.
- *
- * The fix: weight each symbol's contribution to the Fano metric by that
- * symbol's own LOCAL signal strength (smoothed over nearby symbols, since
- * fading is a slow, continuous envelope, not an independent per-symbol
- * event) relative to the capture's overall level. A symbol from a deep
- * fade contributes almost nothing either way; a symbol from a strong
- * stretch contributes with full confidence. This is a per-symbol analytic
- * formula, not a trained table (deliberately - the per-capture SOFT TABLE
- * attempt above regressed real data despite a careful synthetic
- * validation, and a formula that doesn't depend on matching a pre-trained
- * distribution shape is less exposed to that same synthetic/real
- * mismatch). Called as a FALLBACK, only when hard-decision doesn't
- * already produce a plausible result - see wspr_decode_candidate() -  so
- * candidates hard-decision already handles correctly can't regress. */
-static int try_weighted_decision(wspr_tp_t tp[WSPR_NSYM][4], double noise_ref,
-                             wspr_decode_result_t *result)
-{
-    double d_channel[WSPR_NSYM], power_channel[WSPR_NSYM];
-    for (int i = 0; i < WSPR_NSYM; i++) {
-        int sync = wspr_sync_vector[i];
-        double p_data1 = sync ? tp[i][3] : tp[i][2];
-        double p_data0 = sync ? tp[i][1] : tp[i][0];
-        d_channel[i] = p_data1 - p_data0;
-        power_channel[i] = tp[i][0] + tp[i][1] + tp[i][2] + tp[i][3];
-    }
+/* A per-symbol reliability-weighted decision stood here as a third attempt. It
+ * was removed 2026-12-27: with the block decision above it decodes nothing the
+ * others do not on the 17 recordings, and its six arrays of 162 doubles were
+ * the deepest stack use in the decoder. */
 
-    /* Smooth the power envelope over a window of neighboring symbols, IN
-     * TRANSMISSION-TIME (channel) ORDER - fading is a slow envelope over
-     * real time, and only channel order reflects real time; raw/encode
-     * order is scrambled by the interleaver. Window ~15 symbols (~10.2 s)
-     * - short enough to track fading on the timescale
-     * test/wspr_diag_candidate0.c actually observed (structure visible at
-     * ~18 s granularity), long enough to average out symbol-to-symbol
-     * jitter rather than chasing it. */
-    const int half_window = 7;
-    double smoothed[WSPR_NSYM];
-    for (int i = 0; i < WSPR_NSYM; i++) {
-        int lo = i - half_window, hi = i + half_window;
-        if (lo < 0) lo = 0;
-        if (hi > WSPR_NSYM - 1) hi = WSPR_NSYM - 1;
-        double sum = 0;
-        for (int j = lo; j <= hi; j++) sum += power_channel[j];
-        smoothed[i] = sum / (hi - lo + 1);
-    }
-
-    /* Reliability weight relative to the capture's own median smoothed
-     * power - median rather than mean so a handful of very strong or very
-     * weak symbols can't drag the reference point around. Clamped to keep
-     * the search numerically well-behaved (an unclamped near-zero weight
-     * would make a symbol contribute nothing at all rather than "very
-     * little", which loses information a genuinely marginal symbol might
-     * still carry). */
-    double sorted[WSPR_NSYM];
-    memcpy(sorted, smoothed, sizeof(sorted));
-    for (int i = 1; i < WSPR_NSYM; i++) { /* insertion sort - 162 elements, not worth qsort overhead */
-        double key = sorted[i];
-        int j = i - 1;
-        while (j >= 0 && sorted[j] > key) { sorted[j + 1] = sorted[j]; j--; }
-        sorted[j + 1] = key;
-    }
-    double median = sorted[WSPR_NSYM / 2];
-    if (median < 1e-9) median = 1e-9;
-
-    double weight_channel[WSPR_NSYM];
-    for (int i = 0; i < WSPR_NSYM; i++) {
-        double w = smoothed[i] / median;
-        if (w < 0.2) w = 0.2;
-        if (w > 3.0) w = 3.0;
-        weight_channel[i] = w;
-    }
-
-    double d_raw[WSPR_NSYM], weight_raw[WSPR_NSYM];
-    wspr_deinterleave_scores(d_channel, d_raw);
-    wspr_deinterleave_scores(weight_channel, weight_raw);
-
-    double abs_sum = 0;
-    for (int i = 0; i < WSPR_NSYM; i++) abs_sum += fabs(d_raw[i]);
-    double scale = abs_sum / WSPR_NSYM;
-    if (scale < 1e-9) scale = 1e-9;
-
-    /* ALPHA/BETA/CAP shape the metric the same way the hard-decision
-     * table's match=+1/mismatch=-3 does: BETA is a fixed per-symbol
-     * penalty ensuring an uninformative (near-zero D) symbol still nets
-     * negative for BOTH candidate bits (the Fano algorithm's structural
-     * requirement - see wspr_build_hard_metric_table()'s comment), and
-     * ALPHA sets how strongly a confident D actually moves the metric.
-     * weight[] then scales the WHOLE contribution - informative part and
-     * fixed penalty alike - so a low-reliability symbol's vote barely
-     * counts either way instead of confidently voting the wrong way. */
-    const double ALPHA = 6.0, BETA = 3.0, CAP = 4.0;
-    int branch_metric[WSPR_NSYM][2];
-    for (int i = 0; i < WSPR_NSYM; i++) {
-        double dn = d_raw[i] / scale;
-        if (dn > CAP) dn = CAP;
-        if (dn < -CAP) dn = -CAP;
-        double base = ALPHA * dn;
-        branch_metric[i][1] = (int)lround(weight_raw[i] * (base - BETA));
-        branch_metric[i][0] = (int)lround(weight_raw[i] * (-base - BETA));
-    }
-
-    wspr_msg_bytes_t msg;
-    unsigned int metric = 0, cycles = 0;
-    if (!wspr_fano_decode_weighted(branch_metric, 2, 20000, &msg, &metric, &cycles)) {
-        result->cycles = cycles;
-        return 0;
-    }
-    return accept_if_plausible(&msg, cycles, tp, noise_ref, result);
-}
+/* ⛔ THE START SEARCH GOES BELOW ZERO. A transmission that began before the
+ * capture did (our window armed late, or the sender's clock is fast) has its
+ * first symbols missing, but the code recovers them. Until 2026-12-27 the
+ * search began at 0 and such a station could not be found at all. */
+#define WSPR_DT_MIN_DEC (-(WSPR_DEC_RATE_HZ * 3 / 2))      /* -1.5 s */
 
 /* Local start-time refinement around `centre`, at the fine step. Shared by
  * the first pass and by the re-take after the frequency moves. */
@@ -1737,7 +1784,7 @@ static long refine_dt(const baseband_t *bb, const tone_tw_t *tw, long centre,
                        wspr_tp_t tp[WSPR_NSYM][4], double *best_score)
 {
     long lo = centre - span, hi = centre + span;
-    if (lo < 0) lo = 0;
+    if (lo < WSPR_DT_MIN_DEC) lo = WSPR_DT_MIN_DEC;
     if (hi > slack) hi = slack;
     long best = centre;
     for (long dt = lo; dt <= hi; dt += step) {
@@ -1817,7 +1864,7 @@ void wspr_decode_candidate(const int16_t *samples, long n, double f0_hz,
      * silently stop refining. Hence the single full-rate re-score at the
      * winning dt before refining, and hence the gate below reading a full-rate
      * number. */
-    for (long dt = 0; dt <= slack_dec; dt += coarse_step) {
+    for (long dt = WSPR_DT_MIN_DEC; dt <= slack_dec; dt += coarse_step) {
         extract_tone_powers_s(&bb, &tw, dt, tp, WSPR_COARSE_STRIDE);
         double s = sync_score(tp);
         if (s > best_score) { best_score = s; best_dt = dt; }
@@ -2004,7 +2051,7 @@ void wspr_decode_candidate(const int16_t *samples, long n, double f0_hz,
                  * frequency x lag x drift as one grid; this is the same idea
                  * on the two axes that matter here. */
                 double bs = -1e300; long bdt = 0;
-                for (long t = 0; t <= slack_dec; t += coarse_step) {
+                for (long t = WSPR_DT_MIN_DEC; t <= slack_dec; t += coarse_step) {
                     extract_tone_powers_s(&bb, &tw, t, tp, WSPR_DEEP_STRIDE);
                     const double s_t = sync_score(tp);
                     if (s_t > bs) { bs = s_t; bdt = t; }
@@ -2032,6 +2079,16 @@ void wspr_decode_candidate(const int16_t *samples, long n, double f0_hz,
             double df = -WSPR_DF_RANGE + (double)(k * kstep) * WSPR_DF_STEP;
             double sc = curve[k];
             long   cdt = curve_dt[k];
+            /* The peak lies between two steps of the curve; a parabola through
+             * three points finds it for free. */
+            if (!deep && k > 0 && k < nk - 1) {
+                const double y0 = curve[k - 1], y1 = curve[k], y2 = curve[k + 1];
+                const double den = y0 - 2 * y1 + y2;
+                if (den < -1e-12) {
+                    const double o = 0.5 * (y0 - y2) / den;
+                    if (o > -1.0 && o < 1.0) df += o * WSPR_DF_STEP;
+                }
+            }
             int pos = nhyp < want_hyp ? nhyp : want_hyp;
             while (pos > 0 && hyp_sc[pos - 1] < sc) {
                 if (pos < want_hyp) {
@@ -2111,8 +2168,8 @@ void wspr_decode_candidate(const int16_t *samples, long n, double f0_hz,
             r.best_dt_samples = dt * WSPR_DECIM;
             r.sync_score = sc;
             int got = (path == 0) ? try_soft_decision(tp, noise_ref, &r)
-                    : (path == 1) ? try_hard_decision(tp, noise_ref, &r)
-                                  : try_weighted_decision(tp, noise_ref, &r);
+                    : (path == 1) ? try_block_decision(&bb, &tw, dt, df, tp, noise_ref, &r)
+                                  : try_hard_decision(tp, noise_ref, &r);
             /* ⚠ KEEP THE CYCLE COUNT EVEN WHEN NOTHING IS ACCEPTED. `r` is
              * discarded on failure, and with it went the only number that says
              * HOW the attempt failed - so every rejected candidate logged
@@ -2125,6 +2182,8 @@ void wspr_decode_candidate(const int16_t *samples, long n, double f0_hz,
                              h, nhyp, path, df, dt, r.callsign, r.grid, (double)r.agree_soft);
 #endif
             if (got && r.agree_soft > best.agree_soft) best = r;
+            /* Convincing already: another detector would only find the same. */
+            if (got && r.agree_soft >= WSPR_AGREE_CONFIDENT) break;
         }
             /* ⛔ NOT IN THE DEEP PASS. Stopping at the first convincing
              * answer is right when a candidate holds one station; in a cluster
@@ -2142,10 +2201,10 @@ void wspr_decode_candidate(const int16_t *samples, long n, double f0_hz,
      * are only available together right here. */
     if (best.ok) {
         uint8_t dtones[WSPR_NSYM];
-        if (wspr_tones_from_message(best.callsign, best.grid, best.power_dbm, dtones))
-            best.drift_hz = (int16_t)measure_drift(&bb, &tw,
-                                                    best.best_dt_samples / WSPR_DECIM,
-                                                    dtones, tp);
+        wspr_tones_from_bits(&best.msg, dtones);
+        best.drift_hz = (int16_t)measure_drift(&bb, &tw,
+                                                best.best_dt_samples / WSPR_DECIM,
+                                                dtones, tp);
     }
 
     free_baseband(&bb);
@@ -2160,6 +2219,7 @@ void wspr_decode_candidate(const int16_t *samples, long n, double f0_hz,
     }
 
     if (best.ok) {
+        heard_add(best.callsign, best.grid);
         /* `best` came from one attempt, so it carries none of the phase
          * timings - those belong to the candidate, not to the attempt. */
         const double sync_keep = result->sync_score;

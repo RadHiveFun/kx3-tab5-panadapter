@@ -15,6 +15,9 @@ typedef struct { int16_t x0, y0, x1, y1; } vt_finger_t;  // screen px, 1280x720
 // Call once, on the LVGL task, after the display is up.
 void virtual_touch_init(esp_lcd_touch_handle_t tp);
 
+// Reserve a local confirmation dialog for physical input.
+void virtual_touch_set_local_only(bool local);
+
 // Fingers go down at (x0,y0), move to (x1,y1) over ms and lift. ms is held to
 // 100..5000. false while a gesture is still running.
 bool virtual_touch_start(const vt_finger_t *f, int fingers, int ms);

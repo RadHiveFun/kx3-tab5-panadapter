@@ -102,9 +102,10 @@ void   wspr_decode_scratch_deinit(void);
 
 typedef struct {
     int ok; /* 1 if this cleared all three plausibility checks */
-    char callsign[7];
-    char grid[5];
+    char callsign[WSPR_CALL_LEN]; /* WSPR_CALL_UNKNOWN: type 3, hash not known */
+    char grid[WSPR_GRID_LEN];     /* 4 characters, none (type 2), or 6 (type 3) */
     int power_dbm;
+    wspr_msg_bytes_t msg;         /* the 50 bits as decoded - what to re-encode */
     double freq_hz;      /* the candidate frequency that was tried */
     long best_dt_samples; /* transmission start offset found within the capture */
     double sync_score;   /* higher = better match to the known sync vector */
@@ -189,7 +190,7 @@ void wspr_decode_candidate(const int16_t *samples, long n, double f0_hz,
 /* ---- FALSE-DECODE GUARDS -------------------------------------------------
  *
  * wspr_decode_candidate()'s own checks (message shape, legal power, repack
- * round-trip, cycles <= WSPR_CYCLES_SUSPECT) are not sufficient. Simulation
+ * round-trip) are not sufficient. Simulation
  * mode produced a counterexample on hardware: with a purely synthetic window
  * containing six phantom stations and nothing else, the decoder emitted a
  * SEVENTH station -
@@ -197,7 +198,7 @@ void wspr_decode_candidate(const int16_t *samples, long n, double f0_hz,
  *     DECODED 'LG9TPW' 'FQ54' 17 dBm  f=1442.23 Hz dt=4.76s cycles=1534
  *
  * - which passed every check. 17 dBm is a legal power, the callsign and grid
- * are well formed, and 1534 is inside the 2000 threshold. It sat 6.6 Hz from
+ * are well formed, and 1534 was inside the 2000 cycle limit of that time. It sat 6.6 Hz from
  * a genuine decode at 1448.82 Hz, i.e. about one WSPR signal bandwidth: a
  * candidate on a strong signal's skirt.
  *
@@ -225,7 +226,7 @@ void wspr_decode_candidate(const int16_t *samples, long n, double f0_hz,
  * accumulates the evidence to decide, which is the whole point. */
 
 #define WSPR_GUARD_NEAR_HZ      10.0   /* ~1.5x a WSPR signal's ~6 Hz width */
-/* 1000, and ENFORCED as of 2026-08-25 - see wspr_guards_defaults() for the two
+/* 1000. MEASURED ONLY: enforcing was stood down on 2026-08-27 - see wspr_guards_defaults() for the two
  * runs that justify enforcing it at all.
  *
  * ⚠ THE NUMBER WAS 600 FOR ABOUT TEN MINUTES AND THAT WAS WRONG, from stale

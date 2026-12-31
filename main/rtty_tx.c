@@ -24,6 +24,7 @@
 #include "tx_band_guard.h"
 #include "wspr_rx.h"
 #include "cat/cat.h"
+#include "audio/qdx_usb_tx.h"   /* QDX: the over goes out as USB-audio FSK */
 #include "storage/settings.h"
 #include "ui/ui.h"
 
@@ -46,10 +47,12 @@ static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 static EXT_RAM_BSS_ATTR rtty_txc_t   s_core;            /* guarded by s_mux */
 static EXT_RAM_BSS_ATTR rtty_tx_status_t s_st;          /* guarded by s_mux */
 static atomic_bool s_keyed;          /* an over owns the radio, from start to RX; */
-static atomic_bool s_stop;
 #if KX3_PORT_RECEIVE_ONLY
+static atomic_bool s_stop;
 static int s_mark_pitch;             /* snapshotted at start of over */
 static bool s_accepting;              /* guarded by s_mux */
+#else
+static volatile bool s_stop;          /* upstream qdx_usb_tx_play_segments() abort flag */
 #endif
 #define TX_TEXT_RING 512
 static EXT_RAM_BSS_ATTR char s_tx_text[TX_TEXT_RING];   /* guarded by s_mux; PSRAM */
@@ -102,6 +105,7 @@ static void set_err(const char *e)
 {
     portENTER_CRITICAL(&s_mux);
     snprintf(s_st.err, sizeof s_st.err, "%s", e);
+    if (e[0]) s_st.err_seq++;
     portEXIT_CRITICAL(&s_mux);
 }
 
@@ -264,6 +268,123 @@ static bool emit(bitclk_t *k, int v, double nbits)
     return true;
 }
 
+/* ---- QDX: the over as USB-audio FSK (Mark Hammond N8MH, 2026-11-20) -----
+ * A QMX keys RTTY with TA (tone) + TX;. A QDX has no TA - it takes its tones
+ * as USB audio - so on a QDX the over goes out through
+ * qdx_usb_tx_play_segments(). The same code stream and the same bit layout
+ * as the TA loop (start, 5 data LSB first, 1.5 stop; 0.5 s of mark first,
+ * 200 ms of mark after), but timed by the sample count of the audio, not by
+ * a clock - so the bits are exact to a sample. qdx_rtty_seg() runs on this
+ * task inside the audio writer and must not block. */
+static bool radio_is_qdx_audio(void)
+{
+    return cat_is_qdx() && qdx_usb_tx_ready();
+}
+
+typedef struct {
+    double   bits;        /* bit time sent so far, in bits */
+    uint64_t samples;     /* samples handed out so far */
+    int      code;        /* the character being sent, -1 = none */
+    int      bit;         /* next bit of it: 0 start, 1..5 data, 6 stop */
+    int      idle_max;
+    int      phase;       /* 0 preamble, 1 characters, 2 tail, 3 done */
+    double   bit_samples;
+    double   max_bits;
+    const char *why;
+    rtty_baudot_t echo;
+    int64_t  t0;
+} qdx_rtty_t;
+
+static void qdx_rtty_echo(qdx_rtty_t *q, int code)
+{
+    int ch = rtty_baudot_decode(&q->echo, (uint8_t)code);
+    portENTER_CRITICAL(&s_mux);
+    if (ch && ch != '\r') {
+        size_t n = strlen(s_st.echo);
+        if (n + 1 >= sizeof s_st.echo) { memmove(s_st.echo, s_st.echo + 1, n); n--; }
+        s_st.echo[n] = (ch == '\n') ? ' ' : (char)ch; s_st.echo[n + 1] = 0;
+        s_st.sent++;
+        s_tx_text[s_tx_text_w++ % TX_TEXT_RING] = (char)ch;
+    }
+    s_st.seconds = (int)((esp_timer_get_time() - q->t0) / 1000000);
+    portEXIT_CRITICAL(&s_mux);
+}
+
+static bool qdx_rtty_seg(void *ctx, qdx_tx_seg_t *seg)
+{
+    qdx_rtty_t *q = (qdx_rtty_t *)ctx;
+    double nbits;
+    int v;
+    if (q->phase == 0) {                       /* 0.5 s of mark */
+        v = 1; nbits = 0.5 * (double)s_baud; q->phase = 1;
+    } else if (q->phase == 1) {
+        if (q->code < 0) {
+            if (q->bits >= q->max_bits) { q->why = "180 s limit"; q->phase = 2; return qdx_rtty_seg(ctx, seg); }
+            portENTER_CRITICAL(&s_mux);
+            int code = rtty_txc_next(&s_core, q->idle_max);
+            portEXIT_CRITICAL(&s_mux);
+            if (code < 0) { q->phase = 2; return qdx_rtty_seg(ctx, seg); }
+            q->code = code; q->bit = 0;
+        }
+        if (q->bit == 0)      { v = 0; nbits = 1.0; }
+        else if (q->bit <= 5) { v = (q->code >> (q->bit - 1)) & 1; nbits = 1.0; }
+        else                  { v = 1; nbits = 1.5; }
+        if (++q->bit > 6) { qdx_rtty_echo(q, q->code); q->code = -1; }
+    } else if (q->phase == 2) {                /* 200 ms of mark after the last stop bit */
+        v = 1; nbits = 0.2 * (double)s_baud; q->phase = 3;
+    } else {
+        return false;
+    }
+    q->bits += nbits;
+    const uint64_t target = (uint64_t)llround(q->bits * q->bit_samples);
+    seg->samples = (uint32_t)(target - q->samples);
+    q->samples = target;
+    seg->hz = (float)(v ? s_mark_hz : s_space_hz);
+    return true;
+}
+
+/* Runs with the CAT poll held. Returns the over's end reason, or NULL with
+ * err set when nothing was keyed. */
+static const char *qdx_over(char *err, size_t err_len)
+{
+    if (cat_qdx_tx_enter(s_dial) != ESP_OK) {
+        snprintf(err, err_len, "the QDX did not confirm the TX dial");
+        cat_qdx_tx_exit(s_dial);
+        return NULL;
+    }
+    const int lo = s_centre - s_shift / 2, hi = s_centre + s_shift / 2;
+    /* cat_qdx_key_down() checks the QDX model's bands and the band guard on
+     * this RF span, then sends TX;. */
+    if (cat_qdx_key_down(s_dial, s_dial + (uint32_t)lo, s_dial + (uint32_t)hi,
+                         "RTTY TX", err, err_len) != ESP_OK) {
+        if (!err[0]) snprintf(err, err_len, "TX; failed");
+        (void)cat_qdx_key_up();
+        cat_qdx_tx_exit(s_dial);
+        return NULL;
+    }
+    ESP_LOGI(TAG, "QDX KEYING: %.2f Bd, mark %d / space %d Hz, dial %lu (USB audio FSK)",
+             (double)s_baud, s_mark_hz, s_space_hz, (unsigned long)s_dial);
+    static qdx_rtty_t q;
+    memset(&q, 0, sizeof q);
+    q.code = -1;
+    q.idle_max = (int)ceil(RTTY_TX_IDLE_S * (double)s_baud / 7.5);
+    q.bit_samples = (double)QDX_USB_TX_RATE_HZ / (double)s_baud;
+    q.max_bits = (double)RTTY_TX_MAX_S * (double)s_baud;
+    q.why = "queue empty";
+    q.t0 = esp_timer_get_time();
+    rtty_baudot_init(&q.echo, true);
+    esp_err_t perr = ESP_OK;
+    (void)qdx_usb_tx_play_segments(qdx_rtty_seg, &q, (RTTY_TX_MAX_S + 2) * 1000u,
+                                   &s_stop, &perr);
+    if (perr != ESP_OK) ESP_LOGW(TAG, "QDX RTTY audio: first error %s", esp_err_to_name(perr));
+    if (s_stop) q.why = "stopped";
+    else if (q.phase < 3) q.why = "audio stream ended early";
+    if (cat_qdx_key_up() != ESP_OK)
+        ESP_LOGE(TAG, "QDX RTTY: RX; NOT confirmed sent - check the QDX is receiving");
+    cat_qdx_tx_exit(s_dial);
+    return q.why;
+}
+
 static void over_task(void *arg)
 {
     (void)arg;
@@ -292,6 +413,18 @@ static void over_task(void *arg)
         portENTER_CRITICAL(&s_mux);
         s_st.centre_hz = s_centre;
         portEXIT_CRITICAL(&s_mux);
+    }
+
+    if (cat_is_qdx()) {
+        cat_poll_hold(CAT_HOLD_TX_BURST);
+        const int64_t t0q = esp_timer_get_time();
+        const char *whyq = qdx_over(err, sizeof err);
+        cat_poll_release(CAT_HOLD_TX_BURST);
+        if (!whyq) goto refused;
+        over_end(whyq, 0, t0q);
+        s_keyed = false;
+        vTaskDelete(NULL);
+        return;
     }
 
     cat_poll_hold(CAT_HOLD_TX_BURST);

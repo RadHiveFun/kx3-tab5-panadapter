@@ -1,3 +1,5 @@
+#include "kx3_port.h"
+#if !KX3_PORT_RECEIVE_ONLY
 // See update_check.h. Polls GitHub Releases (pre-releases count) with a static
 // tab5.lav.dk/latest.json fallback, compares against the running firmware
 // version, and pushes an "update available" banner to the Reader.
@@ -10,7 +12,6 @@
 #include "net/net_quiet.h"
 #include "net/bg_feed_gate.h"
 #include "storage/settings.h"
-#include "kx3_port.h"
 
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
@@ -30,9 +31,9 @@
 
 static const char *TAG = "update_check";
 
-#define GITHUB_RELEASES_URL "https://api.github.com/repos/SteffenLav/qmx-panadapter/releases?per_page=5"
+#define GITHUB_RELEASES_URL "https://api.github.com/repos/SteffenLav/QRP-Atlas/releases?per_page=5"
 #define LATEST_JSON_URL     "https://tab5.lav.dk/latest.json"
-#define USER_AGENT          "qmx-panadapter-tab5"
+#define USER_AGENT          "qrp-atlas-tab5"
 
 #define RESP_MAX_BYTES      (48 * 1024)
 #define FIRST_DELAY_MS      30000              // let WiFi/SNTP settle first
@@ -77,9 +78,7 @@ static volatile bool s_force = false;   // set by update_check_now()
 // W7STF, 2026-08-26). Set at the REQUEST, not when the task wakes, or the
 // same gap reopens at 500 ms wide.
 static volatile bool s_checking = false;
-#if !KX3_PORT_RECEIVE_ONLY
 static bool s_started     = false;
-#endif
 
 // ---- version compare -------------------------------------------------------
 
@@ -281,7 +280,7 @@ static bool do_check(void)
     return true;
 }
 
-static void __attribute__((unused)) check_task(void *arg)
+static void check_task(void *arg)
 {
     (void)arg;
     vTaskDelay(pdMS_TO_TICKS(FIRST_DELAY_MS));
@@ -332,49 +331,18 @@ static void __attribute__((unused)) check_task(void *arg)
     }
 }
 
-void update_check_now(void)
-{
-#if KX3_PORT_RECEIVE_ONLY
-    /* This port has no KX3-owned release feed yet.  Never query or advertise
-     * the upstream QMX releases: their image uses different USB, CAT and audio
-     * paths and installing one would replace the validated KX3 firmware. */
-    s_checking = false;
-    s_force = false;
-    s_available = false;
-    s_latest[0] = '\0';
-    reader_view_set_update_available(NULL);
-    ESP_LOGW(TAG, "update check disabled: no KX3 release channel configured");
-#else
-    s_checking = true;
-    s_force = true;
-#endif
-}
+void update_check_now(void) { s_checking = true; s_force = true; }
 
-bool update_check_in_progress(void)
-{
-#if KX3_PORT_RECEIVE_ONLY
-    return false;
-#else
-    return s_checking;
-#endif
-}
+bool update_check_in_progress(void) { return s_checking; }
 
 void update_check_start(void)
 {
-#if KX3_PORT_RECEIVE_ONLY
-    /* Keep the updater completely offline until a KX3-specific signed/reviewed
-     * release source exists.  ota_update_start() independently enforces the
-     * same policy for callers that supply a URL directly. */
-    update_check_now();
-    return;
-#else
     if (s_started) return;
     s_started = true;
     if (!s_lock) s_lock = xSemaphoreCreateMutex();
     // 6144 -> 9216: a qmx_settings_t local in this file, generous not
     // incremental - see sd_archive.c's comment for why.
     psram_task_create(check_task, "update_chk", 11264, NULL, 3, tskNO_AFFINITY);
-#endif
 }
 
 void update_check_get_latest(char *out, int out_sz)
@@ -388,18 +356,15 @@ void update_check_get_latest(char *out, int out_sz)
 
 bool update_check_available(void) { return s_available; }
 
-#define RELEASE_ASSET_URL_FMT     "https://github.com/SteffenLav/qmx-panadapter/releases/download/%s/qmx_panadapter.bin"
+#define RELEASE_ASSET_URL_FMT     "https://github.com/SteffenLav/QRP-Atlas/releases/download/%s/qmx_panadapter.bin"
 
 void update_check_get_asset_url(char *out, size_t out_sz)
 {
     if (!out || out_sz == 0) return;
     out[0] = '\0';
-#if KX3_PORT_RECEIVE_ONLY
-    return;
-#else
     if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
     if (s_available && s_latest[0])
         snprintf(out, out_sz, RELEASE_ASSET_URL_FMT, s_latest);
     if (s_lock) xSemaphoreGive(s_lock);
-#endif
 }
+#endif  // KX3 uses kx3_ota.c

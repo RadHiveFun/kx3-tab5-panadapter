@@ -83,7 +83,8 @@ void ft8_screen_view_request_cq(void);
 void ft8_screen_view_request_freetext(const char *text);
 void ft8_screen_view_freetext_result(char *out, size_t out_len);
 
-/* The JS8 macro buttons from the browser: 0 = SNR, 1 = GRID. Records the
+/* The JS8 macro buttons from the browser: 0 = SNR, 1 = GRID, 2 = HB (one
+ * heartbeat, no station needed). Records the
  * request only - both end in ft8_tx_arm() or js8_ftx_start(), which belong to
  * the LVGL task, the same deferral as the free text above. The outcome lands
  * in the same web-result line the page already shows.

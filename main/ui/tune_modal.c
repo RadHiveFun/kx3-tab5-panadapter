@@ -7,6 +7,8 @@
 // logic. See docs/qmx-1_04-cat-comparison.md for the CAT-level design.
 
 #include "tune_modal.h"
+#include "swr_sweep.h"
+#include "swr_sweep_view.h"
 #include "ui_theme.h"
 #include "ui.h"
 #include "cat.h"
@@ -15,6 +17,8 @@
 #include <string.h>
 #include <stdio.h>
 #include "tx_band_guard.h"   // T48: refuse to key outside the region's allocation
+#include "tune_carrier.h"    // newer QMX firmware: MD8; gives no RF
+#include "ft8_tx.h"          // QDX Tune: ft8_tx_qdx_tune_*
 
 static const char *TAG = "tune_modal";
 
@@ -35,12 +39,18 @@ static bool        s_active     = false; // ground truth for "are we in a Tune s
                                           // detached our UI from an actually-still-
                                           // transmitting radio. This flag is set/cleared
                                           // only by our own button/timeout/Cancel logic.
+static bool        s_carrier    = false; // this session is tune_carrier.c's, not MD8;
 static char        s_prior_mode[8] = "USB";  // mode to restore to on exit
 static uint32_t    s_enter_ms   = 0;         // esp_timer_get_time()/1000 at entry, for the timeout
 
 static void status_reset_label(void)
 {
-    if (s_status_lbl) lv_label_set_text(s_status_lbl, "SWR --    -- W");
+    /* A QDX reports neither SWR nor power, so its idle line must not promise
+     * them (Mark N8MH, build 7, 2026-11-25). 48 pt in a 620 px panel holds
+     * about 23 characters - the running line is "QDX Tune: 1500 Hz   15s". */
+    if (s_status_lbl) lv_label_set_text(s_status_lbl,
+                                        cat_is_qdx() ? "QDX Tune: 1500 Hz"
+                                                     : "SWR --    -- W");
 }
 
 // Stops the Tune session's UI/poll state. Does NOT send any CAT command -
@@ -61,6 +71,39 @@ static void do_stop(const char *toast_msg)
 static void status_timer_cb(lv_timer_t *t)
 {
     (void)t;
+    /* QDX Tune: the tone task times itself out and ends on Stop; this only
+     * shows the countdown and notices the end. A QDX has no PC;/SW;. */
+    if (cat_is_qdx()) {
+        if (!ft8_tx_qdx_tune_active()) {
+            do_stop(NULL);
+            return;
+        }
+        if (s_status_lbl) {
+            char buf[64];
+            snprintf(buf, sizeof(buf), "QDX Tune: 1500 Hz   %ds", ft8_tx_qdx_tune_left_s());
+            lv_label_set_text(s_status_lbl, buf);
+        }
+        return;
+    }
+    if (s_carrier) {
+        /* It times itself out, and reports why when it ends by itself. */
+        if (!tune_carrier_tuning()) { do_stop(NULL); return; }
+        if (!s_status_lbl) return;
+        if (tune_carrier_state() != TUNE_CAR_KEYED) {
+            lv_label_set_text(s_status_lbl, "Preparing...");
+            return;
+        }
+        float cpw = -1.0f, cswr = -1.0f;
+        cat_pwr_swr_async_read(&cpw, &cswr);
+        char buf[64];
+        if (cswr >= 1.0f)
+            snprintf(buf, sizeof(buf), "SWR %.2f   %.1f W   %ds", (double)cswr,
+                     (double)(cpw >= 0.0f ? cpw : 0.0f), tune_carrier_left_s());
+        else
+            snprintf(buf, sizeof(buf), "Tuning...   %ds", tune_carrier_left_s());
+        lv_label_set_text(s_status_lbl, buf);
+        return;
+    }
     // No radio-side auto-exit detection: the QMX's MD; Get never actually
     // echoes mode digit 8 back (see s_active's comment above), so there is
     // no reliable CAT-only signal for "the radio left Tune on its own".
@@ -96,11 +139,36 @@ static void status_timer_cb(lv_timer_t *t)
 static void action_btn_cb(lv_event_t *e)
 {
     (void)e;
+    /* QDX (Mark Hammond N8MH, 2026-11-18): Tune is one steady 1500 Hz tone
+     * through the QDX transmit path (Q9 0, true dial, model bands, band
+     * guard, TX;, USB audio). It is not MD8: a QDX has no tune mode. The band
+     * checks run in ft8_tx_qdx_tune_start() and again at key-down in
+     * cat_qdx_key_down(). */
+    if (cat_is_qdx()) {
+        if (s_active) {
+            ft8_tx_qdx_tune_stop();
+            do_stop(NULL);
+            return;
+        }
+        char err[96];
+        if (!ft8_tx_qdx_tune_start(err, sizeof err)) {
+            ui_toast_alert_ms(err[0] ? err : "QDX Tune could not start", 8000);
+            return;
+        }
+        s_active = true;
+        s_enter_ms = (uint32_t)(esp_timer_get_time() / 1000);
+        if (s_action_lbl) lv_label_set_text(s_action_lbl, "Stop Tune");
+        if (s_action_btn) lv_obj_set_style_bg_color(s_action_btn, lv_color_hex(0xB03020), 0);
+        if (!s_timer) s_timer = lv_timer_create(status_timer_cb, 500, NULL);
+        return;
+    }
     if (s_active) {
-        cat_request_mode(s_prior_mode);
+        if (s_carrier) tune_carrier_stop();
+        else cat_request_mode(s_prior_mode);
         do_stop(NULL);  // status label + button already show the exit; no toast
         return;
     }
+    if (swr_sweep_running()) { ui_toast("An SWR sweep is running"); return; }
     // Tune keys a steady carrier. Not while the operator has released the radio
     // to its own menu - the mode write would land in whatever they are doing.
     if (cat_user_pause_active()) {
@@ -113,11 +181,26 @@ static void action_btn_cb(lv_event_t *e)
      * transmitting. */
     {
         char gerr[160];
-        uint32_t d = cat_get_frequency();
+        uint32_t d = cat_get_frequency() + (tune_carrier_needed() ? TUNE_CARRIER_TONE_HZ : 0);
         if (!tx_band_guard_allows(d, d, "Antenna Tune", gerr, sizeof gerr)) {
             ui_toast_alert_ms(gerr, 15000);
             return;
         }
+    }
+    s_carrier = tune_carrier_needed();
+    if (s_carrier) {
+        char cerr[160];
+        if (!tune_carrier_start("Antenna Tune", cat_get_frequency(), true, TUNE_TIMEOUT_MS,
+                                cerr, sizeof cerr)) {
+            ui_toast_alert_ms(cerr, 8000);
+            return;
+        }
+        s_active = true;
+        if (s_status_lbl) lv_label_set_text(s_status_lbl, "Preparing...");
+        if (s_action_lbl) lv_label_set_text(s_action_lbl, "Stop Tune");
+        if (s_action_btn) lv_obj_set_style_bg_color(s_action_btn, lv_color_hex(0xB03020), 0);
+        if (!s_timer) s_timer = lv_timer_create(status_timer_cb, 250, NULL);
+        return;
     }
     const char *cur = cat_get_mode_str();
     strncpy(s_prior_mode, (cur && cur[0]) ? cur : "USB", sizeof(s_prior_mode) - 1);
@@ -139,11 +222,25 @@ static void action_btn_cb(lv_event_t *e)
 static void cancel_btn_cb(lv_event_t *e)
 {
     (void)e;
-    if (s_active) {
-        cat_request_mode(s_prior_mode);
+    if (s_active && cat_is_qdx()) {
+        ft8_tx_qdx_tune_stop();
+        do_stop(NULL);
+    } else if (s_active) {
+        if (s_carrier) tune_carrier_stop();
+        else cat_request_mode(s_prior_mode);
         do_stop(NULL);  // no toast - the window is closing anyway
     }
     if (s_modal) lv_obj_add_flag(s_modal, LV_OBJ_FLAG_HIDDEN);
+}
+
+static lv_obj_t *s_sweep_btn;
+
+static void sweep_btn_cb(lv_event_t *e)
+{
+    /* A QDX reports no SWR (swr_sweep.c refuses it too). */
+    if (cat_is_qdx()) { ui_toast("SWR sweep is not available on a QDX"); return; }
+    cancel_btn_cb(e);   /* stops a running tune first, then hides this window */
+    swr_sweep_view_show();
 }
 
 static void modal_build(void)
@@ -203,11 +300,26 @@ static void modal_build(void)
     lv_obj_set_style_text_font(s_action_lbl, &lv_font_montserrat_28, 0);
     lv_obj_center(s_action_lbl);
 
+    // SWR graph (F47). Its own window; this one steps aside.
+    lv_obj_t *sweep_btn = s_sweep_btn = lv_btn_create(s_panel);
+    lv_obj_set_size(sweep_btn, 240, 72);
+    lv_obj_align(sweep_btn, LV_ALIGN_BOTTOM_LEFT, 0, 0);
+    lv_obj_set_style_bg_color(sweep_btn, lv_color_hex(UI_COLOR_SURFACE_RAISED), 0);
+    lv_obj_set_style_border_color(sweep_btn, lv_color_hex(UI_COLOR_BORDER), 0);
+    lv_obj_set_style_border_width(sweep_btn, 2, 0);
+    lv_obj_set_style_radius(sweep_btn, 8, 0);
+    lv_obj_add_event_cb(sweep_btn, sweep_btn_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *sweep_lbl = lv_label_create(sweep_btn);
+    lv_label_set_text(sweep_lbl, "SWR sweep");
+    lv_obj_set_style_text_color(sweep_lbl, lv_color_hex(0xffffff), 0);
+    lv_obj_set_style_text_font(sweep_lbl, &lv_font_montserrat_24, 0);
+    lv_obj_center(sweep_lbl);
+
     // Red Cancel - bottom, matching the rest of this app's destructive/dismiss
     // button styling (wifi_config.c, ft8_tx_modal.c, etc.)
     lv_obj_t *cancel_btn = lv_btn_create(s_panel);
     lv_obj_set_size(cancel_btn, 240, 72);
-    lv_obj_align(cancel_btn, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_align(cancel_btn, LV_ALIGN_BOTTOM_RIGHT, 0, 0);
     lv_obj_set_style_bg_color(cancel_btn, lv_color_hex(0x962020), 0);
     lv_obj_set_style_border_color(cancel_btn, lv_color_hex(0xc04040), 0);
     lv_obj_set_style_border_width(cancel_btn, 2, 0);
@@ -235,6 +347,11 @@ void tune_modal_init(void)
 void tune_modal_show(void)
 {
     modal_build();  // no-op if already built (idempotent via s_modal guard)
+    /* The idle line names the radio, but modal_build() runs at boot, before
+     * any radio is identified, so a QDX saw the QMX's "SWR -- -- W" (Mark
+     * N8MH, build 14). Set it again on every open while idle. */
+    if (!s_active) status_reset_label();
+    lv_obj_set_style_opa(s_sweep_btn, cat_is_qdx() ? LV_OPA_40 : LV_OPA_COVER, 0);
     lv_obj_clear_flag(s_modal, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(s_modal);
     ESP_LOGI(TAG, "Tune modal shown");

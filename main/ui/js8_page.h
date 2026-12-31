@@ -98,6 +98,11 @@
 #define JS8_PAGE_FLAG_LIVE      '*'   /* frames still arriving            */
 #define JS8_PAGE_FLAG_TRUNC     '~'   /* text was cut - see below         */
 #define JS8_PAGE_FLAG_NONE      ' '
+#define JS8_PAGE_FLAG_MINE      '>'   /* we sent this; beats the other two */
+
+/* The CALL column of a message we sent. Not our callsign: the message text
+ * already carries it, and "TX" cannot be mistaken for a station heard. */
+#define JS8_PAGE_MINE_SENDER     "TX"
 
 /* Shown in the sender field when a free-text run was never attributed. A data
  * frame carries no callsign, so this is the normal case, not an error - it

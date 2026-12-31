@@ -47,6 +47,11 @@ bool psk31_txc_push(psk31_txc_t *c, const char *text);
 void psk31_txc_end(psk31_txc_t *c);
 int  psk31_txc_queued(const psk31_txc_t *c);
 
+// QDX (constant-amplitude transmitter): the next symbol as a phase event
+// instead of audio. 0 = carrier continues, 1 = phase reversal, -1 = over.
+// Do not mix with psk31_txc_fill() inside one over.
+int  psk31_txc_next(psk31_txc_t *c, int idle_max, psk31_txc_char_cb_t cb, void *user);
+
 // Writes up to n samples (peak 1.0). Fewer than n = the over is complete.
 // idle_max = reversals to send on an empty queue before ending. cb gets each
 // character when its first bit is taken.

@@ -45,7 +45,6 @@ BOUND_RE = re.compile(r"^#define\s+N_DRAWER_SECTIONS\s+(\d+)", re.MULTILINE)
 # here, in the same spirit as check_tx_guard.py's EXEMPT list - never add one
 # just to silence this script.
 RETIRED = {
-    "DRAWER_SEC_USBSHUT": "retired 2026-08-08 - no section is built for this id",
 }
 
 

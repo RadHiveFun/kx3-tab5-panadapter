@@ -100,7 +100,7 @@ size_t wsjtx_msg_logged_adif(uint8_t *buf, size_t cap, const char *record)
 {
     char adif[640];
     int n = snprintf(adif, sizeof adif,
-                     "\n<adif_ver:5>3.1.0\n<programid:14>" WSJTX_ID "\n<EOH>\n%s", record);
+                     "\n<adif_ver:5>3.1.0\n" KX3_ADIF_PROGRAM_ID "\n<EOH>\n%s", record);
     if (n < 0 || (size_t)n >= sizeof adif) return 0;
     out_t o = begin(buf, cap, 12);
     put_str(&o, adif);

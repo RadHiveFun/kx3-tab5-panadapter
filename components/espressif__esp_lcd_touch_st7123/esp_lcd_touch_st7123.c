@@ -18,6 +18,7 @@
 #include "driver/gpio.h"
 #include "driver/i2c.h"
 #include "esp_lcd_panel_io.h"
+#include "esp_heap_caps.h"
 #include "esp_lcd_touch.h"
 #include "esp_timer.h"
 
@@ -94,7 +95,8 @@ esp_err_t esp_lcd_touch_new_i2c_st7123(const esp_lcd_panel_io_handle_t io, const
 
     /* Prepare main structure */
     esp_err_t ret = ESP_OK;
-    esp_lcd_touch_handle_t st7123 = (esp_lcd_touch_handle_t)calloc(1, sizeof(esp_lcd_touch_t));
+    esp_lcd_touch_handle_t st7123 = (esp_lcd_touch_handle_t)heap_caps_calloc(1, sizeof(esp_lcd_touch_t),
+                                        MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);   /* holds a spinlock */
     ESP_GOTO_ON_FALSE(st7123, ESP_ERR_NO_MEM, err, TAG, "Touch handle malloc failed");
 
     /* Communication interface */

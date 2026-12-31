@@ -13,10 +13,11 @@ QMX keyer profiles are not offered.
 
 ## Audio source and listening
 
-Select **KX3 sound-card adapter (USB)** for the adapter's 48 kHz stereo I/Q
-stream. The source label is shared between Tab5 and browser. Receive-audio
-enable and listening volume control what you hear; they are separate from
-the transmitter's drive level and from the spectrum presets.
+Open **Input** and select **KX3 sound-card adapter (USB)** for 48 kHz
+stereo I/Q. If you changed the input, tap **Save and restart**.
+**Listen** controls the Tab5 listening volume and KX3 AF and RF gain.
+**Sound** adjusts the receive audio processing. These controls leave
+the transmit drive level and spectrum presets unchanged.
 
 ## TX level
 
@@ -43,7 +44,17 @@ See [Spectrum and tuning](kx3/panadapter.md) for the preset values.
 
 ## Firmware updates
 
-Automatic upstream QMX updates are disabled because those images do not
-contain this KX3 adapter and CAT integration. Install only a compatible KX3
-build through the Tab5 programming USB. Settings and firmware backups belong
-to the update procedure; the sound-card adapter is a separate device.
+The Tab5 checks the RadHive KX3 repository after
+Wi-Fi connects and every six hours while online. A new stable release appears
+on the bottom bar. Tap the firmware version for **Check now** or to see an
+offer. The browser can display progress. Approve updates on the Tab5.
+
+1. Finish the contact, disarm TX, and keep the Tab5 powered.
+2. Tap **Download now**. The Tab5 pauses transmit controls and checks the
+   downloaded image while the current firmware stays selected.
+3. Tap **Install & restart** to boot the verified update. **Dismiss** closes
+   the window. Return by tapping the version. Restarting before installation
+   discards the pending offer and keeps your current firmware.
+
+Older versions need a USB update first. Keep a backup and use the programming
+USB for recovery or partition changes. This procedure updates the Tab5 only.

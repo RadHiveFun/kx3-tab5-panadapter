@@ -646,7 +646,7 @@ static void open_edit_panel(int idx)
         mode = slot.mode;
     } else {
         initial_hz = cat_get_frequency();
-        mode = cat_get_mode_str();
+        mode = ui_demod_mode_str();
     }
 
     ui_freq_picker_open(initial_hz, mode, mem_freq_picker_cb);

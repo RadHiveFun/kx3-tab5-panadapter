@@ -99,6 +99,13 @@ static bool next_symbol(psk31_txc_t *c, int idle_max, psk31_txc_char_cb_t cb, vo
     return true;
 }
 
+int psk31_txc_next(psk31_txc_t *c, int idle_max, psk31_txc_char_cb_t cb, void *user)
+{
+    if (!next_symbol(c, idle_max, cb, user)) return -1;
+    if (c->cur == 0.0f) return -1;                 // ramp down: the carrier ends
+    return (c->prev != 0.0f && c->cur == -c->prev) ? 1 : 0;
+}
+
 int psk31_txc_fill(psk31_txc_t *c, float *out, int n, int idle_max,
                    psk31_txc_char_cb_t cb, void *user)
 {

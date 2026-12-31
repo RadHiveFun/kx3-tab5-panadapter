@@ -710,19 +710,19 @@ static lv_point_precise_t project(const lv_area_t *area, int32_t w, int32_t h, f
     return pt;
 }
 
-// Great-circle arc between two lat/lon points, approximated as a short
-// polyline (spherical linear interpolation between the endpoints' 3D unit
-// vectors) - a straight ruler line on this flat equirectangular projection is
-// NOT the shortest path over the globe's real surface, e.g. a EU<->US path
-// should visibly bow toward the pole. Ported from rbn_monitor's
-// draw_great_circle_line, adapted to LVGL 9.2.2's single-segment
-// lv_draw_line_dsc_t (see the world-outline loop below for the same
-// adaptation) - each of GC_SEGMENTS legs is its own draw call rather than one
-// call for the whole arc.
+/* Great-circle arc between two lat/lon points, approximated as a short
+ * polyline (spherical interpolation between the endpoints' 3D unit vectors) - a
+ * straight line on this equirectangular projection is not the shortest path, so
+ * an EU<->US path should bow toward the pole. Ported from rbn_monitor.
+ *
+ * This only COMPUTES the screen points. The draw callback runs once per render
+ * chunk (~45 per full repaint), and doing the trigonometry there cost 20-28 ms a
+ * chunk with 69 spots: 1.2 s a frame, the screen stopped taking touches
+ * (2026-12-23). So the points are cached, see map_arcs_update(). */
 #define GC_SEGMENTS 24
-static void draw_great_circle(lv_layer_t *layer, lv_draw_line_dsc_t *dsc,
-                               const lv_area_t *area, int32_t w, int32_t h,
-                               float lon1, float lat1, float lon2, float lat2)
+static void great_circle_points(lv_point_precise_t *out,
+                                const lv_area_t *area, int32_t w, int32_t h,
+                                float lon1, float lat1, float lon2, float lat2)
 {
     const float D2R = 3.14159265f / 180.0f, R2D = 180.0f / 3.14159265f;
     float phi1 = lat1 * D2R, lam1 = lon1 * D2R;
@@ -733,33 +733,18 @@ static void draw_great_circle(lv_layer_t *layer, lv_draw_line_dsc_t *dsc,
     float dot = x1 * x2 + y1 * y2 + z1 * z2;
     if (dot > 1.0f) dot = 1.0f; else if (dot < -1.0f) dot = -1.0f;
     float d = acosf(dot);
-
-    lv_point_precise_t prev = project(area, w, h, lon1, lat1);
-    if (d < 0.0001f) {
-        lv_point_precise_t cur = project(area, w, h, lon2, lat2);
-        dsc->p1 = prev; dsc->p2 = cur;
-        lv_draw_line(layer, dsc);
-        return;
-    }
-
     float sin_d = sinf(d);
+
+    out[0] = project(area, w, h, lon1, lat1);
     for (int i = 1; i <= GC_SEGMENTS; i++) {
+        if (d < 0.0001f) { out[i] = project(area, w, h, lon2, lat2); continue; }
         float f = (float)i / GC_SEGMENTS;
         float a = sinf((1.0f - f) * d) / sin_d;
         float b = sinf(f * d) / sin_d;
         float x = a * x1 + b * x2, y = a * y1 + b * y2, z = a * z1 + b * z2;
         float lat = atan2f(z, sqrtf(x * x + y * y)) * R2D;
         float lon = atan2f(y, x) * R2D;
-        lv_point_precise_t cur = project(area, w, h, lon, lat);
-
-        // The map wraps at +-180 deg but the path itself does not - a jump
-        // over half the screen width means this leg crossed the seam, so skip
-        // drawing it (both neighbouring legs still draw normally).
-        if (fabsf((float)cur.x - (float)prev.x) <= (float)w / 2.0f) {
-            dsc->p1 = prev; dsc->p2 = cur;
-            lv_draw_line(layer, dsc);
-        }
-        prev = cur;
+        out[i] = project(area, w, h, lon, lat);
     }
 }
 
@@ -1080,10 +1065,58 @@ static void map_render_coast(const lv_area_t *area_in)
 // EXT_RAM_BSS_ATTR - see the note above gather_self_spots(): ~18 KB.
 static EXT_RAM_BSS_ATTR self_spot_t s_spot_snap[SELF_SPOT_MAX];
 static int s_spot_snap_n = 0;
+static uint32_t s_spot_snap_gen = 0;
+
+// Screen points of every spot's arc, and the box around them, so a render chunk
+// can skip what it does not touch. ~60 KB, PSRAM.
+static EXT_RAM_BSS_ATTR lv_point_precise_t s_arc[SELF_SPOT_MAX][GC_SEGMENTS + 1];
+static EXT_RAM_BSS_ATTR lv_area_t s_arc_box[SELF_SPOT_MAX];
+
+// Recompute the arcs only when something they depend on changed: the snapshot,
+// zoom, pan, own position or the map's place on screen.
+static void map_arcs_update(const lv_area_t *area, int32_t w, int32_t h)
+{
+    static uint32_t gen;
+    static float zoom, pan_x, pan_y;
+    static double lat, lon;
+    static lv_area_t at;
+    static bool valid = false;
+
+    if (valid && gen == s_spot_snap_gen && zoom == s_map_zoom
+        && pan_x == s_map_pan_dx && pan_y == s_map_pan_dy
+        && lat == s_my_lat && lon == s_my_lon
+        && at.x1 == area->x1 && at.y1 == area->y1 && at.x2 == area->x2 && at.y2 == area->y2) return;
+
+    gen = s_spot_snap_gen; zoom = s_map_zoom; pan_x = s_map_pan_dx; pan_y = s_map_pan_dy;
+    lat = s_my_lat; lon = s_my_lon; at = *area; valid = true;
+
+    for (int i = 0; i < s_spot_snap_n; i++) {
+        const self_spot_t *sp = &s_spot_snap[i];
+        if (!sp->has_pos) continue;
+        lv_point_precise_t *pt = s_arc[i];
+        great_circle_points(pt, area, w, h, (float)s_my_lon, (float)s_my_lat, sp->lon, sp->lat);
+        lv_area_t b = { pt[0].x, pt[0].y, pt[0].x, pt[0].y };
+        for (int k = 1; k <= GC_SEGMENTS; k++) {
+            if (pt[k].x < b.x1) b.x1 = pt[k].x;
+            if (pt[k].x > b.x2) b.x2 = pt[k].x;
+            if (pt[k].y < b.y1) b.y1 = pt[k].y;
+            if (pt[k].y > b.y2) b.y2 = pt[k].y;
+        }
+        s_arc_box[i] = b;
+    }
+}
+
+// True when the box, grown by `pad` for line width and dot radius, lies wholly
+// outside the chunk being rendered.
+static inline bool map_outside(const lv_area_t *clip, int32_t x1, int32_t y1, int32_t x2, int32_t y2, int pad)
+{
+    return x2 + pad < clip->x1 || x1 - pad > clip->x2 || y2 + pad < clip->y1 || y1 - pad > clip->y2;
+}
 
 static void map_spots_changed(void)
 {
     s_spot_snap_n = gather_self_spots(s_spot_snap, SELF_SPOT_MAX);
+    s_spot_snap_gen++;
     if (s_map_obj) lv_obj_invalidate(s_map_obj);
 }
 
@@ -1132,6 +1165,9 @@ static void map_render_spots(lv_layer_t *layer, const lv_area_t *area_in)
      * full-brightness point - the endpoint is the loudest mark on the map. */
     const int64_t now_u = (int64_t)time(NULL);
 
+    map_arcs_update(&area, w, h);
+    const lv_area_t *clip = &layer->_clip_area;
+
     for (int i = 0; i < count; i++) {
         const self_spot_t *sp = &spots[i];
         if (!sp->has_pos || !passes_filter(sp)) continue;
@@ -1142,10 +1178,23 @@ static void map_render_spots(lv_layer_t *layer, const lv_area_t *area_in)
         line_dsc.opa   = old ? LV_OPA_30 : LV_OPA_80;
         dot_dsc.bg_opa = old ? LV_OPA_40 : LV_OPA_COVER;
 
-        line_dsc.color = lv_color_hex(source_color(sp->src));
-        draw_great_circle(layer, &line_dsc, &area, w, h, (float)s_my_lon, (float)s_my_lat, sp->lon, sp->lat);
+        const lv_area_t *box = &s_arc_box[i];
+        if (map_outside(clip, box->x1, box->y1, box->x2, box->y2, 6)) continue;
 
-        lv_point_precise_t p = project(&area, w, h, sp->lon, sp->lat);
+        line_dsc.color = lv_color_hex(source_color(sp->src));
+        const lv_point_precise_t *pt = s_arc[i];
+        for (int k = 1; k <= GC_SEGMENTS; k++) {
+            const lv_point_precise_t a = pt[k - 1], b = pt[k];
+            // The map wraps at +-180 deg but the path does not: a jump over half
+            // the screen width means this leg crossed the seam, so skip it.
+            if (fabsf((float)b.x - (float)a.x) > (float)w / 2.0f) continue;
+            if (map_outside(clip, a.x < b.x ? a.x : b.x, a.y < b.y ? a.y : b.y,
+                            a.x < b.x ? b.x : a.x, a.y < b.y ? b.y : a.y, 6)) continue;
+            line_dsc.p1 = a; line_dsc.p2 = b;
+            lv_draw_line(layer, &line_dsc);
+        }
+
+        const lv_point_precise_t p = pt[GC_SEGMENTS];
         dot_dsc.bg_color = lv_color_hex(source_color(sp->src));
         int r = old ? 3 : 5;   // landing dimple, bumped a tad to match the doubled line width above
         lv_area_t dot_area = { p.x - r, p.y - r, p.x + r, p.y + r };
@@ -2071,7 +2120,9 @@ static void update_conditions_tables(const band_conditions_t *c)
     }
     if (s_solar_table) {
         char val[16];
-        snprintf(val, sizeof(val), "%d", c->solar_flux);
+        /* The flux is never 0: a 0 is hamqsl having no value (seen 2026-12-27). */
+        if (c->solar_flux > 0) snprintf(val, sizeof(val), "%d", c->solar_flux);
+        else                   snprintf(val, sizeof(val), "-");
         lv_table_set_cell_value(s_solar_table, 0, 1, val);
         snprintf(val, sizeof(val), "%d", c->a_index);
         lv_table_set_cell_value(s_solar_table, 1, 1, val);

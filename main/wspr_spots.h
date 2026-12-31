@@ -24,8 +24,8 @@
  * full when rendering.
  */
 
-#define WSPR_SPOT_CALL_MAX  11   /* WSPR type-1 callsigns, plus room for NUL */
-#define WSPR_SPOT_GRID_MAX   5   /* 4-character Maidenhead field + NUL */
+#define WSPR_SPOT_CALL_MAX  12   /* `PFX/CALL6S` or `<...>`, = WSPR_CALL_LEN */
+#define WSPR_SPOT_GRID_MAX   7   /* 4 characters, 6 in type 3, "" in type 2 */
 #define WSPR_SPOT_CTY_MAX    4   /* DXCC alpha-3, as the FT8 list uses */
 #define WSPR_SNR_UNKNOWN     (-32768)  /* see snr_db below */
 #define WSPR_DRIFT_UNKNOWN   (-32768)  /* likewise - 0 Hz is a REAL reading */

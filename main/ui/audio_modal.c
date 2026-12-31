@@ -1,263 +1,402 @@
-// One-tap audio panel - see audio_modal.h for whose complaint this answers
-// and what deliberately is NOT in it.
-//
-// EVERY SIZE HERE IS SET FOR POOR EYESIGHT, not for balance. The operator,
-// after looking at the first version: "As Sam has poor eye sight and poor
-// dexterity - we need to improve this ... All text needs to be much bigger."
-// Title 48, labels and buttons 32, the warning 24. The SLIDERS are
-// deliberately plain - see make_slider(); dressing them up made them worse.
-// The panel grew to
-// 940x520 to hold it rather than the text being squeezed to fit the panel -
-// which is the mistake that produced the first version.
-
+/* The audio window - see audio_modal.h. Fonts are big on purpose (Sam W7STF). */
 #include "audio_modal.h"
 #include "ui_theme.h"
 #include "ui.h"
 #include "audio/rx_audio.h"
+#include "audio/line_in.h"
 #include "cat/cat.h"
 #include "feat/rx_rec.h"
 #include "ui/voice_view.h"
 #include "storage/settings.h"
+#include "display/display.h"
+#include "util/psram_task.h"
+#include "esp_attr.h"
+#include "esp_system.h"
 #include "esp_log.h"
-#include <stdio.h>
+#include "lvgl.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include <string.h>
 
 static const char *TAG = "audio_modal";
 
-/* ---- THE GRID ------------------------------------------------------------
- *
- * Every y and every width in this panel comes from here. The first version
- * had nine hand-picked numbers and the operator's verdict on the result was
- * "you will never be a UI style designer". He was right, and the fault was
- * not that anything was clipped - the arithmetic was correct - it was that
- * nothing shared a rhythm: the AGC label landed 4 px under the slider above
- * it, its buttons landed 10 px above the ones below, and three different row
- * widths (860 slider, 200 button, 320/260 buttons) fought each other inside a
- * 892 px panel.
- *
- * So: ONE content width, ONE gap between a control and the next label, and
- * rows derived rather than typed. Change a constant, the panel reflows.
- *
- * Vertical: title, optional warning, three label+slider rows, a 3-button row,
- * a 2-button row. PANEL_H is the sum, and the _Static_assert below refuses a
- * build that would run off a 720 px screen. */
-#define AM_PAD        24     /* panel padding, all four sides            */
-#define AM_W          892    /* content width - EVERY row is this wide   */
-#define AM_LBL_H      40     /* a 32 px font's line box                  */
-#define AM_SLIDER_H   30
-#define AM_GAP        30     /* control -> next label                    */
-#define AM_BTN_H      72
-#define AM_BTN_GAP    20
+#define PANEL_W    1160
+#define PANEL_H    696
+#define PAD        20
+#define CONTENT_W  (PANEL_W - 2 * PAD - 4)
+#define BODY_Y     88
+#define BODY_H     564
+#define TAB_N      3
 
-#define AM_Y_TITLE    0
-#define AM_Y_NOTE     58     /* 24 px warning; hidden most of the time   */
-#define AM_Y_ROW1     92     /* Tab5 speaker                             */
-#define AM_Y_ROW(n)   (AM_Y_ROW1 + (n) * (AM_LBL_H + AM_SLIDER_H + AM_GAP))
-#define AM_Y_SLIDER(n) (AM_Y_ROW(n) + AM_LBL_H)
-#define AM_Y_AGC      AM_Y_ROW(3)                      /* label          */
-/* +14: the label sat straight on top of the Fast button. "Then give a tad
- * more space between AGC and the Fast button" - operator, looking at it. */
-#define AM_Y_AGC_BTN  (AM_Y_AGC + AM_LBL_H + 14)
-#define AM_Y_BOTTOM   (AM_Y_AGC_BTN + AM_BTN_H + AM_GAP)
-#define AM_BTN_BOT_H  84
-#define AM_INNER_H    (AM_Y_BOTTOM + AM_BTN_BOT_H)
-#define AM_PANEL_H    (AM_INNER_H + 2 * AM_PAD)
-#define AM_PANEL_W    (AM_W + 2 * AM_PAD)
-/* Three across, two across - both spanning the same AM_W as the sliders. */
-#define AM_BTN3_W     ((AM_W - 2 * AM_BTN_GAP) / 3)
-#define AM_BTN4_W     ((AM_W - 3 * AM_BTN_GAP) / 4)
-#define AM_BTN2_W     ((AM_W - AM_BTN_GAP) / 2)
+static lv_obj_t *s_modal;
+static lv_obj_t *s_body[TAB_N];
+static lv_obj_t *s_tab_btn[TAB_N];
+static int       s_tab;
 
-/* The display is 720 tall. A panel that does not fit is a bug the compiler
- * can catch, and this file has now had two layout faults that a glance at
- * the glass found and a read of the source did not. */
-_Static_assert(AM_PANEL_H <= 700, "audio panel is too tall for the display");
+/* Listen */
+static lv_obj_t *s_sw_audio, *s_sw_hpmute, *s_note;
+static lv_obj_t *s_sld_vol, *s_lbl_vol, *s_sld_af, *s_lbl_af, *s_sld_rf, *s_lbl_rf, *s_lbl_rf_sub;
+static lv_obj_t *s_btn_mute, *s_lbl_mute, *s_btn_rec, *s_lbl_rec, *s_lbl_agc;
+/* Sound */
+static lv_obj_t *s_sld_gain, *s_lbl_gain, *s_sld_attack, *s_lbl_attack;
+static lv_obj_t *s_sld_release, *s_lbl_release, *s_lbl_off, *s_sw_bin, *s_sound_note;
+static lv_obj_t *s_sld_width, *s_lbl_width, *s_sld_blend, *s_lbl_blend, *s_sld_ovlp, *s_lbl_ovlp;
+/* Input */
+static lv_obj_t *s_dd_src, *s_lbl_src_note, *s_sld_lin, *s_lbl_lin, *s_bar, *s_lbl_level;
+static lv_obj_t *s_btn_save;
+static rx_source_t s_src_pending;
 
-static lv_obj_t *s_modal = NULL, *s_panel = NULL;
-static lv_obj_t *s_btn_mute = NULL, *s_lbl_mute = NULL;
-static lv_obj_t *s_btn_rec = NULL,  *s_lbl_rec = NULL;   /* F17 */
-static lv_obj_t *s_sl_vol = NULL,  *s_lbl_vol = NULL;
-static lv_obj_t *s_sl_af = NULL,   *s_lbl_af = NULL;
-static lv_obj_t *s_lbl_note = NULL;
-/* T78, Sam W7STF: "Can you add RF gain so we may experiment more with using
- * the pop-up for adjusting the experience between the ears?" - and an AGC
- * selection with it. Both already had working controls; this is placement. */
-static lv_obj_t *s_sl_rf = NULL,   *s_lbl_rf = NULL;
-static lv_obj_t *s_btn_agc[3] = {0};
+static lv_timer_t *s_level_timer;
+static lv_timer_t *s_resolve_timer;
+static int         s_resolve_ticks;
 
-/* What Slow / Fast / Off mean here, in the units rx_audio already takes.
- *
- * ⛔ ONE TABLE, and the drawer's two sliders remain the fine control. A
- * three-way button cannot express attack and release independently, so these
- * are presets over the same two numbers, taken from the guidance already in
- * rx_audio.h ("Fast (1) for CW, 3 default, 5 for SSB"; "30 for CW, 150
- * default, 400 for SSB"). Pressing one here overwrites what the drawer's
- * sliders hold - that is the trade for a one-tap control, and the drawer
- * still shows the result. */
-typedef struct { const char *name; uint8_t attack_ms; uint16_t release_ms; bool off; } agc_preset_t;
-static const agc_preset_t AGC_PRESETS[3] = {
-    { "Fast", 1,  30,  false },
-    { "Slow", 5,  400, false },
-    { "Off",  0,  0,   true  },
+typedef struct {
+    const char *cap;
+    uint8_t     attack_ms;   /* ignored when off */
+    uint16_t    release_ms;  /* ignored when off */
+    bool        off;
+    bool        hang;        /* CW only, see agc_layout() */
+} agc_preset_t;
+static const agc_preset_t AGC_PRESETS[] = {
+    { "Fast", 1,  30, false, false },
+    { "Med",  3, 150, false, false },
+    { "Slow", 5, 400, false, false },
+    { "Off",  0,   0, true,  false },
+    /* Fast attack, the gain HELD through the gaps of a word, then a fast
+     * let-go (rx_audio.c AGC_HANG_S). Outside CW it behaves as Slow. */
+    { "Hang", 1, 400, false, true  },
 };
+#define AGC_N    5
+#define AGC_SLOW 2
+#define AGC_OFF  3
+#define AGC_HANG 4
+static lv_obj_t *s_btn_agc[AGC_N];
 
+/* ---- building blocks ------------------------------------------------------ */
+
+static lv_obj_t *make_label(lv_obj_t *p, const char *text, const lv_font_t *font,
+                            uint32_t col, int x, int y)
+{
+    lv_obj_t *l = lv_label_create(p);
+    lv_label_set_text(l, text);
+    lv_obj_set_style_text_font(l, font, 0);
+    lv_obj_set_style_text_color(l, lv_color_hex(col), 0);
+    lv_obj_set_pos(l, x, y);
+    return l;
+}
+
+static lv_obj_t *make_btn(lv_obj_t *p, const char *text, int w, int h, int x, int y,
+                          lv_event_cb_t cb, void *ud, lv_obj_t **lbl_out)
+{
+    lv_obj_t *b = lv_button_create(p);
+    lv_obj_set_size(b, w, h);
+    lv_obj_set_pos(b, x, y);
+    lv_obj_set_style_radius(b, 8, 0);
+    lv_obj_set_style_bg_color(b, lv_color_hex(0x3a4149), 0);
+    lv_obj_set_style_border_color(b, lv_color_hex(0x5a6169), 0);
+    lv_obj_set_style_border_width(b, 2, 0);
+    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, ud);
+    lv_obj_t *l = lv_label_create(b);
+    lv_label_set_text(l, text);
+    lv_obj_set_style_text_font(l, &lv_font_montserrat_32, 0);
+    lv_obj_set_style_text_color(l, lv_color_white(), 0);
+    lv_obj_center(l);
+    if (lbl_out) *lbl_out = l;
+    return b;
+}
+
+static void btn_colour(lv_obj_t *b, uint32_t bg, uint32_t border)
+{
+    lv_obj_set_style_bg_color(b, lv_color_hex(bg), 0);
+    lv_obj_set_style_border_color(b, lv_color_hex(border), 0);
+}
+
+static lv_obj_t *make_slider(lv_obj_t *p, int x, int y, int w, int min, int max,
+                             lv_event_cb_t cb)
+{
+    lv_obj_t *s = lv_slider_create(p);
+    lv_obj_set_size(s, w, 30);
+    lv_obj_set_pos(s, x, y);
+    lv_slider_set_range(s, min, max);
+    lv_obj_set_ext_click_area(s, 20);
+    lv_obj_add_event_cb(s, cb, LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_add_event_cb(s, cb, LV_EVENT_RELEASED, NULL);
+    return s;
+}
+
+static lv_obj_t *make_switch(lv_obj_t *p, int x, int y, lv_event_cb_t cb)
+{
+    lv_obj_t *sw = lv_switch_create(p);
+    lv_obj_set_size(sw, 96, 52);
+    lv_obj_set_pos(sw, x, y);
+    lv_obj_set_style_bg_color(sw, lv_color_hex(0x33475c), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(sw, lv_color_hex(0x2e9e5b), LV_PART_INDICATOR | LV_STATE_CHECKED);
+    lv_obj_set_ext_click_area(sw, 14);
+    lv_obj_add_event_cb(sw, cb, LV_EVENT_VALUE_CHANGED, NULL);
+    return sw;
+}
+
+static void set_checked(lv_obj_t *o, bool on)
+{
+    if (on) lv_obj_add_state(o, LV_STATE_CHECKED);
+    else    lv_obj_clear_state(o, LV_STATE_CHECKED);
+}
+
+static lv_obj_t *s_btn_voice;
+
+/* A disabled control must LOOK disabled: the theme does not dim these. */
+static void set_live(lv_obj_t *o, bool on)
+{
+    if (on) lv_obj_clear_state(o, LV_STATE_DISABLED);
+    else    lv_obj_add_state(o, LV_STATE_DISABLED);
+    const lv_opa_t opa = on ? LV_OPA_COVER : LV_OPA_40;
+    lv_obj_set_style_opa(o, opa, LV_PART_MAIN);
+    if (lv_obj_check_type(o, &lv_slider_class) || lv_obj_check_type(o, &lv_switch_class)) {
+        lv_obj_set_style_opa(o, opa, LV_PART_INDICATOR);
+        lv_obj_set_style_opa(o, opa, LV_PART_KNOB);
+    }
+}
+
+/* ---- Listen --------------------------------------------------------------- */
+
+static bool mode_is_cw(void)
+{
+    const char *m = ui_get_mode_str();
+    return m && strstr(m, "CW") != NULL;
+}
+
+/* Hang is offered only in CW: elsewhere it does nothing Slow does not. */
+static void agc_layout(void)
+{
+    const int n = mode_is_cw() ? AGC_N : AGC_N - 1;
+    const int w = (CONTENT_W - 188 - (n - 1) * 12) / n;
+    for (int i = 0; i < AGC_N; i++) {
+        if (i >= n) { lv_obj_add_flag(s_btn_agc[i], LV_OBJ_FLAG_HIDDEN); continue; }
+        lv_obj_clear_flag(s_btn_agc[i], LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_size(s_btn_agc[i], w, 68);
+        lv_obj_set_x(s_btn_agc[i], 188 + i * (w + 12));
+    }
+}
+
+static int agc_current(void)
+{
+    if (settings_get_rxaud_agc_off()) return AGC_OFF;
+    if (rx_audio_get_agc_hang())      return mode_is_cw() ? AGC_HANG : AGC_SLOW;
+    const uint8_t  a = settings_get_rxaud_agc_attack_ms();
+    const uint16_t r = settings_get_rxaud_agc_release_ms();
+    for (int i = 0; i < 3; i++)
+        if (AGC_PRESETS[i].attack_ms == a && AGC_PRESETS[i].release_ms == r) return i;
+    return -1;
+}
+
+static void vol_label(int pct)
+{
+    lv_label_set_text_fmt(s_lbl_vol, "Tab5 speaker  %d%%%s", pct,
+                          rx_audio_is_muted() ? "  (muted)" : "");
+}
+
+/* Everything that can change without a touch on this window. */
 static void refresh(void)
 {
-    if (!s_modal) return;
+    const bool on    = rx_audio_is_enabled();
+    const bool muted = rx_audio_is_muted();
+    lv_label_set_text(s_lbl_mute, muted ? "Unmute" : "Mute");
+    btn_colour(s_btn_mute, muted ? 0xA02828 : 0x3a4149, muted ? 0xD04848 : 0x5a6169);
+    const bool rec = rx_rec_is_on();
+    lv_label_set_text(s_lbl_rec, rec ? "Stop" : "Record");
+    btn_colour(s_btn_rec, rec ? 0xA02828 : 0x3a4149, rec ? 0xD04848 : 0x5a6169);
 
-    bool muted = rx_audio_is_muted();
-    if (s_lbl_mute) lv_label_set_text(s_lbl_mute, muted ? "Unmute" : "Mute");
-    if (s_btn_mute) {
-        /* Red while muted, because a muted radio looks exactly like a dead one
-         * and the panel may be closed again in a second. */
-        lv_obj_set_style_bg_color(s_btn_mute,
-                                  lv_color_hex(muted ? 0xA02828 : 0x3a4149), 0);
-        lv_obj_set_style_border_color(s_btn_mute,
-                                      lv_color_hex(muted ? 0xD04848 : 0x5a6169), 0);
-    }
+    set_checked(s_sw_audio, on);
+    set_checked(s_sw_hpmute, settings_get_hp_mute_en());
+    lv_label_set_text(s_note,
+                      !on ? "RX audio is off."
+                      : rx_audio_restart_pending() ? "RX audio was switched on after boot - restart for sound."
+                      : "");
 
-    /* F17: red while the card is being written, like Mute, because a
-     * recording that is running unseen fills the card. */
-    if (s_btn_rec) {
-        bool on = rx_rec_is_on();
-        lv_label_set_text(s_lbl_rec, on ? "Stop rec" : "Record");
-        lv_obj_set_style_bg_color(s_btn_rec, lv_color_hex(on ? 0xA02828 : 0x3a4149), 0);
-        lv_obj_set_style_border_color(s_btn_rec, lv_color_hex(on ? 0xD04848 : 0x5a6169), 0);
-    }
+    lv_slider_set_value(s_sld_vol, rx_audio_get_volume(), LV_ANIM_OFF);
+    vol_label(rx_audio_get_volume());
+    set_live(s_sld_vol, on);
 
-    uint8_t vol = rx_audio_get_volume();
-    if (s_sl_vol && lv_slider_get_value(s_sl_vol) != vol)
-        lv_slider_set_value(s_sl_vol, vol, LV_ANIM_OFF);
-    if (s_lbl_vol) {
-        char b[48];
-        snprintf(b, sizeof(b), "Tab5 speaker  %u%%%s", (unsigned)vol,
-                 muted ? "   (muted)" : "");
-        lv_label_set_text(s_lbl_vol, b);
-    }
+#if KX3_PORT_RECEIVE_ONLY
+    /* Use the same CAT snapshot and units as KX3 settings. The upstream
+     * AF dB scale and positive RF gain are specific to the QMX. */
+    cat_kx3_status_t k;
+    cat_get_kx3_status(&k);
+    const bool ready = cat_is_ready() && !cat_kx3_rx_blocked_by_tx();
+    const bool af_ok = ready && k.af_gain_raw != CAT_KX3_UNKNOWN;
+    const bool rf_ok = ready && k.rf_gain_db != CAT_KX3_UNKNOWN;
+    set_live(s_sld_af, af_ok);
+    set_live(s_sld_rf, rf_ok);
+    if (af_ok) {
+        lv_slider_set_value(s_sld_af, k.af_gain_raw, LV_ANIM_OFF);
+        lv_label_set_text_fmt(s_lbl_af, "KX3 AF gain  %d%%", (k.af_gain_raw * 100 + 127) / 255);
+    } else lv_label_set_text(s_lbl_af, "KX3 AF gain  --");
+    if (rf_ok) {
+        lv_slider_set_value(s_sld_rf, k.rf_gain_db, LV_ANIM_OFF);
+        lv_label_set_text_fmt(s_lbl_rf, "KX3 RF gain  %d dB", k.rf_gain_db);
+    } else lv_label_set_text(s_lbl_rf, "KX3 RF gain  --");
 
-    /* RF gain, same read-back rule as AF below, plus one more reason: RF gain
-     * is PER BAND on this radio, so a value from the previous band is not
-     * merely stale, it is wrong.
-     *
-     * ⛔ THE LABEL SAYS WHOSE AUDIO IT IS (T96). Measured 2026-10-27: 54 dB
-     * to 0 moves the spectrum noise floor 0.06 dB. Stan KC7XE explained
-     * why on 2026-10-28 - I/Q mode hands over the raw 48 kHz PCM1804
-     * stream and every adjustment happens further down the radio's own
-     * processing chain, so RG cannot reach what the Tab5 receives. The
-     * control is real and works, for someone listening on the QMX's own
-     * headphones. It is not removed and it is not faked with a digital
-     * multiply, which would scale signal and noise together and change no
-     * SNR - the display floor/ceiling already moves the trace. */
-    int rf = cat_get_rf_gain();
-    if (s_lbl_rf) {
-        char b[64];
-        if (rf < 0) snprintf(b, sizeof(b), "QMX RF gain  --   (radio's own audio)");
-        else        snprintf(b, sizeof(b), "QMX RF gain  %d dB   (radio's own audio)", rf);
-        lv_label_set_text(s_lbl_rf, b);
-    }
-    if (s_sl_rf && rf >= 0 && lv_slider_get_value(s_sl_rf) != rf)
-        lv_slider_set_value(s_sl_rf, rf, LV_ANIM_OFF);
-
-    /* Which AGC preset is in force. Off is its own flag; otherwise the
-     * RELEASE time decides, because that is the one a listener hears. */
-    int sel;
-    if (settings_get_rxaud_agc_off()) {
-        sel = 2;
+#else
+    const int rf = cat_get_rf_gain();
+    if (rf >= 0) {
+        lv_slider_set_value(s_sld_rf, rf, LV_ANIM_OFF);
+        lv_label_set_text_fmt(s_lbl_rf, "QMX RF gain  %d dB", rf);
     } else {
-        uint16_t rel = settings_get_rxaud_agc_release_ms();
-        sel = (rel <= 100) ? 0 : 1;
+        lv_label_set_text(s_lbl_rf, "QMX RF gain  --");
     }
-    for (int i = 0; i < 3; i++) {
-        if (!s_btn_agc[i]) continue;
-        bool on = (i == sel);
-        lv_obj_set_style_bg_color(s_btn_agc[i],
-                                  lv_color_hex(on ? 0x2a4a2a : 0x3a4149), 0);
-        lv_obj_set_style_border_color(s_btn_agc[i],
-                                      lv_color_hex(on ? 0x5ad05a : 0x5a6169), 0);
-    }
-
-    /* The radio's own AF gain, in the dB its LCD shows. -1 means it has not
-     * answered AG; yet - say so rather than drawing a slider at a number
-     * nobody chose. */
-    int ag = cat_get_af_gain();
-    if (s_lbl_af) {
-        char b[48];
-        if (ag < 0) snprintf(b, sizeof(b), "Radio AF gain  --");
-        else        snprintf(b, sizeof(b), "Radio AF gain  %d dB", ag / 4);
-        lv_label_set_text(s_lbl_af, b);
-    }
-    if (s_sl_af && ag >= 0) {
-        int db = ag / 4;
+    const int af = cat_get_af_gain();
+    if (af >= 0) {
+        int db = af / 4;
         if (db > CAT_AF_GAIN_DB_MAX) db = CAT_AF_GAIN_DB_MAX;
-        if (lv_slider_get_value(s_sl_af) != db)
-            lv_slider_set_value(s_sl_af, db, LV_ANIM_OFF);
+        lv_slider_set_value(s_sld_af, db, LV_ANIM_OFF);
+        lv_label_set_text_fmt(s_lbl_af, "Radio AF gain  %d dB", db);
+        settings_set_qmx_vol_db((uint8_t)db);     /* the web page shows this */
+    } else {
+        lv_label_set_text(s_lbl_af, "Radio AF gain  --");
     }
 
-    /* ⛔ THE ONE THING THAT WOULD OTHERWISE BE A MYSTERY. If RX audio was off
-     * at boot the codec was never opened, so nothing here can make a sound and
-     * the sliders would move against silence. Samuel W7STF lost fifteen
-     * minutes to exactly that in October - the behaviour was right and the UI
-     * said nothing. */
-    if (s_lbl_note) {
-        if (!rx_audio_is_enabled()) {
-            lv_label_set_text(s_lbl_note,
-                "RX audio is off - turn it on in the drawer, then reboot.");
-            lv_obj_clear_flag(s_lbl_note, LV_OBJ_FLAG_HIDDEN);
-        } else if (rx_audio_restart_pending()) {
-            lv_label_set_text(s_lbl_note,
-                "RX audio was switched on after boot - reboot for sound.");
-            lv_obj_clear_flag(s_lbl_note, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_obj_add_flag(s_lbl_note, LV_OBJ_FLAG_HIDDEN);
+    /* A QDX has no audio output of its own, and AG/RG are refused on it
+     * (cat.c): greyed, like everything else it cannot do (operator 12-26). */
+    lv_obj_t *radio_rows[] = { s_lbl_af, s_sld_af, s_lbl_rf, s_sld_rf, s_lbl_rf_sub };
+    const bool qdx = cat_is_qdx();
+    set_live(s_btn_voice, !qdx);          /* voice_tx.c refuses a QDX */
+    for (size_t i = 0; i < sizeof radio_rows / sizeof radio_rows[0]; i++) {
+        set_live(radio_rows[i], !qdx);
+    }
+    if (qdx) {
+        lv_label_set_text(s_lbl_af, "Radio AF gain  not on a QDX");
+        lv_label_set_text(s_lbl_rf, "RF gain  not on a QDX");
+    }
+
+#endif
+    agc_layout();
+    const int agc = agc_current();
+    for (int i = 0; i < AGC_N; i++) {
+        btn_colour(s_btn_agc[i], i == agc ? 0x2a4a2a : 0x3a4149, i == agc ? 0x5ad05a : 0x5a6169);
+        set_live(s_btn_agc[i], on);
+    }
+    lv_label_set_text(s_lbl_agc, agc < 0 ? "AGC\nCustom" : "AGC");
+
+    /* Sound tab */
+    lv_slider_set_value(s_sld_gain, settings_get_rxaud_gain_d10(), LV_ANIM_OFF);
+    lv_label_set_text_fmt(s_lbl_gain, "%d", settings_get_rxaud_gain_d10() * 10);
+    lv_slider_set_value(s_sld_attack, settings_get_rxaud_agc_attack_ms(), LV_ANIM_OFF);
+    lv_label_set_text_fmt(s_lbl_attack, "%d ms", (int)settings_get_rxaud_agc_attack_ms());
+    lv_slider_set_value(s_sld_release, settings_get_rxaud_agc_release_ms(), LV_ANIM_OFF);
+    lv_label_set_text_fmt(s_lbl_release, "%d ms", (int)settings_get_rxaud_agc_release_ms());
+    set_live(s_sld_gain, on);
+    set_live(s_sld_attack, on);
+    set_live(s_sld_release, on);
+    lv_label_set_text(s_lbl_off, agc == AGC_OFF ? "AGC is off - AGC ceiling is a manual gain." : "");
+
+    const bool bin = rx_audio_get_binaural_enabled();
+    set_checked(s_sw_bin, bin);
+    set_live(s_sw_bin, on);
+    const int w = settings_get_rxaud_pan_width_x10();
+    const int b = settings_get_rxaud_pan_blend_x100();
+    const int o = settings_get_rxaud_pan_ovlp_x100();
+    lv_slider_set_value(s_sld_width, w, LV_ANIM_OFF);
+    lv_slider_set_value(s_sld_blend, b, LV_ANIM_OFF);
+    lv_slider_set_value(s_sld_ovlp, o, LV_ANIM_OFF);
+    lv_label_set_text_fmt(s_lbl_width, "%d.%d", w / 10, w % 10);
+    lv_label_set_text_fmt(s_lbl_blend, "0.%02d", b);
+    lv_label_set_text_fmt(s_lbl_ovlp, "0.%02d", o);
+    set_live(s_sld_width, on && bin);
+    set_live(s_sld_blend, on && bin);
+    set_live(s_sld_ovlp, on && bin);
+    lv_label_set_text(s_sound_note, on ? "" : "RX audio is off - switch it on in Listen.");
+}
+
+static void audio_sw_cb(lv_event_t *e)
+{
+    const bool on = lv_obj_has_state((lv_obj_t *)lv_event_get_target(e), LV_STATE_CHECKED);
+    rx_audio_set_enabled(on);
+    ESP_LOGI(TAG, "RX audio %s", on ? "enabled" : "disabled");
+    if (on && rx_audio_restart_pending())
+        ui_notice("Restart needed",
+                  "RX audio is switched on, but it will not play until the Tab5 "
+                  "is restarted. The audio hardware can only be started at boot, "
+                  "before USB and WiFi claim the memory it needs.\n\n"
+                  "Your radio will need a power cycle after that restart, as it "
+                  "does after any Tab5 restart.");
+    refresh();
+}
+
+static void hpmute_cb(lv_event_t *e)
+{
+    settings_set_hp_mute_en(lv_obj_has_state((lv_obj_t *)lv_event_get_target(e), LV_STATE_CHECKED));
+}
+
+static void vol_cb(lv_event_t *e)
+{
+    const int v = lv_slider_get_value((lv_obj_t *)lv_event_get_target(e));
+    rx_audio_set_volume((uint8_t)v);              /* persists itself */
+    vol_label(v);
+}
+
+#if KX3_PORT_RECEIVE_ONLY
+static void af_cb(lv_event_t *e)
+{
+    const int raw = lv_slider_get_value((lv_obj_t *)lv_event_get_target(e));
+    lv_label_set_text_fmt(s_lbl_af, "KX3 AF gain  %d%%", (raw * 100 + 127) / 255);
+    if (lv_event_get_code(e) == LV_EVENT_RELEASED && cat_kx3_set_af_gain_raw(raw) != ESP_OK) {
+        refresh();
+        ui_toast("KX3 AF gain unavailable");
+    }
+}
+
+static void rf_cb(lv_event_t *e)
+{
+    const int db = lv_slider_get_value((lv_obj_t *)lv_event_get_target(e));
+    lv_label_set_text_fmt(s_lbl_rf, "KX3 RF gain  %d dB", db);
+    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
+        if (cat_kx3_set_rf_gain_db(db) == ESP_OK) ui_flat_mode_reset();
+        else {
+            refresh();
+            ui_toast("KX3 RF gain unavailable");
         }
     }
 }
 
-/* ⛔ WHY THE TWO GAINS READ "--" UNTIL NOW.
- *
- * Operator: "Please make AF and QMX RF gain persistent - they always return
- * to --". They are not lost, they were never drawn: audio_modal_show() asks
- * the radio and then paints ONCE, while the answer arrives on the CAT poll
- * task a moment later with nothing left running to draw it. The drawer has
- * had a resolve timer for exactly this since the same bug there
- * (gain_resolve_cb in ui.c); this panel never got one.
- *
- * Same shape, same numbers as the drawer's: tick twice a second, re-ask
- * every ~3 s because an open-time query can be lost to a busy CAT pipe, and
- * give up after ~10 s rather than polling for ever. The timer exists only
- * while the panel is open. */
-#define AM_RESOLVE_PERIOD_MS   500
-#define AM_RESOLVE_MAX_TICKS   20   /* ~10 s  */
-#define AM_RESOLVE_REASK_EVERY 6    /* ~3 s   */
-static lv_timer_t *s_resolve_timer = NULL;
-static int         s_resolve_ticks = 0;
-
-static void resolve_stop(void)
+#else
+static void af_cb(lv_event_t *e)
 {
-    if (s_resolve_timer) { lv_timer_delete(s_resolve_timer); s_resolve_timer = NULL; }
-}
-
-static void resolve_cb(lv_timer_t *t)
-{
-    (void)t;
-    refresh();
-    bool waiting = (cat_get_af_gain() < 0) || (cat_get_rf_gain() < 0);
-    if (!waiting) { resolve_stop(); return; }
-    if (++s_resolve_ticks >= AM_RESOLVE_MAX_TICKS) { resolve_stop(); return; }
-    if ((s_resolve_ticks % AM_RESOLVE_REASK_EVERY) == 0) {
-        if (cat_get_af_gain() < 0) cat_query_af_gain();
-        if (cat_get_rf_gain() < 0) cat_query_rf_gain();
+    const int db = lv_slider_get_value((lv_obj_t *)lv_event_get_target(e));
+    lv_label_set_text_fmt(s_lbl_af, "Radio AF gain  %d dB", db);
+    cat_request_af_gain(db * 4);
+    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {
+        cat_sidetone_mirror_from_af_gain(db * 4);
+        settings_set_qmx_vol_db((uint8_t)db);
     }
 }
 
-static void modal_close(void)
+static void rf_cb(lv_event_t *e)
 {
-    resolve_stop();
-    if (s_modal) lv_obj_add_flag(s_modal, LV_OBJ_FLAG_HIDDEN);
+    const int db = lv_slider_get_value((lv_obj_t *)lv_event_get_target(e));
+    lv_label_set_text_fmt(s_lbl_rf, "QMX RF gain  %d dB", db);
+    if (lv_event_get_code(e) == LV_EVENT_RELEASED) {   /* one write, not a stream */
+        cat_request_rf_gain(db);
+        ui_flat_mode_reset();                          /* the noise floor moved */
+    }
 }
 
-static void close_cb(lv_event_t *e) { (void)e; modal_close(); }
-
-static void voice_cb(lv_event_t *e) { (void)e; modal_close(); voice_view_show(); }
+#endif
+static void agc_cb(lv_event_t *e)
+{
+    const agc_preset_t *p = &AGC_PRESETS[(int)(intptr_t)lv_event_get_user_data(e)];
+    settings_set_rxaud_agc_off(p->off);
+    rx_audio_set_agc_off(p->off);
+    rx_audio_set_agc_hang(p->hang);
+    settings_set_rxaud_agc_hang(p->hang);
+    if (!p->off) {
+        settings_set_rxaud_agc_attack_ms(p->attack_ms);
+        rx_audio_set_agc_attack_ms(p->attack_ms);
+        settings_set_rxaud_agc_release_ms(p->release_ms);
+        rx_audio_set_agc_release_ms(p->release_ms);
+    }
+    ESP_LOGI(TAG, "AGC preset '%s'", p->cap);
+    refresh();
+}
 
 static void mute_cb(lv_event_t *e)
 {
@@ -269,259 +408,412 @@ static void mute_cb(lv_event_t *e)
 static void rec_cb(lv_event_t *e)
 {
     (void)e;
-    if (rx_rec_is_on()) { rx_rec_stop(); ui_toast("Recording saved"); }
-    else if (!rx_rec_start()) ui_toast("Cannot record: no SD card");
+    if (rx_rec_is_on())        rx_rec_stop();
+    else if (!rx_rec_start())  ui_toast("Cannot record: no SD card");
     refresh();
 }
 
-static void vol_cb(lv_event_t *e)
+static void close_modal(void);
+
+static void voice_cb(lv_event_t *e)
 {
-    int v = lv_slider_get_value(lv_event_get_target(e));
-    rx_audio_set_volume((uint8_t)v);
+    (void)e;
+    close_modal();
+    voice_view_show();
+}
+
+static void build_listen(lv_obj_t *b)
+{
+    make_label(b, "RX audio", &lv_font_montserrat_32, 0xdddddd, 0, 8);
+    s_sw_audio = make_switch(b, 190, 0, audio_sw_cb);
+    make_label(b, "Mute speaker for headphones", &lv_font_montserrat_32, 0xdddddd, 400, 8);
+    s_sw_hpmute = make_switch(b, 930, 0, hpmute_cb);
+    s_note = make_label(b, "", &lv_font_montserrat_24, 0xFFC864, 0, 62);
+
+    s_lbl_vol = make_label(b, "", &lv_font_montserrat_32, 0xdddddd, 0, 100);
+    s_sld_vol = make_slider(b, 500, 104, 590, 0, 100, vol_cb);
+    s_lbl_af = make_label(b, "", &lv_font_montserrat_32, 0xdddddd, 0, 184);
+    s_sld_af = make_slider(b, 500, 188, 590, 0, KX3_PORT_RECEIVE_ONLY ? 255 : CAT_AF_GAIN_DB_MAX, af_cb);
+    s_lbl_rf = make_label(b, "", &lv_font_montserrat_32, 0xdddddd, 0, 260);
+    s_lbl_rf_sub = make_label(b, KX3_PORT_RECEIVE_ONLY ? "relative to maximum gain" : "radio's own audio", &lv_font_montserrat_20, 0x9aa4ae, 0, 300);
+    s_sld_rf = make_slider(b, 500, 272, 590, KX3_PORT_RECEIVE_ONLY ? -60 : 0,
+                           KX3_PORT_RECEIVE_ONLY ? 0 : 99, rf_cb);
+
+    s_lbl_agc = make_label(b, "AGC", &lv_font_montserrat_32, 0xdddddd, 0, 358);
+    for (int i = 0; i < AGC_N; i++)
+        s_btn_agc[i] = make_btn(b, AGC_PRESETS[i].cap, 220, 68, 188 + i * 232, 360,
+                                agc_cb, (void *)(intptr_t)i, NULL);
+
+    s_btn_mute = make_btn(b, "Mute", 358, 84, 0, 480, mute_cb, NULL, &s_lbl_mute);
+    s_btn_rec  = make_btn(b, "Record", 358, 84, 379, 480, rec_cb, NULL, &s_lbl_rec);
+    s_btn_voice = make_btn(b, "Voice TX", 358, 84, 758, 480, voice_cb, NULL, NULL);
+}
+
+/* ---- Sound ---------------------------------------------------------------- */
+
+static void gain_cb(lv_event_t *e)
+{
+    const int v = lv_slider_get_value((lv_obj_t *)lv_event_get_target(e));
+    settings_set_rxaud_gain_d10((uint8_t)v);
+    rx_audio_apply_agc_ceiling();
+    lv_label_set_text_fmt(s_lbl_gain, "%d", v * 10);
+}
+
+static void attack_cb(lv_event_t *e)
+{
+    const int v = lv_slider_get_value((lv_obj_t *)lv_event_get_target(e));
+    settings_set_rxaud_agc_attack_ms((uint8_t)v);
+    rx_audio_set_agc_attack_ms((uint8_t)v);
+    lv_label_set_text_fmt(s_lbl_attack, "%d ms", v);
+    if (lv_event_get_code(e) == LV_EVENT_RELEASED) refresh();   /* AGC is Custom now */
+}
+
+static void release_cb(lv_event_t *e)
+{
+    const int v = lv_slider_get_value((lv_obj_t *)lv_event_get_target(e));
+    settings_set_rxaud_agc_release_ms((uint16_t)v);
+    rx_audio_set_agc_release_ms((uint16_t)v);
+    lv_label_set_text_fmt(s_lbl_release, "%d ms", v);
+    if (lv_event_get_code(e) == LV_EVENT_RELEASED) refresh();
+}
+
+static void bin_cb(lv_event_t *e)
+{
+    rx_audio_set_binaural_enabled(lv_obj_has_state((lv_obj_t *)lv_event_get_target(e),
+                                                   LV_STATE_CHECKED));
     refresh();
 }
 
-static void af_cb(lv_event_t *e)
+static void width_cb(lv_event_t *e)
 {
-    int db = lv_slider_get_value(lv_event_get_target(e));
-    /* The radio takes 0.25 dB steps; the slider is in whole dB because that is
-     * what its LCD shows. Deferred to the poll task inside cat.c - a direct
-     * write here races the FA/MD/FW poll and comes back "?;". */
-    cat_request_af_gain((uint16_t)(db * 4));
-    // Sidetone mirror (if the CW page has it armed) commits on RELEASE only,
-    // same rule as RF gain below - it is the expensive MM/MU; write, and AG
-    // itself fires on every drag tick.
-    if (lv_event_get_code(e) == LV_EVENT_RELEASED)
-        cat_sidetone_mirror_from_af_gain((uint16_t)(db * 4));
-    if (s_lbl_af) {
-        char b[48];
-        snprintf(b, sizeof(b), "Radio AF gain  %d dB", db);
-        lv_label_set_text(s_lbl_af, b);
+    const int v = lv_slider_get_value((lv_obj_t *)lv_event_get_target(e));
+    settings_set_rxaud_pan_width_x10((uint8_t)v);
+    rx_audio_set_pan_width((float)v / 10.0f);
+    lv_label_set_text_fmt(s_lbl_width, "%d.%d", v / 10, v % 10);
+}
+
+static void blend_cb(lv_event_t *e)
+{
+    const int v = lv_slider_get_value((lv_obj_t *)lv_event_get_target(e));
+    settings_set_rxaud_pan_blend_x100((uint8_t)v);
+    rx_audio_set_pan_blend((float)v / 100.0f);
+    lv_label_set_text_fmt(s_lbl_blend, "0.%02d", v);
+}
+
+static void ovlp_cb(lv_event_t *e)
+{
+    const int v = lv_slider_get_value((lv_obj_t *)lv_event_get_target(e));
+    settings_set_rxaud_pan_ovlp_x100((uint8_t)v);
+    rx_audio_set_pan_overlap((float)v / 100.0f);
+    lv_label_set_text_fmt(s_lbl_ovlp, "0.%02d", v);
+}
+
+static void sound_row(lv_obj_t *b, const char *cap, int y, int min, int max,
+                      lv_event_cb_t cb, lv_obj_t **sld, lv_obj_t **val)
+{
+    make_label(b, cap, &lv_font_montserrat_28, 0xdddddd, 0, y);
+    *sld = make_slider(b, 300, y + 2, 660, min, max, cb);
+    *val = make_label(b, "", &lv_font_montserrat_28, 0xdddddd, 990, y);
+}
+
+static void build_sound(lv_obj_t *b)
+{
+    sound_row(b, "AGC ceiling", 4,   5, 150, gain_cb,    &s_sld_gain,    &s_lbl_gain);
+    sound_row(b, "AGC attack",  66,  1, 50,  attack_cb,  &s_sld_attack,  &s_lbl_attack);
+    sound_row(b, "AGC release", 128, 10, 500, release_cb, &s_sld_release, &s_lbl_release);
+    s_lbl_off = make_label(b, "", &lv_font_montserrat_24, 0xFFC864, 0, 182);
+    lv_obj_t *line = lv_obj_create(b);
+    lv_obj_remove_style_all(line);
+    lv_obj_set_size(line, CONTENT_W, 2);
+    lv_obj_set_pos(line, 0, 220);
+    lv_obj_set_style_bg_color(line, lv_color_hex(0x555555), 0);
+    lv_obj_set_style_bg_opa(line, LV_OPA_COVER, 0);
+    make_label(b, "Binaural CW", &lv_font_montserrat_32, 0xdddddd, 0, 244);
+    s_sw_bin = make_switch(b, 300, 236, bin_cb);
+    sound_row(b, "Width",   310, 0, 30,  width_cb, &s_sld_width, &s_lbl_width);
+    sound_row(b, "Blend",   372, 0, 50,  blend_cb, &s_sld_blend, &s_lbl_blend);
+    sound_row(b, "Overlap", 434, 0, 100, ovlp_cb,  &s_sld_ovlp,  &s_lbl_ovlp);
+    s_sound_note = make_label(b, "", &lv_font_montserrat_28, 0xFFC864, 0, 504);
+}
+
+/* ---- Input ---------------------------------------------------------------- */
+
+/* The order is rx_source_t. */
+#if KX3_PORT_RECEIVE_ONLY
+#define SRC_OPTIONS "KX3 sound-card adapter (USB)\nGeneric IQ  (not yet)\nLine in  -  3.5 mm jack\nInternal mics  (not yet)"
+#else
+#define SRC_OPTIONS "QMX / QDX  (USB)\nGeneric IQ  (not yet)\nLine in  -  3.5 mm jack\nInternal mics  (not yet)"
+#endif
+
+static RTC_NOINIT_ATTR uint32_t s_reopen_magic;
+#define REOPEN_MAGIC 0x7210A5D1u
+
+bool audio_modal_reopen_pending(void)
+{
+    const bool p = (s_reopen_magic == REOPEN_MAGIC);
+    s_reopen_magic = 0;                 /* one shot: consumed before it is acted on */
+    return p;
+}
+
+static void source_note(const char *text, uint32_t col)
+{
+    lv_label_set_text(s_lbl_src_note, text);
+    lv_obj_set_style_text_color(s_lbl_src_note, lv_color_hex(col), 0);
+}
+
+/* The dropdown and the Save button from what is stored. */
+static void source_reset(void)
+{
+    s_src_pending = settings_get_rx_source();
+    lv_dropdown_set_selected(s_dd_src, (uint32_t)s_src_pending);
+    source_note("Chosen once at boot. The jack and the radio cannot both be live - "
+                "the USB host and the audio input need the same memory.", 0x9aa4ae);
+    lv_obj_add_flag(s_btn_save, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void source_cb(lv_event_t *e)
+{
+    const rx_source_t want = (rx_source_t)lv_dropdown_get_selected((lv_obj_t *)lv_event_get_target(e));
+    if (!rx_source_implemented(want)) {
+        source_reset();
+        source_note("That source is not implemented yet - it is listed so you can see "
+                    "the hardware supports it.", 0xFFA040);
+        return;
     }
+    if (want == settings_get_rx_source()) {
+        source_reset();
+        return;
+    }
+    s_src_pending = want;
+    source_note("Press Save to change the input. The Tab5 restarts, because the source "
+                "is chosen at boot.", 0xFFC864);
+    lv_obj_clear_flag(s_btn_save, LV_OBJ_FLAG_HIDDEN);
 }
 
-static lv_obj_t *make_btn(lv_obj_t *parent, const char *text, int w, int h,
-                          lv_align_t align, int x, int y,
-                          lv_event_cb_t cb, lv_obj_t **lbl_out)
+static void source_list_open_cb(lv_event_t *e)
 {
-    lv_obj_t *b = lv_btn_create(parent);
-    lv_obj_set_size(b, w, h);
-    lv_obj_align(b, align, x, y);
-    lv_obj_set_style_radius(b, 8, 0);
-    lv_obj_set_style_border_width(b, 2, 0);
-    lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *l = lv_label_create(b);
+    lv_obj_t *list = lv_dropdown_get_list((lv_obj_t *)lv_event_get_target(e));
+    if (!list) return;
+    lv_obj_set_style_text_font(list, &lv_font_montserrat_28, 0);
+    ui_dropdown_list_unfold(list);
+}
+
+static void save_restart_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(250));
+    display_set_brightness(0);          /* go dark before the restart */
+    vTaskDelay(pdMS_TO_TICKS(80));
+    esp_restart();
+}
+
+static void save_cb(lv_event_t *e)
+{
+    (void)e;
+    if (s_src_pending == settings_get_rx_source()) return;
+    settings_set_rx_source(s_src_pending);
+    settings_flush();
+    if (rx_source_is_real(s_src_pending)) s_reopen_magic = REOPEN_MAGIC;
+    ESP_LOGW(TAG, "input source changed to %d - restarting", (int)s_src_pending);
+    close_modal();
+    psram_task_create(save_restart_task, "src_restart", 3072, NULL, 3, tskNO_AFFINITY);
+}
+
+static void lin_cb(lv_event_t *e)
+{
+    const int v = line_in_gain_db_normalize(lv_slider_get_value((lv_obj_t *)lv_event_get_target(e)));
+    settings_set_line_in_gain_db(v);
+    if (line_in_running()) line_in_set_gain_db(v);
+    lv_label_set_text_fmt(s_lbl_lin, "%u dB", (unsigned)v);
+}
+
+/* Live peak, only while the window is open and the Input tab shows. */
+static void level_cb(lv_timer_t *t)
+{
+    (void)t;
+    if (s_tab != AUDIO_TAB_INPUT) return;
+    if (!line_in_running()) {
+        lv_bar_set_value(s_bar, -60, LV_ANIM_OFF);
+        lv_label_set_text(s_lbl_level, "jack not active");
+        return;
+    }
+    const float db = line_in_peak_dbfs();
+    int v = (int)db;
+    if (v < -60) v = -60;
+    if (v > 0) v = 0;
+    lv_bar_set_value(s_bar, v, LV_ANIM_OFF);
+    const bool clip = line_in_clip_count() > 0;
+    if (clip) lv_label_set_text(s_lbl_level, "CLIP - turn it down");
+    else      lv_label_set_text_fmt(s_lbl_level, "%d dBFS", (int)db);
+    const uint32_t col = (clip || v > -3) ? 0xE05050 : v > -12 ? 0xE0C040 : 0x40C040;
+    lv_obj_set_style_bg_color(s_bar, lv_color_hex(col), LV_PART_INDICATOR);
+}
+
+static lv_obj_t *wrap_label(lv_obj_t *p, const char *text, uint32_t col, int y)
+{
+    lv_obj_t *l = make_label(p, "", &lv_font_montserrat_24, col, 0, y);
+    lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(l, CONTENT_W);
     lv_label_set_text(l, text);
-    lv_obj_set_style_text_color(l, lv_color_hex(0xffffff), 0);
-    lv_obj_set_style_text_font(l, &lv_font_montserrat_32, 0);
-    lv_obj_center(l);
-    if (lbl_out) *lbl_out = l;
-    return b;
+    return l;
 }
 
-/* RF gain. VALUE_CHANGED moves the LABEL only; RELEASED is the one that
- * writes - the same rule as the drawer's own slider, and for the same reason:
- * the QMX stores RF gain per band in the operator's configuration, so a drag
- * must not stream sixty writes into it. */
-static void rf_cb(lv_event_t *e)
+static void build_input(lv_obj_t *b)
 {
-    int db = (int)lv_slider_get_value(lv_event_get_target(e));
-    if (s_lbl_rf) {
-        char b[48];
-        snprintf(b, sizeof(b), "QMX RF gain  %d dB", db);
-        lv_label_set_text(s_lbl_rf, b);
-    }
-    if (lv_event_get_code(e) != LV_EVENT_RELEASED) return;
-    cat_request_rf_gain((uint8_t)db);
-    /* RF gain moves the noise floor the panadapter is calibrated against, so
-     * flat mode has to re-learn it or the whole trace sits at the wrong
-     * height until it drifts back. Same call the drawer makes. */
-    ui_flat_mode_reset();
-    ESP_LOGI(TAG, "QMX RF gain -> %d dB (this band)", db);
+    make_label(b, "Audio source", &lv_font_montserrat_32, 0xdddddd, 0, 12);
+    s_dd_src = lv_dropdown_create(b);
+    lv_dropdown_set_options(s_dd_src, SRC_OPTIONS);
+    lv_obj_set_size(s_dd_src, 700, 60);
+    lv_obj_set_pos(s_dd_src, 300, 0);
+    lv_obj_set_style_text_font(s_dd_src, &lv_font_montserrat_28, 0);
+    lv_obj_add_event_cb(s_dd_src, source_cb, LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_add_event_cb(s_dd_src, source_list_open_cb, LV_EVENT_READY, NULL);
+    s_lbl_src_note = wrap_label(b, "", 0x9aa4ae, 70);
+
+    wrap_label(b, "Jack wiring: 4-pole (TRRS) plug only. Signal on the ring nearest the plug "
+                  "body, screen on the sleeve. A 3-pole plug shorts the input to ground and "
+                  "reads nothing.", 0xdddddd, 142);
+
+    make_label(b, "Line-in gain", &lv_font_montserrat_32, 0xdddddd, 0, 232);
+    s_sld_lin = make_slider(b, 300, 236, 660, 0, LINE_IN_GAIN_DB_MAX, lin_cb);
+    s_lbl_lin = make_label(b, "", &lv_font_montserrat_28, 0xdddddd, 990, 232);
+
+    make_label(b, "Input level", &lv_font_montserrat_32, 0xdddddd, 0, 298);
+    s_bar = lv_bar_create(b);
+    lv_obj_set_size(s_bar, 660, 30);
+    lv_obj_set_pos(s_bar, 300, 302);
+    lv_bar_set_range(s_bar, -60, 0);
+    s_lbl_level = make_label(b, "", &lv_font_montserrat_24, 0xdddddd, 300, 346);
+    wrap_label(b, "Live peak, updated 10x a second. Raise the gain until speech or noise peaks "
+                  "sit around -12 dB (amber), and back off if it says CLIP.", 0x9aa4ae, 396);
+
+    s_btn_save = make_btn(b, "Save and restart", 420, 84, (CONTENT_W - 420) / 2, 478,
+                          save_cb, NULL, NULL);
 }
 
-static void agc_cb(lv_event_t *e)
+/* ---- the window ----------------------------------------------------------- */
+
+/* The radio answers RF and AF gain later, or not at all: ask a few times. */
+static void resolve_cb(lv_timer_t *t)
 {
-    /* Which button, by identity rather than by user data: make_btn() does not
-     * carry user data, and registering a SECOND callback just to attach an
-     * index would fire the first one with NULL and act as button 0. */
-    lv_obj_t *t = lv_event_get_target(e);
-    int i = -1;
-    for (int k = 0; k < 3; k++) if (s_btn_agc[k] == t) i = k;
-    if (i < 0) return;
-    const agc_preset_t *p = &AGC_PRESETS[i];
-    rx_audio_set_agc_off(p->off);
-    settings_set_rxaud_agc_off(p->off);
-    if (!p->off) {
-        rx_audio_set_agc_attack_ms(p->attack_ms);
-        rx_audio_set_agc_release_ms(p->release_ms);
-        settings_set_rxaud_agc_attack_ms(p->attack_ms);
-        settings_set_rxaud_agc_release_ms(p->release_ms);
+    (void)t;
+#if KX3_PORT_RECEIVE_ONLY
+    /* KX3 polls both gains already. Do not queue QMX queries. */
+    cat_kx3_status_t k;
+    cat_get_kx3_status(&k);
+    if ((k.rf_gain_db != CAT_KX3_UNKNOWN && k.af_gain_raw != CAT_KX3_UNKNOWN) ||
+        ++s_resolve_ticks >= 20) lv_timer_pause(s_resolve_timer);
+#else
+    if (cat_get_rf_gain() >= 0 && cat_get_af_gain() >= 0) {
+        lv_timer_pause(s_resolve_timer);
+        refresh();
+        return;
     }
-    ESP_LOGI(TAG, "AGC -> %s", p->name);
+    if (++s_resolve_ticks >= 20) lv_timer_pause(s_resolve_timer);
+    else if (s_resolve_ticks % 6 == 0) { cat_query_af_gain(); cat_query_rf_gain(); }
+#endif
     refresh();
 }
 
-static lv_obj_t *make_slider(lv_obj_t *parent, int y, int max, lv_event_cb_t cb)
+static void show_tab(int tab)
 {
-    lv_obj_t *s = lv_slider_create(parent);
-    /* ⛔ PLAIN, LIKE EVERY OTHER SLIDER ON THE DEVICE. The first version gave
-     * these a 20 px knob pad and hand-picked track colours, on the theory that
-     * low vision wants a bigger target. On the glass it was wrong twice over:
-     * the knob drew as an outsized disc that overhung the track, and at the
-     * bottom of its range it sat outside the bar altogether. The operator,
-     * looking at it: "all good except please revert the sliders only on the
-     * Audio window".
-     *
-     * The text around them is what carries the legibility here - that part he
-     * kept. A control that looks like nothing else in the UI is not clearer,
-     * it is just unfamiliar, and the drawer's sliders are the shape his hands
-     * already know. Same construction as those: size, range, callback. */
-    lv_obj_set_size(s, AM_W, AM_SLIDER_H);
-    lv_obj_align(s, LV_ALIGN_TOP_LEFT, 0, y);
-    lv_slider_set_range(s, 0, max);
-    lv_obj_add_event_cb(s, cb, LV_EVENT_VALUE_CHANGED, NULL);
-    /* RELEASED as well, for the controls that must commit on release rather
-     * than on every tick of a drag (RF gain). A callback that does not care
-     * simply never sees a difference - the volume and AF ones return the same
-     * value either way. */
-    lv_obj_add_event_cb(s, cb, LV_EVENT_RELEASED, NULL);
-    return s;
+    s_tab = tab;
+    for (int i = 0; i < TAB_N; i++) {
+        if (i == tab) lv_obj_clear_flag(s_body[i], LV_OBJ_FLAG_HIDDEN);
+        else          lv_obj_add_flag(s_body[i], LV_OBJ_FLAG_HIDDEN);
+        btn_colour(s_tab_btn[i], i == tab ? 0x2a4a2a : 0x3a4149, i == tab ? 0x5ad05a : 0x5a6169);
+    }
 }
 
-static void modal_build(void)
-{
-    if (s_modal) return;
-    lv_obj_t *scr = lv_screen_active();
+static void tab_cb(lv_event_t *e) { show_tab((int)(intptr_t)lv_event_get_user_data(e)); }
 
-    s_modal = lv_obj_create(scr);
-    lv_obj_set_size(s_modal, LV_PCT(100), LV_PCT(100));
-    lv_obj_set_pos(s_modal, 0, 0);
-    lv_obj_set_style_bg_color(s_modal, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_bg_opa(s_modal, UI_OPA_MODAL_SCRIM, 0);
-    lv_obj_set_style_border_width(s_modal, 0, 0);
-    lv_obj_set_style_radius(s_modal, 0, 0);
-    lv_obj_set_style_pad_all(s_modal, 0, 0);
-    lv_obj_clear_flag(s_modal, LV_OBJ_FLAG_SCROLLABLE);
+static void close_modal(void)
+{
+    if (!s_modal) return;
     lv_obj_add_flag(s_modal, LV_OBJ_FLAG_HIDDEN);
-    /* Tapping the scrim closes it. The whole point is to be quick to leave as
-     * well as quick to reach - Samuel counted the dismissing gesture too. */
+    lv_timer_pause(s_resolve_timer);
+    lv_timer_pause(s_level_timer);
+}
+
+static void close_cb(lv_event_t *e) { (void)e; close_modal(); }
+
+static void build(void)
+{
+    s_modal = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(s_modal);
+    lv_obj_set_size(s_modal, 1280, 720);
+    lv_obj_set_style_bg_color(s_modal, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(s_modal, UI_OPA_MODAL_SCRIM, 0);
+    lv_obj_clear_flag(s_modal, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_modal, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_modal, close_cb, LV_EVENT_CLICKED, NULL);
 
-    s_panel = lv_obj_create(s_modal);
-    /* Derived, not typed - see THE GRID at the top of this file. */
-    lv_obj_set_size(s_panel, AM_PANEL_W, AM_PANEL_H);
-    lv_obj_center(s_panel);
-    lv_obj_set_style_bg_color(s_panel, lv_color_hex(0x1c2128), 0);
-    lv_obj_set_style_bg_opa(s_panel, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_color(s_panel, lv_color_hex(0x555555), 0);
-    lv_obj_set_style_border_width(s_panel, 2, 0);
-    lv_obj_set_style_radius(s_panel, 10, 0);
-    lv_obj_set_style_pad_all(s_panel, AM_PAD, 0);
-    lv_obj_clear_flag(s_panel, LV_OBJ_FLAG_SCROLLABLE);
-    /* Stop a tap inside the panel from reaching the scrim behind it. */
-    lv_obj_add_flag(s_panel, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_t *panel = lv_obj_create(s_modal);
+    lv_obj_set_size(panel, PANEL_W, PANEL_H);
+    lv_obj_center(panel);
+    lv_obj_set_style_bg_color(panel, lv_color_hex(0x1c2128), 0);
+    lv_obj_set_style_border_color(panel, lv_color_hex(0x555555), 0);
+    lv_obj_set_style_border_width(panel, 2, 0);
+    lv_obj_set_style_pad_all(panel, PAD, 0);
+    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(panel, LV_OBJ_FLAG_CLICKABLE);      /* a tap stays in the panel */
 
-    lv_obj_t *title = lv_label_create(s_panel);
-    lv_label_set_text(title, "Audio");
-    lv_obj_set_style_text_color(title, lv_color_hex(0xffffff), 0);
-    /* 48, not 40: the build carries 14/18/20/22/24/26/28/32/48 and nothing
-     * between 32 and 48. Adding a font size costs flash in a binary with 25%
-     * left, and 48 is the right end of the choice anyway for the one word
-     * that says which panel this is. */
-    lv_obj_set_style_text_font(title, &lv_font_montserrat_48, 0);
-    lv_obj_align(title, LV_ALIGN_TOP_LEFT, 0, AM_Y_TITLE);
+    static const char *const k_tab[TAB_N] = { "Listen", "Sound", "Input" };
+    for (int i = 0; i < TAB_N; i++)
+        s_tab_btn[i] = make_btn(panel, k_tab[i], 220, 68, i * 232, 0, tab_cb,
+                                (void *)(intptr_t)i, NULL);
+    lv_obj_t *close = make_btn(panel, "Close", 180, 68, CONTENT_W - 180, 0, close_cb, NULL, NULL);
 
-    s_lbl_vol = lv_label_create(s_panel);
-    lv_obj_set_style_text_font(s_lbl_vol, &lv_font_montserrat_32, 0);
-    lv_obj_set_style_text_color(s_lbl_vol, lv_color_hex(0xdddddd), 0);
-    lv_obj_align(s_lbl_vol, LV_ALIGN_TOP_LEFT, 0, AM_Y_ROW(0));
-    s_sl_vol = make_slider(s_panel, AM_Y_SLIDER(0), 100, vol_cb);
-
-    s_lbl_af = lv_label_create(s_panel);
-    lv_obj_set_style_text_font(s_lbl_af, &lv_font_montserrat_32, 0);
-    lv_obj_set_style_text_color(s_lbl_af, lv_color_hex(0xdddddd), 0);
-    lv_obj_align(s_lbl_af, LV_ALIGN_TOP_LEFT, 0, AM_Y_ROW(1));
-    s_sl_af = make_slider(s_panel, AM_Y_SLIDER(1), CAT_AF_GAIN_DB_MAX, af_cb);
-
-    s_lbl_rf = lv_label_create(s_panel);
-    lv_obj_set_style_text_font(s_lbl_rf, &lv_font_montserrat_32, 0);
-    lv_obj_set_style_text_color(s_lbl_rf, lv_color_hex(0xdddddd), 0);
-    lv_obj_align(s_lbl_rf, LV_ALIGN_TOP_LEFT, 0, AM_Y_ROW(2));
-    s_sl_rf = make_slider(s_panel, AM_Y_SLIDER(2), CAT_RF_GAIN_DB_MAX, rf_cb);
-
-    {
-        lv_obj_t *agc = lv_label_create(s_panel);
-        lv_label_set_text(agc, "AGC");
-        lv_obj_set_style_text_font(agc, &lv_font_montserrat_32, 0);
-        lv_obj_set_style_text_color(agc, lv_color_hex(0xdddddd), 0);
-        lv_obj_align(agc, LV_ALIGN_TOP_LEFT, 0, AM_Y_AGC);
-        for (int i = 0; i < 3; i++) {
-            s_btn_agc[i] = make_btn(s_panel, AGC_PRESETS[i].name,
-                                    AM_BTN3_W, AM_BTN_H, LV_ALIGN_TOP_LEFT,
-                                    i * (AM_BTN3_W + AM_BTN_GAP), AM_Y_AGC_BTN,
-                                    agc_cb, NULL);
-        }
+    for (int i = 0; i < TAB_N; i++) {
+        s_body[i] = lv_obj_create(panel);
+        lv_obj_remove_style_all(s_body[i]);
+        lv_obj_set_size(s_body[i], CONTENT_W, BODY_H);
+        lv_obj_set_pos(s_body[i], 0, BODY_Y);
+        lv_obj_clear_flag(s_body[i], LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_clear_flag(s_body[i], LV_OBJ_FLAG_CLICKABLE);
     }
+    build_listen(s_body[AUDIO_TAB_LISTEN]);
+    build_sound(s_body[AUDIO_TAB_SOUND]);
+    build_input(s_body[AUDIO_TAB_INPUT]);
 
-    s_lbl_note = lv_label_create(s_panel);
-    lv_obj_set_style_text_font(s_lbl_note, &lv_font_montserrat_24, 0);
-    lv_obj_set_style_text_color(s_lbl_note, lv_color_hex(0xFFC864), 0);
-    /* Under the title, not buried between the controls: when it is showing,
-     * it is the most important thing on the panel - the radio is silent. Its
-     * row is reserved whether or not it is visible, so nothing below moves
-     * when it appears. */
-    lv_obj_align(s_lbl_note, LV_ALIGN_TOP_LEFT, 0, AM_Y_NOTE);
-    lv_label_set_text(s_lbl_note, "");
-    lv_obj_add_flag(s_lbl_note, LV_OBJ_FLAG_HIDDEN);
-
-    /* Placed on the grid, NOT bottom-aligned. Bottom alignment is what let
-     * the AGC row drift to within 10 px of these two: the two rows were
-     * measured from opposite ends of the panel, so neither number knew about
-     * the other. Both halves span AM_W between them, like every other row. */
-    s_btn_mute = make_btn(s_panel, "Mute", AM_BTN4_W, AM_BTN_BOT_H,
-                          LV_ALIGN_TOP_LEFT, 0, AM_Y_BOTTOM,
-                          mute_cb, &s_lbl_mute);
-    s_btn_rec = make_btn(s_panel, "Record", AM_BTN4_W, AM_BTN_BOT_H,
-                         LV_ALIGN_TOP_LEFT, AM_BTN4_W + AM_BTN_GAP,
-                         AM_Y_BOTTOM, rec_cb, &s_lbl_rec);
-    make_btn(s_panel, "Voice TX", AM_BTN4_W, AM_BTN_BOT_H,
-             LV_ALIGN_TOP_LEFT, 2 * (AM_BTN4_W + AM_BTN_GAP),
-             AM_Y_BOTTOM, voice_cb, NULL);
-    lv_obj_t *close = make_btn(s_panel, "Close", AM_BTN4_W, AM_BTN_BOT_H,
-                               LV_ALIGN_TOP_LEFT, 3 * (AM_BTN4_W + AM_BTN_GAP),
-                               AM_Y_BOTTOM, close_cb, NULL);
-    lv_obj_set_style_bg_color(close, lv_color_hex(0x3a4149), 0);
-    lv_obj_set_style_border_color(close, lv_color_hex(0x5a6169), 0);
-
-    ESP_LOGI(TAG, "Audio modal built");
+    s_resolve_timer = lv_timer_create(resolve_cb, 500, NULL);
+    s_level_timer = lv_timer_create(level_cb, 100, NULL);
+    ui_kbd_set_buttons(s_btn_save, close);
 }
 
-void audio_modal_init(void) { modal_build(); }
+void audio_modal_init(void)
+{
+    if (!s_modal) {
+        build();
+        close_modal();
+    }
+}
+
+void audio_modal_show_tab(audio_tab_t tab)
+{
+    audio_modal_init();
+#if !KX3_PORT_RECEIVE_ONLY
+    cat_query_af_gain();
+    cat_query_rf_gain();
+#endif
+    source_reset();
+    const int lin = settings_get_line_in_gain_db();
+    lv_slider_set_value(s_sld_lin, lin, LV_ANIM_OFF);
+    lv_label_set_text_fmt(s_lbl_lin, "%u dB", (unsigned)lin);
+    set_live(s_sld_lin, line_in_running());
+    refresh();
+    show_tab(tab);
+    s_resolve_ticks = 0;
+    lv_timer_reset(s_resolve_timer);
+    lv_timer_resume(s_resolve_timer);
+    lv_timer_resume(s_level_timer);
+    lv_obj_clear_flag(s_modal, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(s_modal);
+}
+
+void audio_modal_show(void) { audio_modal_show_tab(AUDIO_TAB_LISTEN); }
 
 bool audio_modal_is_open(void)
 {
     return s_modal && !lv_obj_has_flag(s_modal, LV_OBJ_FLAG_HIDDEN);
-}
-
-void audio_modal_show(void)
-{
-    modal_build();
-    /* Ask the radio what its gain actually is, so the slider shows the radio
-     * rather than the last thing this UI sent - including a change made on the
-     * QMX's own encoder. The answer lands asynchronously; refresh() draws
-     * "--" until it does. */
-    cat_query_af_gain();
-    /* And the RF gain, for the stronger version of the same reason: it is
-     * stored PER BAND on the radio, so the last value this UI saw belongs to
-     * whichever band was in use then. */
-    cat_query_rf_gain();
-    refresh();
-    /* Keep drawing until both numbers have arrived - see resolve_cb(). */
-    s_resolve_ticks = 0;
-    resolve_stop();
-    s_resolve_timer = lv_timer_create(resolve_cb, AM_RESOLVE_PERIOD_MS, NULL);
-    lv_obj_clear_flag(s_modal, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_move_foreground(s_modal);
 }

@@ -28,8 +28,10 @@
 #include "util/net_guard.h"
 #include "util/net_ifaddr.h"   // net_own_ipv4 - our own address, host order
 #include "esp_netif.h"
+
 #include "kx3_port.h"
 
+#if !KX3_PORT_RECEIVE_ONLY
 // Pause between image chunks. 1 ms was enough to stop the hardware watchdog
 // reset this loop used to cause (esp_https_ota sizes each chunk as
 // MAX(buffer_size, DEFAULT_OTA_BUF_SIZE) = 8192 here, so ~400 back-to-back
@@ -105,6 +107,10 @@ static void set_failed(const char *fmt, ...)
     ESP_LOGE(TAG, "update failed: %s", s_msg);
 }
 
+#else
+static const char *TAG = "ota";
+#endif
+
 void ota_update_mark_valid(void)
 {
     const esp_partition_t *run = esp_ota_get_running_partition();
@@ -125,6 +131,7 @@ void ota_update_mark_valid(void)
 }
 
 
+#if !KX3_PORT_RECEIVE_ONLY
 // Firmware may come from GitHub over https, or from a server on the operator's
 // OWN network over plain http - the identical rule Cloudlog uses, and the same
 // host-tested net_guard that backs it. A firmware image is the most
@@ -432,17 +439,6 @@ bool ota_update_start(const char *url, char *err, size_t err_len)
 {
     if (err && err_len) err[0] = '\0';
 
-#if KX3_PORT_RECEIVE_ONLY
-    /* A URL supplied through the web API must not bypass the disabled update
-     * checker.  Until this port owns a compatible release channel, a cable
-     * flash is the only supported installation path. */
-    (void)url;
-    if (err && err_len)
-        snprintf(err, err_len, "OTA disabled for KX3 port; install by USB");
-    ESP_LOGW(TAG, "OTA start refused: KX3 release channel is not configured");
-    return false;
-#endif
-
     if (s_state == OTA_RUNNING) {
         if (err) snprintf(err, err_len, "An update is already running");
         return false;
@@ -591,3 +587,4 @@ void ota_update_get_target_version(char *out, size_t out_sz)
     strncpy(out, s_target_ver, out_sz - 1);
     out[out_sz - 1] = '\0';
 }
+#endif  // KX3 uses kx3_ota.c

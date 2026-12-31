@@ -14,8 +14,18 @@ CONFIG_SPIRAM_XIP_FROM_PSRAM=y
 CONFIG_SPIRAM_FETCH_INSTRUCTIONS=y
 CONFIG_SPIRAM_RODATA=y
 CONFIG_SPIRAM_USE_MALLOC=y
-# Keep the internal DMA heap available for SPI card transfers during Wi-Fi use.
-CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512
+# 0: a plain malloc() goes to PSRAM; internal RAM is only for code that asks for
+# it by name (heap_caps_malloc), FreeRTOS stacks and queues, and DMA buffers.
+# It was 16384 until 2026-12-28: every small malloc took internal RAM, and the
+# DMA-capable pool settled at 0.5-2.8 KB free on bench1. A hot buffer must name
+# MALLOC_CAP_INTERNAL itself (see the FFT table in dsp.c).
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=0
+# Code out of IRAM. Safe because the cache stays on during flash writes here
+# (SPI_FLASH_CACHE_NO_DISABLE in spi_flash_os_func_app.c: FETCH_INSTRUCTIONS and
+# RODATA both on). The FreeRTOS functions stay in IRAM: they are the hot path.
+CONFIG_HEAP_PLACE_FUNCTION_INTO_FLASH=y
+CONFIG_RINGBUF_PLACE_FUNCTIONS_INTO_FLASH=y
+CONFIG_RINGBUF_PLACE_ISR_FUNCTIONS_INTO_FLASH=y
 
 # CPU
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_360=y

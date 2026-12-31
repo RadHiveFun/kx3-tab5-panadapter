@@ -2,6 +2,7 @@
 // ⛔ No NVS write here (a PSRAM-stack task must not write flash): the switch is
 // written by wavelog_radio_set_enabled(), called from the web server task.
 #include "wavelog_radio.h"
+#include "kx3_port.h"
 #include "cloudlog_upload.h"
 #include "settings.h"
 #include "cat/cat.h"
@@ -58,7 +59,9 @@ static bool send_one(unsigned hz, const char *mode)
     char url[160];
     cloudlog_api_url(cfg->cloudlog_url, "radio", url, sizeof url);
     static char body[420];
-    int n = wavelog_radio_body(body, sizeof body, cfg->cloudlog_key, "QMX Tab5", hz, mode, (long)time(NULL));
+    const char *radio = KX3_PORT_RECEIVE_ONLY ? "KX3 Tab5" : (cat_is_qdx() ? "QDX Tab5" : "QMX Tab5");
+    int n = wavelog_radio_body(body, sizeof body, cfg->cloudlog_key,
+                               radio, hz, mode, (long)time(NULL));
     if (n < 0) { fail("request too long"); return false; }
     esp_http_client_config_t hc = { .url = url, .method = HTTP_METHOD_POST, .timeout_ms = 8000,
                                     .crt_bundle_attach = esp_crt_bundle_attach };

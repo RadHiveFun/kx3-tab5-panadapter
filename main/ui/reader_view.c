@@ -9,6 +9,7 @@
 // source markdown, not a purpose-stripped feed.
 
 #include "reader_view.h"
+#include "kx3_port.h"
 #include "esp_attr.h"
 #include "reader_net.h"
 #include "ui_theme.h"
@@ -182,7 +183,7 @@ static int fold_seq(const char *s, const char **rep)
         case 0x21D2: *rep = "=>";  return len;
         case 0x00A9: *rep = "(c)"; return len;
         case 0x00AE: *rep = "(r)"; return len;
-        case 0x2122: *rep = "(tm)";return len;
+        case 0x2122: *rep = "(TM)";return len;
         case 0x00D7: *rep = "x";   return len;   // multiplication
         case 0x00F7: *rep = "/";   return len;   // division
         case 0x00B1: *rep = "+/-"; return len;
@@ -317,6 +318,14 @@ static void fold_copy(char *dst, size_t dstsz, const char *src)
     dst[o] = '\0';
 }
 
+// An underscore INSIDE a word is text, not emphasis: "1_10" (the QDX firmware),
+// "set_ptt", "qmx-log_1.txt". Without this the manual showed "110" (2026-12-27).
+static bool underscore_in_word(const char *src, size_t i)
+{
+    return src[i] == '_' && i > 0 && isalnum((unsigned char)src[i - 1]) &&
+           isalnum((unsigned char)src[i + 1]);
+}
+
 // Trim leading/trailing spaces/tabs in place; returns the trimmed start.
 static char *trim(char *s)
 {
@@ -371,7 +380,7 @@ static void md_inline_clean(const char *src, char *dst, size_t dstsz)
             }
         }
         // emphasis / code markers: drop them
-        if (c == '*' || c == '_' || c == '`') {
+        if ((c == '*' || c == '_' || c == '`') && !underscore_in_word(src, i)) {
             // collapse a run of the same marker (** __ ``) to nothing
             char m = c;
             while (src[i] == m) i++;
@@ -449,7 +458,7 @@ static lv_obj_t *add_rich_span(lv_obj_t *parent, const char *src,
         if (adv) { while (*rep && o + 1 < sizeof(seg)) seg[o++] = *rep++; i += (size_t)adv; continue; }
         char c = src[i];
         if (c == '`') { FLUSH_SPAN(); code = !code; i++; continue; }
-        if (c == '*' || c == '_') { FLUSH_SPAN(); emph = !emph; char m = c; while (src[i] == m) i++; continue; }
+        if ((c == '*' || c == '_') && !underscore_in_word(src, i)) { FLUSH_SPAN(); emph = !emph; char m = c; while (src[i] == m) i++; continue; }
         if (c == '!' && src[i+1] == '[') {                       // image ![alt](url)
             const char *close = strchr(src + i + 2, ']');
             if (close && close[1] == '(') {
@@ -1698,7 +1707,11 @@ static void tick_cb(lv_timer_t *t)
     if (s_banner) {
         if (ver[0]) {
             char msg[96];
+#if KX3_PORT_RECEIVE_ONLY
+            snprintf(msg, sizeof(msg), LV_SYMBOL_DOWNLOAD "  KX3 %s available - tap the firmware version", ver);
+#else
             snprintf(msg, sizeof(msg), LV_SYMBOL_DOWNLOAD "  Firmware %s available - see Releases on GitHub", ver);
+#endif
             if (s_banner_lbl) lv_label_set_text(s_banner_lbl, msg);
             lv_obj_clear_flag(s_banner, LV_OBJ_FLAG_HIDDEN);
         } else {

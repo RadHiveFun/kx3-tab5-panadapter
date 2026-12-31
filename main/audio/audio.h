@@ -190,6 +190,14 @@ void audio_tx_digital_abort(void);
  */
 void audio_request_reset(void);
 
+/* QDX TX monitor (Mark Hammond N8MH, 2026-11-19). A keyed QDX sends exact
+ * zeros on its receive stream. start() is called at a QDX key-down, and
+ * stop_log() at key-up logs what share of the receive pairs were exact zeros
+ * while keyed: under 99 % means the QDX was not solidly keyed for part of the
+ * burst. Diagnostic only; it changes nothing. */
+void audio_tx_monitor_start(void);
+void audio_tx_monitor_stop_log(const char *what);
+
 // Drop any partial 6-byte I/Q frame held from a previous UAC session. Called
 // when a session starts or ends - a new stream begins on a frame boundary, and
 // carrying a fragment across would misalign the interleave from the first

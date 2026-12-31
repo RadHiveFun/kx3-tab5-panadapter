@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-// QMX Panadapter config import/export as an editable INI-style text file.
+// QRP-Atlas config import/export as an editable INI-style text file.
 // Lets the user back up all settings (+ memory channels) to a file on the PC,
 // edit them there, restore after a clean-erase flash, or share just a section
 // (e.g. [memories]) with another operator.

@@ -15,6 +15,7 @@ extern "C" {
 // A persisted flag (settings onboarded) makes the whole thing happen at most
 // once. Call once from ui_init().
 void onboarding_init(void);
+void onboarding_raise(void);   /* keep an open prompt on top; LVGL lock held */
 
 #ifdef __cplusplus
 }

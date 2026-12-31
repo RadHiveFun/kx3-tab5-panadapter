@@ -21,6 +21,7 @@
 #else
 #define MDNS_SVC_HOSTNAME "qmx"
 #endif
+#define MDNS_SVC_HOSTNAME_QDX "qdx"
 
 // Start the responder. Safe to call repeatedly - the got-IP path does, on every
 // connect, reconnect and roam; only the first call does any work.
@@ -31,3 +32,8 @@ void mdns_svc_start(void);
 // True once the responder is running (the name resolves). Reported in the boot
 // diagnostics so a "qmx.local doesn't work" report can be answered from the log.
 bool mdns_svc_is_up(void);
+
+// The identified radio: qdx = true -> "qdx.local", false -> "qmx.local".
+// Safe from any task and before mdns_svc_start() (the name is then used when
+// the responder starts). A call with the current radio does nothing.
+void mdns_svc_set_radio(bool qdx);

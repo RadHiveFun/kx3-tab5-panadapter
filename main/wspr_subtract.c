@@ -7,15 +7,20 @@
 
 #define TONE_SPACING_HZ (WSPR_SAMPLE_RATE_HZ / (double)WSPR_SYM_LEN_SAMPLES)
 
+void wspr_tones_from_bits(const wspr_msg_bytes_t *msg, uint8_t tones_out[WSPR_NSYM])
+{
+    uint8_t raw[WSPR_NSYM], channel[WSPR_NSYM];
+    wspr_convolve_encode(msg, raw);
+    wspr_interleave(raw, channel);
+    wspr_symbols_to_tones(channel, tones_out);
+}
+
 int wspr_tones_from_message(const char *callsign, const char *grid,
                             int power_dbm, uint8_t tones_out[WSPR_NSYM])
 {
     wspr_msg_bytes_t msg;
     if (!wspr_pack_message(callsign, grid, power_dbm, &msg)) return 0;
-    uint8_t raw[WSPR_NSYM], channel[WSPR_NSYM];
-    wspr_convolve_encode(&msg, raw);
-    wspr_interleave(raw, channel);
-    wspr_symbols_to_tones(channel, tones_out);
+    wspr_tones_from_bits(&msg, tones_out);
     return 1;
 }
 

@@ -2,6 +2,8 @@ idf_component_register(
     SRCS
         "main.c"
         "cw_decode.c"
+        "cw_rx_core.c"
+        "cw_rx.c"
         "rtty_baudot.c"
         "rtty_demod.c"
         "rtty_auto.c"
@@ -13,6 +15,7 @@ idf_component_register(
         "feat/psk31.c"
         "feat/psk31_mode.c"
         "feat/psk31_tx_core.c"
+        "feat/psk31_qdx_seg.c"
         "feat/psk31_tx.c"
         "feat/olivia.c"
         "feat/olivia_mode.c"
@@ -37,6 +40,7 @@ idf_component_register(
         "rtty_qso.c"
         "rtty_log.c"
         "cw_txq.c"
+        "qdx_cw_tx.c"
         "cw_speed.c"
         "display/display.c"
         "ui/ui.c"
@@ -46,6 +50,9 @@ idf_component_register(
         "ui/help_triage.c"
         "ui/wifi_config.c"
         "ui/tune_modal.c"
+        "swr_sweep.c"
+        "tune_carrier.c"
+        "ui/swr_sweep_view.c"
         "ui/power_cal_modal.c"
         "ui/ota_modal.c"
         "net/net_quiet.c"
@@ -76,7 +83,7 @@ idf_component_register(
         "ui/places_area_modal.c" "ui/font_ui_icons_28.c" "ui/font_ui_icons_48.c" "ui/type_rail.c"
         "ui/js8_macro_modal.c"
         "ui/webradio_modal.c"
-        "ui/mode_icons.c"
+        "ui/mode_icons.c" "ui/drawer_icons.c" "ui/drawer_cards.c"
         "ui/manual_log_modal.c"
         "ui/sched_modal.c"
         "ui/ft8_time_modal.c"
@@ -85,7 +92,6 @@ idf_component_register(
         "ui/ft8_tone_modal.c"
         "ui/adif_view_modal.c"
         "ui/ft8_pileup_modal.c"
-        "ui/resource_mgmt_modal.c"
         "ui/reader_view.c"
         "ui/spot_map_view.c"
         "ui/gps_page.c"
@@ -102,6 +108,8 @@ idf_component_register(
         "ui/font_ui_pm_72.c"
         "ui/reader_diagram.c"
         "ui/watermark_img.c"
+        "ui/splash_img.c"
+        "ui/mode_art_img.c"
         "util/status.c"
         "util/maidenhead.c"
     "util/db_gridlines.c"
@@ -146,12 +154,16 @@ idf_component_register(
         "util/format_freq.c"  # #302 one frequency format, portable
         "cat/cat.c"
         "cat/kx3_smeter.c"
+        "cat/cat_identity_parse.c"   # VN; -> QMX / QDX, host-tested
+        "cat/cat_rx_policy.c"        # replies a QDX may deliver, host-tested
+        "cat/cat_transport_policy.c" # commands a QDX may be sent, host-tested
         "cat/cat_keying_cmds.c"  # T64 does runtime CAT text key? host-tested
         "audio/audio.c"
         "audio/kx3_media.c"
         "audio/kx3_tx_pcm.c"
         "audio/kx3_rtty_pcm.c"
         "audio/rx_audio.c"
+        "audio/qdx_usb_tx.c"
         "audio/line_in.c"
         "dsp/dsp.c"
     "dsp/sb_tune.c"
@@ -178,6 +190,8 @@ idf_component_register(
         "net/manual_embed.c"
         "net/update_check.c"
         "net/ota_update.c"
+        "net/kx3_release.c"
+        "net/kx3_ota.c"
         "qmx_term.c"
         "ft8_test.c"
         "ft8_subtract.c"
@@ -307,6 +321,7 @@ idf_component_register(
         esp_http_server
         esp_http_client
         esp_https_ota   # #218 one-tap update
+        spi_flash     # compare the device partition table before KX3 OTA
         app_update      # #218 esp_ota_ops / rollback
         espressif__mdns
         mbedtls

@@ -9,7 +9,7 @@ endif()
 
 idf_component_register(SRCS "uac_descriptors.c" "uac_host.c"
                        INCLUDE_DIRS "include"
-                       PRIV_REQUIRES esp_ringbuf
+                       PRIV_REQUIRES esp_ringbuf esp_timer
                        REQUIRES "${requires}"
                        )
 

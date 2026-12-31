@@ -1,4 +1,5 @@
 #pragma once
+#include <stdbool.h>
 
 #include "esp_err.h"
 
@@ -55,6 +56,20 @@ esp_err_t webserver_start(void);
  */
 void webserver_stop(void);
 
+/* httpd priority: normal, and while an audio over is on the air. */
+#define WEB_HTTPD_PRIO     2
+#define WEB_HTTPD_PRIO_TX  4
+
+/**
+ * @brief Keep the web UI (and its Stop) alive during a transmit audio over.
+ *
+ * Call with true when the over task starts, false before it ends.
+ */
+void webserver_tx_priority(bool on_air);
+
 #ifdef __cplusplus
 }
 #endif
+
+/* A tune carrier started from the browser is up (the SWR sweep waits). */
+bool webserver_tune_active(void);

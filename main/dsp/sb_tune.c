@@ -5,6 +5,11 @@
 
 #include <math.h>
 #include <string.h>
+#ifdef ESP_PLATFORM
+#include "esp_attr.h"          /* EXT_RAM_BSS_ATTR */
+#else
+#define EXT_RAM_BSS_ATTR       /* host tools build this file too */
+#endif
 
 #define SB_TUNE_MAX_BINS 128
 
@@ -175,12 +180,13 @@ sb_tune_result_t sb_tune_find_edge_fit(const float *win_db, int n, int centre_i,
      * builds on the host for the harness and must not grow a heap or an
      * ESP-only attribute. The cost is ~2.6 KB of .bss - see
      * project_internal_ram_bss_audit before adding more. */
-    static float v[SB_TUNE_MAX_BINS];
+    static EXT_RAM_BSS_ATTR float v[SB_TUNE_MAX_BINS];
     for (int i = 0; i < n; i++) v[i] = upper ? win_db[i] : win_db[n - 1 - i];
 
     /* Prefix sums make the squared-residual of every candidate split O(1), so
      * the whole scan is O(n) rather than O(n^2). */
-    static double s1[SB_TUNE_MAX_BINS + 1], s2[SB_TUNE_MAX_BINS + 1];
+    static EXT_RAM_BSS_ATTR double s1[SB_TUNE_MAX_BINS + 1];
+    static EXT_RAM_BSS_ATTR double s2[SB_TUNE_MAX_BINS + 1];
     s1[0] = 0.0; s2[0] = 0.0;
     for (int i = 0; i < n; i++) {
         s1[i + 1] = s1[i] + (double)v[i];

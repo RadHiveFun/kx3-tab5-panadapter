@@ -30,7 +30,10 @@
  * recording to the same 5 real, standard-format callsigns and legitimate
  * US-region grid squares (FN20, EL89, DM04, EL09, DM09) as before this
  * rewrite - real over-the-air interoperability is a much stronger check
- * than any single source's code ever was. */
+ * than any single source's code ever was.
+ *
+ * The project is GPL-3 since 2026-10-09. wspr_unpack_any() and wspr_call_hash()
+ * (types 2 and 3) follow WSJT-X's wsprd_utils.c and nhash.c, also GPL-3. */
 
 /* ---- generic MSB-first bit packing into a byte buffer ---- */
 
@@ -277,4 +280,106 @@ int wspr_unpack_message(const wspr_msg_bytes_t *in, char callsign_out[7],
     if (!unpack_grid_and_power(n2, grid_out, power_dbm_out)) return 0;
     grid_out[4] = '\0';
     return 1;
+}
+
+/* ---- types 2 and 3 ---- */
+
+static int power_is_legal(int dbm)
+{
+    const int u = dbm % 10;
+    return dbm >= 0 && dbm <= 60 && (u == 0 || u == 3 || u == 7);
+}
+
+/* Type 2 add-on: a 1-3 character prefix below 60000, else a suffix that is one
+ * digit, one letter or two digits. */
+static int apply_affix(uint32_t n3, const char *base, char out[WSPR_CALL_LEN])
+{
+    if (n3 < 60000) {
+        char p[4] = "   ";
+        for (int i = 2; i >= 0; i--) {
+            const uint32_t v = n3 % 37;
+            n3 /= 37;
+            if (v == CALL_ABSENT_ALNUM) break;      /* shorter prefix */
+            p[i] = alnum_char((int)v);
+        }
+        const char *s = p;
+        while (*s == ' ') s++;
+        if (!*s) return 0;
+        snprintf(out, WSPR_CALL_LEN, "%.3s/%.6s", s, base);
+        return 1;
+    }
+    const uint32_t nc = n3 - 60000;
+    if (nc <= 35)       snprintf(out, WSPR_CALL_LEN, "%.6s/%c", base, alnum_char((int)nc));
+    else if (nc <= 125) snprintf(out, WSPR_CALL_LEN, "%.6s/%u%u", base,
+                                 (unsigned)((nc - 26) / 10 % 10), (unsigned)((nc - 26) % 10));
+    else return 0;
+    return 1;
+}
+
+int wspr_unpack_any(const wspr_msg_bytes_t *in, wspr_message_t *out)
+{
+    if (!in || !out) return 0;
+    memset(out, 0, sizeof(*out));
+    int pos = 0;
+    const uint32_t n1 = get_bits(in->dat, &pos, 28);
+    const uint32_t n2 = get_bits(in->dat, &pos, 22);
+    const int ntype = (int)(n2 & 0x7F) - 64;
+
+    char base[7];
+    if (!unpack_callsign(n1, base)) return 0;
+
+    if (ntype >= 0) {
+        if (power_is_legal(ntype)) {
+            out->type = 1;
+            snprintf(out->callsign, sizeof(out->callsign), "%s", base);
+            if (!unpack_grid_and_power(n2, out->grid, &out->power_dbm)) return 0;
+            out->grid[4] = '\0';
+            return 1;
+        }
+        int nadd = ntype % 10;
+        if (nadd > 3) nadd = (nadd > 7) ? nadd - 7 : nadd - 3;
+        out->type = 2;
+        out->power_dbm = ntype - nadd;
+        if (nadd < 1 || nadd > 2 || !power_is_legal(out->power_dbm)) return 0;
+        return apply_affix((n2 >> 7) + 32768u * (uint32_t)(nadd - 1), base, out->callsign);
+    }
+
+    /* Type 3: the callsign field carries the grid, rotated left by one so that
+     * its two digits land where the packing wants a digit: JN37UN is sent as
+     * N37UNJ. */
+    out->type = 3;
+    out->power_dbm = -(ntype + 1);
+    out->hash = (uint16_t)(n2 >> 7);
+    if (!power_is_legal(out->power_dbm) || strlen(base) != 6) return 0;
+    out->grid[0] = base[5];
+    memcpy(out->grid + 1, base, 5);
+    const char *g = out->grid;
+    if (g[0] < 'A' || g[0] > 'R' || g[1] < 'A' || g[1] > 'R' ||
+        g[2] < '0' || g[2] > '9' || g[3] < '0' || g[3] > '9' ||
+        g[4] < 'A' || g[4] > 'X' || g[5] < 'A' || g[5] > 'X') return 0;
+    snprintf(out->callsign, sizeof(out->callsign), "%s", WSPR_CALL_UNKNOWN);
+    return 1;
+}
+
+/* Bob Jenkins' lookup3 (public domain), seed 146, low 15 bits. Calls are at
+ * most 10 characters, so only the final block of the original is needed. */
+uint16_t wspr_call_hash(const char *callsign)
+{
+#define ROT32(x, k) (((x) << (k)) | ((x) >> (32 - (k))))
+    const size_t len = strlen(callsign);
+    uint32_t v[3];
+    v[0] = v[1] = v[2] = 0xdeadbeefu + (uint32_t)len + 146u;
+    if (len == 0 || len > 12) return (uint16_t)(v[2] & 32767u);
+    for (size_t i = 0; i < len; i++)
+        v[i / 4] += (uint32_t)(uint8_t)callsign[i] << (8 * (i % 4));
+    uint32_t a = v[0], b = v[1], c = v[2];
+    c ^= b; c -= ROT32(b, 14);
+    a ^= c; a -= ROT32(c, 11);
+    b ^= a; b -= ROT32(a, 25);
+    c ^= b; c -= ROT32(b, 16);
+    a ^= c; a -= ROT32(c, 4);
+    b ^= a; b -= ROT32(a, 14);
+    c ^= b; c -= ROT32(b, 24);
+#undef ROT32
+    return (uint16_t)(c & 32767u);
 }

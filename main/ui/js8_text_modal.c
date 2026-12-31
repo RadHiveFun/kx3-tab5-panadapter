@@ -132,7 +132,6 @@ static void stop_cb(lv_event_t *e)
 {
     (void)e;
     js8_ftx_cancel();
-    ui_toast("JS8 free text cancelled");
     modal_close();
 }
 

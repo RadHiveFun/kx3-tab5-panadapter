@@ -67,6 +67,7 @@ typedef struct {
     int  n_pend;   // held, waiting on a verdict
     int  run;      // consecutive E/T AND '*' (may exceed CW_SQUELCH_RUN)
     int  emitted;  // anything released yet? - stops a leading space
+    int  settled;  // last thing in was real text - only then may a stale E/T be released
 } cw_squelch_t;
 
 // Push one decoded character. Writes any characters that are now released to
@@ -245,6 +246,11 @@ int cw_decode_cols(void);
  * is_tx = the operator's own keying coming back through the decoder. The
  * simulator passes false; its phantoms are received text. */
 void cw_decode_feed_text(const char *text, int n, bool is_tx);
+
+/* Release squelch-held text that has sat for CW_SQUELCH_STALE_MS (T141).
+ * The QMX path does this on its idle TB; poll; a source with no TB (the
+ * QDX's on-device decoder, cw_rx.c) calls this about once a second. */
+void cw_decode_idle_tick(void);
 
 // Bytes currently staged for the microSD transcript, without copying any of
 // them - for logging/diagnostics only (e.g. "N bytes still waiting" on a

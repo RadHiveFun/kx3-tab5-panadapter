@@ -23,7 +23,7 @@
 #include "cw_decode.h"
 #include "audio.h"
 #include "line_in.h"   // the 3.5 mm jack as a receive source
-#include "resource_mgmt_modal.h"  // reopened at boot after a source change
+#include "audio_modal.h"          // reopened at boot after a source change
 #include "rx_audio.h"
 #include "util/mic_probe.h"   // one-shot ES7210 channel probe (GitHub #17)
 #include "dsp.h"
@@ -221,9 +221,9 @@ void app_main(void)
     factory_reset_apply_pending();
 
 #if KX3_PORT_RECEIVE_ONLY
-    ESP_LOGI(TAG, "KX3 Panadapter starting (receive-only radio control)");
+    ESP_LOGI(TAG, "RadHive KX3 Panadapter starting (CAT and USB audio)");
 #else
-    ESP_LOGI(TAG, "QMX+ Panadapter starting");
+    ESP_LOGI(TAG, "QRP-Atlas starting");
 #endif
     ESP_LOGI(TAG, "HEAP boot: int=%uKB psram=%zuMB",
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024,
@@ -459,12 +459,14 @@ void app_main(void)
      * we are the main task, not taskLVGL. */
     if (display_lock(2000)) {
         ui_apply_saved_mode_view();
+        ui_show_home();   /* the home page is the first frame anybody sees */
         display_unlock();
     } else {
         ESP_LOGW(TAG, "no display lock - the saved page will not be restored");
     }
 
     display_fade_in_backlight(cfg->brightness_pct);  // reveal the app over 500ms instead of an instant flash
+    ui_splash_fade(cfg->brightness_pct);
 
     // === BENCH HOOK - MUST be 0 in shipping builds =======================
     // Opens the Reader at boot so the built-in manual can be screenshotted via
@@ -629,7 +631,11 @@ void app_main(void)
                       "project flasher and choose E (clean), which rewrites the "
                       "partition table; the M5Launcher's layout has no user_nvs.");
         ui_toast_ms("Settings cannot be saved on this unit - nothing you enter will be kept. "
-                    "Re-flash with the QMX-Panadapter flasher and choose E (clean).",
+#if KX3_PORT_RECEIVE_ONLY
+                    "Check the KX3 firmware partition layout before USB recovery.",
+#else
+                    "Re-flash with the QRP-Atlas(TM) flasher and choose E (clean).",
+#endif
                     30000);
     }
 
@@ -826,9 +832,9 @@ void app_main(void)
      * Last, after everything else is up, and under display_lock because
      * this builds LVGL objects from the main task. One-shot and consumed
      * inside the call, so a failure here cannot loop. */
-    if (resource_mgmt_modal_reopen_pending()) {
+    if (audio_modal_reopen_pending()) {
         if (display_lock(1000)) {
-            resource_mgmt_modal_open();
+            audio_modal_show_tab(AUDIO_TAB_INPUT);
             display_unlock();
         } else {
             ESP_LOGW(TAG, "reopen Audio Settings: display lock timed out");
@@ -899,6 +905,8 @@ void app_main(void)
      * as data arrives. */
     ui_apply_saved_mode_start();
     MEM_LEDGER("ui_apply_saved_mode");
+    ui_home_ready();
+    MEM_LEDGER("home page");
 
     ft8_arrl_fd_selftest();
     ft8_hash_selftest();
@@ -911,9 +919,7 @@ void app_main(void)
      * where audio/dsp/cat exist). Restoring the single call would not even
      * link. */
 
-    // Background firmware-update poller for the docs Reader page. Self-throttles
-    // (first check ~30 s after boot, then every 6 h) and no-ops while WiFi is
-    // down, so it's harmless on offline/POTA units.
+    // Background version checks only. Installation requires operator confirmation.
     update_check_start();
     MEM_LEDGER("selftests + update_check");
 

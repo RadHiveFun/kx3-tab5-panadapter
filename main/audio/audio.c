@@ -27,6 +27,8 @@
 #include "esp_heap_caps.h"  // MALLOC_CAP_SPIRAM for xRingbufferCreateWithCaps
 
 #include "usb/uac_host.h"
+#include "qdx_usb_tx.h"   // QDX TX: the playback interface is claimed here
+#include <stdatomic.h>
 #include "iq_balance.h"
 #include "kx3_spur_filter.h"
 #include "psram_task.h"
@@ -75,6 +77,16 @@ typedef struct {
 static TaskHandle_t s_audio_task = NULL;
 static QueueHandle_t s_evt_queue = NULL;
 static uac_host_device_handle_t s_uac_dev = NULL;
+
+/* QDX TX (Mark Hammond N8MH's port). A playback interface announced at
+ * enumeration is remembered here and probed only once CAT says the radio is
+ * a QDX - CAT identification arrives after USB enumeration. */
+static bool    s_qdx_tx_probe_pending = false;
+static uint8_t s_qdx_tx_addr = 0, s_qdx_tx_iface = 0;
+/* QDX TX monitor - see audio_tx_monitor_start() in audio.h. The counters are
+ * written only by audio_task while s_txmon_on is set. */
+static atomic_bool s_txmon_on = ATOMIC_VAR_INIT(false);
+static volatile uint32_t s_txmon_n = 0, s_txmon_zero = 0, s_txmon_peak = 0;
 static _Atomic(uac_host_device_handle_t) s_uac_tx_dev;
 static atomic_uint s_tx_io_users;
 static volatile bool s_tx_test_active = false;
@@ -226,7 +238,8 @@ static int64_t s_rx_last_data_us;
  * receive stream fell to 0 pairs/s and stayed there while CAT answered. The
  * cure is the driver's own suspend + resume: halt, flush and clear the
  * endpoint, then resubmit every transfer. Deferred while a TX burst holds the
- * link - the restart sends SET_INTERFACE to the radio. Set from audio_task only. */
+ * link - the restart sends SET_INTERFACE to the radio, and a QDX's receive
+ * stream is all zeros while keyed anyway. Set from audio_task only. */
 static bool s_rx_restart_pending = false;
 /* A transfer error alone is not a dead stream: if the pipe did not halt, the
  * other transfers keep delivering. Restart only once no data has arrived for
@@ -235,6 +248,7 @@ static bool s_rx_restart_pending = false;
 static int64_t s_rx_last_data_us = 0;
 static int64_t s_rx_err_us = 0;     // 0: restart requested by the ladder, no wait
 static const char *s_rx_restart_why = "";
+static volatile bool s_txmon_rx_failed = false;   // the stream failed during the burst
 
 // Consumer (stub DSP) stats
 // Forward decls
@@ -1081,6 +1095,85 @@ void audio_request_reset(void)
     atomic_store(&s_flat_reset_pending, true);
 }
 
+void audio_tx_monitor_start(void)
+{
+    atomic_store(&s_txmon_on, false);
+    s_txmon_n = 0; s_txmon_zero = 0; s_txmon_peak = 0;
+    s_txmon_rx_failed = false;
+    atomic_store(&s_txmon_on, true);
+}
+
+void audio_tx_monitor_stop_log(const char *what)
+{
+    if (!atomic_exchange(&s_txmon_on, false)) return;
+    const uint32_t n = s_txmon_n, z = s_txmon_zero, pk = s_txmon_peak;
+    if (n == 0) {
+        ESP_LOGI(TAG, "QDX TX monitor (%s): no receive data while keyed",
+                 what ? what : "TX");
+        return;
+    }
+    const unsigned pct = (unsigned)((uint64_t)z * 100u / n);
+    /* A stream that FAILED mid-burst delivers a few ms of pairs and stops, so
+     * the percentage describes those ms only - it says nothing about keying. */
+    const bool rx_failed = s_txmon_rx_failed;
+    s_txmon_rx_failed = false;
+    ESP_LOGI(TAG, "QDX TX monitor (%s): receive stream while keyed %u%% exact zeros "
+             "(%lu of %lu pairs), peak %lu%s",
+             what ? what : "TX", pct, (unsigned long)z, (unsigned long)n,
+             (unsigned long)pk,
+             rx_failed ? " - the receive stream FAILED during the burst"
+                       : (pct >= 99 ? "" : " - QDX not solidly keyed for part of it?"));
+}
+
+/* QDX playback probe (Mark Hammond N8MH, 2026-11-18, without his session and
+ * descriptor-validation scaffolding). Runs on audio_task once CAT has
+ * identified a QDX and a playback interface was announced. Opens the
+ * interface briefly, checks it is the QDX's (0483:A34C, iface 4, TX), offers
+ * each alternate setting to qdx_usb_tx_note_alt(), closes, then lets
+ * qdx_usb_tx_prepare() claim it suspended - early, while the heap still has
+ * the aligned blocks the driver needs (the Mini-FT8 recipe). Keys nothing. */
+static void qdx_probe_playback(uint8_t addr, uint8_t iface_num)
+{
+    const uac_host_device_config_t cfg = {
+        .addr = addr, .iface_num = iface_num,
+        .buffer_size = 4096, .buffer_threshold = 1024,
+        .callback = NULL, .callback_arg = NULL,
+    };
+    uac_host_device_handle_t dev = NULL;
+    esp_err_t err = uac_host_device_open(&cfg, &dev);
+    if (err != ESP_OK || !dev) {
+        ESP_LOGW(TAG, "QDX playback probe: open failed (%s) - QDX TX unavailable",
+                 esp_err_to_name(err));
+        return;
+    }
+    uac_host_dev_info_t info = {0};
+    err = uac_host_get_device_info(dev, &info);
+    if (err != ESP_OK || info.VID != 0x0483 || info.PID != 0xA34C ||
+        info.iface_num != QDX_USB_TX_PLAYBACK_IFACE || info.type != UAC_STREAM_TX) {
+        ESP_LOGW(TAG, "QDX playback probe: not the QDX playback interface "
+                      "(%s, %04x:%04x iface %u) - QDX TX unavailable",
+                 esp_err_to_name(err), info.VID, info.PID, info.iface_num);
+        (void)uac_host_device_close(dev);
+        return;
+    }
+    /* Stop at the interface's real alternate-setting count: the QDX has ONE,
+     * and asking for alt 2 made uac-host log an E-line on every connect. */
+    const uint8_t alt_max = (info.iface_alt_num >= 1 && info.iface_alt_num <= 4)
+                          ? info.iface_alt_num : 4;
+    for (uint8_t alt_no = 1; alt_no <= alt_max; ++alt_no) {
+        uac_host_dev_alt_param_t alt = {0};
+        if (uac_host_get_device_alt_param(dev, alt_no, &alt) != ESP_OK) break;
+        qdx_usb_tx_note_alt(addr, iface_num, alt_no, &alt);
+    }
+    err = uac_host_device_close(dev);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "QDX playback probe: close failed (%s) - not claiming it",
+                 esp_err_to_name(err));
+        return;
+    }
+    qdx_usb_tx_prepare();
+}
+
 static void uac_lib_event_cb(uint8_t addr, uint8_t iface_num,
                              const uac_host_driver_event_t event, void *arg)
 {
@@ -1175,7 +1268,7 @@ static void log_stats(void)
     //   60 s  -> restart the UAC stream (suspend + resume). Was a "soft
     //            reset" that only re-seeded the spectrum floor - a no-op for
     //            a stream that delivers nothing (Mark N8MH, 2026-12-05).
-    //   120 s -> ONE usb_replug() (VBUS cycle - the recovery Roy performs by
+    //   120 s -> QMX only: ONE usb_replug() (VBUS cycle - the recovery Roy performs by
     //            hand as a QMX power-cycle, minus the walk). Cap of 2 replugs
     //            per connection so a genuinely dead radio cannot put the port
     //            in a cycle loop; any real audio resets everything.
@@ -1203,6 +1296,15 @@ static void log_stats(void)
                 s_rx_restart_pending = true;
                 s_rx_restart_why = "60 s of silence";
                 s_rx_err_us = 0;
+            } else if (s_silent_secs >= 120 && s_replug_used < 2 && cat_is_qdx()) {
+                /* ⛔ NO VBUS REPLUG ON A QDX. Measured 2026-12-05 (Mark N8MH):
+                 * the replug disconnected his QDX and it never enumerated
+                 * again - 23 minutes with no device, CAT gone, TX refused -
+                 * where before it CAT was answering. The replug is a QMX cure
+                 * (Roy KI0ER's dead stream); on a QDX it turns a dead stream
+                 * into a dead radio. Say so once and leave the link alone. */
+                s_replug_used = 2;
+                ESP_LOGW(TAG, "dead stream: still silent after a stream restart - QDX left connected (no USB replug on a QDX); power-cycle the QDX to recover");
             } else if (s_silent_secs >= 120 && s_replug_used < 2) {
                 s_replug_used++;
                 s_silent_secs = 0;   // give the replug its own 120 s to prove itself
@@ -1404,6 +1506,13 @@ static bool process_rx(void)
             int16_t aR = (Rs < 0) ? (int16_t)-Rs : (int16_t)Rs;
             if (aL > local_peak_L) local_peak_L = aL;
             if (aR > local_peak_R) local_peak_R = aR;
+            if (atomic_load_explicit(&s_txmon_on, memory_order_relaxed)) {
+                s_txmon_n++;
+                if (Ls == 0 && Rs == 0) s_txmon_zero++;
+                uint32_t a = (uint32_t)aL, b = (uint32_t)aR;
+                if (b > a) a = b;
+                if (a > s_txmon_peak) s_txmon_peak = a;
+            }
         }
 
         s_peak_left = local_peak_L;
@@ -1572,8 +1681,8 @@ static esp_err_t open_tx_and_start(uint8_t addr, uint8_t iface_num)
 
 /* Restart the RX stream in place: the driver's suspend halts, flushes and
  * clears the IN endpoint; resume sets the alt setting again and resubmits
- * every transfer. The handle and the device stay open, so CAT is
- * untouched. audio_task only. */
+ * every transfer. The handle and the device stay open, so CAT and the QDX
+ * playback interface are untouched. audio_task only. */
 static void rx_stream_restart(const char *why)
 {
     esp_err_t es = uac_host_device_suspend(s_uac_dev);
@@ -1608,10 +1717,12 @@ static void audio_task(void *arg)
             case AE_TRANSFER_ERROR:
                 if (!s_uac_dev || e.handle != s_uac_dev) break;
                 ESP_LOGW(TAG, "RX transfer failed - the stream stops until it is restarted");
+                if (atomic_load(&s_txmon_on)) s_txmon_rx_failed = true;
                 s_rx_restart_pending = true;
                 s_rx_restart_why = "transfer error";
                 s_rx_err_us = esp_timer_get_time();
                 break;
+#if KX3_PORT_RECEIVE_ONLY
             case AE_TX_CONNECTED:
                 if (s_uac_tx_dev == NULL) {
                     open_tx_and_start(e.addr, e.iface_num);
@@ -1621,6 +1732,19 @@ static void audio_task(void *arg)
                 break;
             case AE_RX_DISCONNECTED:
                 ESP_LOGW(TAG, "UAC capture disconnected, cleaning up");
+#else
+            case AE_TX_CONNECTED:
+                s_qdx_tx_addr  = e.addr;
+                s_qdx_tx_iface = e.iface_num;
+                s_qdx_tx_probe_pending = true;
+                break;
+            case AE_RX_DISCONNECTED:
+                ESP_LOGW(TAG, "UAC disconnected, cleaning up");
+                /* QDX TX: forget the playback interface and close its handle.
+                 * A re-plugged QDX announces it again and is probed afresh. */
+                s_qdx_tx_probe_pending = false;
+                qdx_usb_tx_invalidate();
+#endif
                 audio_reset_frame_alignment();
                 if (s_uac_dev) {
                     uac_host_device_stop(s_uac_dev);
@@ -1641,6 +1765,14 @@ static void audio_task(void *arg)
             default:
                 break;
             }
+        }
+        /* QDX TX: probe the remembered playback interface once CAT has
+         * positively identified a QDX. A QMX or an unknown radio never
+         * reaches it. Only with the RX stream up: the probe and the claim
+         * follow a live session, never a stale announcement. */
+        if (s_qdx_tx_probe_pending && s_uac_dev && cat_is_qdx()) {
+            s_qdx_tx_probe_pending = false;
+            qdx_probe_playback(s_qdx_tx_addr, s_qdx_tx_iface);
         }
         if (s_rx_restart_pending && s_uac_dev) {
             const int64_t now = esp_timer_get_time();
@@ -1698,6 +1830,10 @@ static void audio_task(void *arg)
 // process_rx() cannot touch the handle we are closing.
 void audio_usb_shutdown(void)
 {
+    /* QDX TX: close the playback handle too (a no-op without one). It waits
+     * up to 2 s for a burst that holds it, whose writes are failing by now. */
+    s_qdx_tx_probe_pending = false;
+    qdx_usb_tx_invalidate();
     uac_host_device_handle_t dev = s_uac_dev;
     uac_host_device_handle_t tx_dev = tx_detach();
     if (!dev && !tx_dev) {

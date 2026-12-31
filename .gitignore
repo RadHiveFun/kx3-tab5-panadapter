@@ -6,3 +6,7 @@
 __pycache__/
 *.pyc
 .DS_Store
+
+# KX3 signing material belongs outside the source tree.
+/ota-keys/
+kx3-signing.pem

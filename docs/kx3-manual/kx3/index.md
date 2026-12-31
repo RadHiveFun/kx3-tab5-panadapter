@@ -8,7 +8,7 @@ Use Contents or the A-Z index to find a topic. Exit returns to operating.
 
 Connect the sound-card adapter's native USB to the Tab5's USB host connection.
 Connect the adapter's RX I/Q input to the KX3 RX I/Q output and its CAT cable
-to the radio. Power on the KX3. In Audio settings, select
+to the radio. Power on the KX3. In the drawer, tap **Input** and select
 **KX3 sound-card adapter (USB)**. Frequency, mode and the S-meter should follow
 the radio; receiving USB samples alone does not establish a CAT connection.
 
@@ -33,8 +33,8 @@ radio's keyer instead of this audio path.
 
 Remote RF-power, VFO-B, split, XIT, antenna TUNE and
 QMX-style SWR controls are unavailable. Set break-in on the KX3. This build
-does not offer QMX terminal menus or QMX firmware updates. Firmware updates
-currently use a compatible KX3 image over the Tab5 programming USB.
+does not offer QMX terminal menus or QMX firmware updates. Tap the version on the
+bottom bar for [KX3 firmware updates](kx3/settings.md). USB recovery remains available.
 
 CW and all four JS8 transmit speeds have passed finite dummy-load checks.
 Independent live-station CW/RTTY reception and JS8Call reception of our

@@ -98,6 +98,7 @@ static lv_obj_t *s_call_box;                   /* outline round the tapped call 
 static lv_obj_t *s_lbl_tx;                     /* "TX" on the divider; "TX #013" in contest mode */
 /* R030 QSO card: over the waterfall above the text box, the CW station
  * card's place (cw_screen_view.c). Shown while a call is picked. */
+static lv_obj_t *s_pen_btn, *s_log_btn;   /* as on the CW page */
 static lv_obj_t *s_card, *s_card_call, *s_card_mark, *s_card_heard;
 static bool      s_card_dupe, s_card_worked;   /* for s_call, worked out once per pick */
 static char      s_card_shown[72];             /* what the card last showed */
@@ -111,6 +112,7 @@ static char      s_call[16];                   /* copy of rtty_tx_get_call(): th
 static uint32_t  s_call_gen;                   /* rtty_tx_call_gen() that s_call reflects */
 static char      s_err_shown[96];              /* rtty_tx's last refusal, as last shown */
 static uint32_t  s_err_until;                  /* lv_tick until which it stays up */
+static uint32_t  s_err_seq;                    /* rtty_tx err_seq already shown */
 static lv_timer_t *s_timer;
 static rtty_variant_t s_var;            /* F06/F08: what the widgets show */
 static int s_shown_oliv = -1;           /* Olivia mode index on the speed button */
@@ -365,6 +367,57 @@ static void oliv_modes_build(lv_obj_t *p)
     mk_btn(p, 0, 216, 200, 56, "Contest...", speed_contest_cb, NULL, NULL);
 }
 
+/* PSK31 page title: first tap lists PSK31 / PSK63, a second tap on the title
+ * goes on to the mode board, as on JS8 (operator, 2026-12-22). The other
+ * pages that share this view open the board at once. */
+static lv_obj_t *s_psk_popup;
+
+static void psk_popup_close(void)
+{
+    if (s_psk_popup) { lv_obj_del(s_psk_popup); s_psk_popup = NULL; }
+}
+
+static void psk_overlay_cb(lv_event_t *e)
+{
+    (void)e;
+    lv_point_t p = { 0, 0 };
+    lv_indev_t *in = lv_indev_active();
+    if (in) lv_indev_get_point(in, &p);
+    lv_area_t a;
+    lv_obj_get_coords(s_title, &a);
+    psk_popup_close();
+    if (p.x >= a.x1 - 24 && p.x <= a.x2 + 24 && p.y >= a.y1 - 24 && p.y <= a.y2 + 24)
+        ui_left_drawer_open();
+}
+
+static void psk_pick_cb(lv_event_t *e)
+{
+    const bool want63 = (intptr_t)lv_event_get_user_data(e) != 0;
+    psk_popup_close();
+    if (psk31_tx_keyed()) return;                /* the over in progress keeps its rate */
+    psk31_mode_set_63(want63);
+    refresh_buttons();
+}
+
+static void title_tap_cb(lv_event_t *e)
+{
+    (void)e;
+    if (rtty_variant() != RTTY_VAR_PSK31) { ui_left_drawer_open(); return; }
+    psk_popup_close();
+    s_psk_popup = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(s_psk_popup, LV_HOR_RES, LV_VER_RES);
+    lv_obj_set_pos(s_psk_popup, 0, 0);
+    lv_obj_set_style_bg_opa(s_psk_popup, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_psk_popup, 0, 0);
+    lv_obj_clear_flag(s_psk_popup, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(s_psk_popup, psk_overlay_cb, LV_EVENT_CLICKED, NULL);
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *b = mk_btn(s_psk_popup, 16, MID_Y + 64 + i * 66, 300, 64,
+                             i ? "PSK63" : "PSK31", psk_pick_cb, (void *)(intptr_t)i, NULL);
+        if (i == (psk31_mode_is_63() ? 1 : 0)) lv_obj_set_style_bg_color(b, lv_color_hex(BTN_ON), 0);
+    }
+}
+
 static void speed_open_cb(lv_event_t *e)
 {
     (void)e;
@@ -474,6 +527,13 @@ static bool tx_send(const char *text, bool end)
     return false;
 }
 
+/* Olivia decodes on a QDX but cannot be sent (psk31_tx.c start_over()). The TX
+ * buttons are greyed; a press on one still says why. */
+static bool oliv_on_qdx(void)
+{
+    return cat_is_qdx() && rtty_variant() == RTTY_VAR_OLIVIA;
+}
+
 /* The four fixed messages: built in rtty_tx_macro() (rtty_tx.c), which the
  * web page calls too, so both send the same text. */
 static void macro_cb(lv_event_t *e)
@@ -576,6 +636,7 @@ static void type_open_cb(lv_event_t *e)
 {
     (void)e;
     if (type_is_open()) { type_close(true); return; }   /* second press closes */
+    if (oliv_on_qdx()) { ui_toast("Olivia is not available on a QDX"); return; }
     if (!s_kb_wrap) {                                    /* built once, reused */
         const int w = MID_W - PANE_W, bw = 100;
         s_kb_wrap = lv_obj_create(lv_layer_top());
@@ -654,6 +715,11 @@ static void card_new_call(void)
 }
 
 static void card_log_cb(lv_event_t *e) { (void)e; if (s_call[0]) rtty_log_modal_open(); }
+/* The CW page's pen and Log buttons (Gyula HA3HZ): type a call, or open the
+ * log window with no station picked. */
+static void pen_done(const char *call) { rtty_tx_set_call(call); }
+static void pen_cb(lv_event_t *e) { (void)e; cw_screen_view_call_entry(pen_done); }
+static void log_btn_cb(lv_event_t *e) { (void)e; rtty_log_modal_open(); }
 static void contest_open_cb(lv_event_t *e) { (void)e; rtty_contest_modal_open(); }
 
 static void card_refresh(void)
@@ -768,13 +834,14 @@ static void tx_btn_style(int i, uint32_t bg, uint32_t fg)
 static void tx_refresh(bool keyed)
 {
     if (!keyed) s_sending = -1;
-    int key = (keyed ? 1 : 0) | ((s_sending + 1) << 1) | (s_call[0] ? 64 : 0);
+    const bool no_tx = oliv_on_qdx();
+    int key = (keyed ? 1 : 0) | ((s_sending + 1) << 1) | (s_call[0] ? 64 : 0) | (no_tx ? 128 : 0);
     if (key == s_tx_style) return;
     s_tx_style = key;
     for (int i = 0; i < 5; i++) {
         bool needs_call = (i >= 1 && i <= 3);
         if (keyed && i == s_sending)       tx_btn_style(i, TX_SENDING, 0xFFFFFF);
-        else if (needs_call && !s_call[0]) tx_btn_style(i, TX_DIM_BG, TX_DIM_TXT);
+        else if (no_tx || (needs_call && !s_call[0])) tx_btn_style(i, TX_DIM_BG, TX_DIM_TXT);
         else                               tx_btn_style(i, TX_BTN, 0xE8E8E8);
     }
     lv_obj_set_style_bg_color(s_btn_stop, lv_color_hex(keyed ? STOP_KEYED : STOP_IDLE), 0);
@@ -894,6 +961,12 @@ static void apply_variant(void)
     const bool psk = s_var == RTTY_VAR_PSK31, ol = s_var == RTTY_VAR_OLIVIA;
     const bool nav = s_var == RTTY_VAR_NAVTEX;   /* F09: receive only */
     const bool one = psk || ol || nav;  /* no M/S tone pair, no Reverse */
+    const bool no_qso = nav || s_var == RTTY_VAR_SSTV || s_var == RTTY_VAR_WEFAX;
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *b = i ? s_log_btn : s_pen_btn;
+        if (no_qso) lv_obj_add_flag(b, LV_OBJ_FLAG_HIDDEN);
+        else        lv_obj_clear_flag(b, LV_OBJ_FLAG_HIDDEN);
+    }
     lv_label_set_text(s_title, psk ? (psk31_mode_is_63() ? "MODE: PSK63" : "MODE: PSK31") : ol ? "MODE: OLIVIA"
                                : nav ? "MODE:\nNAVTEX" : "MODE: RTTY");
     /* At 48 pt "MODE: PSK31" is 326 px and "MODE: OLIVIA" 350 px, in a 320 px
@@ -948,19 +1021,40 @@ static void apply_variant(void)
 }
 
 /* F10/F11: WeFax and SSTV draw their own panel over this page. */
+static uint32_t s_return_dial;
+void rtty_screen_view_set_return_dial(uint32_t hz) { s_return_dial = hz; }
+
 static void wefax_panel(bool shown)
 {
     /* The picture panel stops at the band plan; the pane's status line sits
      * below that and showed through with the previous page's text. */
     set_hidden(s_lbl_status, shown && (s_var == RTTY_VAR_SSTV || s_var == RTTY_VAR_WEFAX));
-    /* the one that closes first restores the dial before the other reads it */
+    /* The dial from before is kept HERE, once for both pages. Each page kept its
+     * own, but cat_get_frequency() is the radio's last ANSWER: going straight from
+     * one to the other, it still read the first page's frequency as "before". */
+    static bool s_pic;
+    static uint32_t s_dial_before;
+    /* NAVTEX too (2026-12-28): it left the panadapter on 8415.5 kHz. From another
+     * page the radio's answer is still that page's dial, so ui.c names the
+     * panadapter's own. */
+    const bool pic = shown && (s_var == RTTY_VAR_SSTV || s_var == RTTY_VAR_WEFAX ||
+                               s_var == RTTY_VAR_NAVTEX);
+    if (pic && !s_pic) s_dial_before = s_return_dial ? s_return_dial : cat_get_frequency();
+    s_return_dial = 0;
     if (s_var != RTTY_VAR_WEFAX) wefax_view_set(s_container, MID_W, MID_H - BANDPLAN_H, false);
     sstv_view_set(s_container, MID_W, MID_H - BANDPLAN_H, shown && s_var == RTTY_VAR_SSTV);
     wefax_view_set(s_container, MID_W, MID_H - BANDPLAN_H, shown && s_var == RTTY_VAR_WEFAX);
+    if (!pic && s_pic && s_dial_before) {
+        ui_note_frequency_jump();
+        cat_set_frequency_forced(s_dial_before);
+        ui_update_frequency(s_dial_before);
+    }
+    s_pic = pic;
 }
 
 void rtty_screen_view_variant_changed(void)
 {
+    psk_popup_close();
     if (!s_container) return;
     speed_close();
     rtty_tx_stop();
@@ -982,10 +1076,25 @@ static void set_bar(lv_obj_t *bar, float frac)
     lv_obj_set_width(bar, (int)(frac * s_bar_w));
 }
 
+/* Pen and Log sit just BELOW the frequency scale, which moves with the
+ * spectrum split - a fixed height put them on top of it. */
+static void page_btns_place(void)
+{
+    if (!s_pen_btn || !s_log_btn) return;
+    int y = ui_get_spectrum_h() + 32 /* scale bar */ + 6;
+    if (y > s_txt_top - 50) y = s_txt_top - 50;
+    static int last_y = -1;                              /* runs on a timer */
+    if (y == last_y) return;
+    last_y = y;
+    lv_obj_set_y(s_pen_btn, y);
+    lv_obj_set_y(s_log_btn, y);
+}
+
 static void timer_cb(lv_timer_t *t)
 {
     (void)t;
     if (!s_shown) return;
+    page_btns_place();
     /* The web toggle can switch a variant off under the page. */
     if (rtty_variant() != s_var) rtty_screen_view_variant_changed();
     if (s_var == RTTY_VAR_WEFAX || s_var == RTTY_VAR_SSTV) { rtty_rx_service(); return; }   /* their queued logs */
@@ -1072,7 +1181,12 @@ static void timer_cb(lv_timer_t *t)
     rtty_tx_status_t tx;
     rtty_tx_status(&tx);
     /* A refusal from inside the over (dial move, band guard) arrives late. */
-    if (!tx.keyed && tx.err[0] && strcmp(tx.err, s_err_shown) != 0) tx_show_err(tx.err);
+    /* By count, not by text: comparing the text hid the second identical
+     * failure, so the operator saw USB-then-RX with no reason (N0LUF). */
+    if (!tx.keyed && tx.err[0] && tx.err_seq != s_err_seq) {
+        s_err_seq = tx.err_seq;
+        tx_show_err(tx.err);
+    }
     if (tx.keyed) s_err_until = 0;
     bool tx_line = tx.keyed || (int32_t)(s_err_until - lv_tick_get()) > 0;
     /* ONE line since round 2 (the call moved to the divider, the centre is
@@ -1257,7 +1371,10 @@ void rtty_screen_view_init(lv_obj_t *parent)
 
     /* Title, as the CW page's, in the colour of the drawer button. */
     s_title = mk_label(s_pane, 14, 6, &lv_font_montserrat_48, UI_COLOR_MODE_RTTY_TEXT, "MODE: RTTY");
-    ui_title_opens_picker(s_title);   /* tap the title = mode board */
+    lv_obj_add_flag(s_title, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(s_title, 24);
+    /* SHORT_CLICKED: the left-edge swipe starts near here. */
+    lv_obj_add_event_cb(s_title, title_tap_cb, LV_EVENT_SHORT_CLICKED, NULL);
 
     /* Tuning aid: mark, space, and signal level with the squelch tick. */
     lv_obj_t *box = mk_rect(s_pane, 10, 70, 300, 104, 0x0d1116);
@@ -1356,6 +1473,13 @@ void rtty_screen_view_init(lv_obj_t *parent)
     lv_obj_set_style_border_color(s_call_box, lv_color_hex(COL_CALL), 0);
     lv_obj_add_flag(s_call_box, LV_OBJ_FLAG_HIDDEN);
 
+    /* In the waterfall strip, clear of the frequency scale (it ends ~122 px above
+     * the text box). Built before the card, so the card covers them when open. */
+    s_pen_btn = mk_btn(s_container, TXT_BOX_X2 - 172, s_txt_top - 112, 44, 44, LV_SYMBOL_EDIT,
+                       pen_cb, NULL, NULL);
+    s_log_btn = mk_btn(s_container, TXT_BOX_X2 - 120, s_txt_top - 112, 120, 44, "Log",
+                       log_btn_cb, NULL, NULL);
+
     /* R030 QSO card, 330 x 122, right-aligned with the text box, just above it. */
     s_card = mk_rect(s_container, TXT_BOX_X2 - 330, s_txt_top - 132, 330, 122, 0x1c2128);
     lv_obj_set_style_border_width(s_card, 2, 0);
@@ -1406,6 +1530,7 @@ void rtty_screen_view_show(void)
 
 void rtty_screen_view_hide(void)
 {
+    psk_popup_close();
     if (!s_container) return;
     speed_close();
     /* TX belongs to this page: leaving it stops an over at once (the decoder

@@ -1,4 +1,5 @@
 // radio-browser.info client. See radio_browser.h for why this directory.
+#include "../kx3_identity.h"
 #include "esp_attr.h"   // EXT_RAM_BSS_ATTR - see the `seen` table below
 #include "radio_browser.h"
 
@@ -403,7 +404,7 @@ int radio_browser_fetch(rb_station_t *out, int max, int radius_km)
         snprintf(s_err, sizeof(s_err), "Could not start the request");
         return -2;
     }
-    esp_http_client_set_header(cl, "User-Agent", "qmx-panadapter/1.0");
+    esp_http_client_set_header(cl, "User-Agent", KX3_PRODUCT "/1.0");
 
     err = esp_http_client_perform(cl);
     status = esp_http_client_get_status_code(cl);

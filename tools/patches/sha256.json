@@ -33,7 +33,11 @@
   ],
   "components/spiffs/spiffs/src/spiffs_check.c": [
     "26f937676add2cadfc5f19e14ce3dec90603e2e2ff32afc7624156cf57b58292",
-    "a452a79c6aa0993a436a94bfece27a3c1b26e5003b6799ca5dbeb368c117ef3c"
+    "67938402d0dbee48e0da5f3d99df25fb447e905727cfdb16f15e8de560cfaa17"
+  ],
+  "components/spiffs/spiffs/src/spiffs_nucleus.c": [
+    "c2ca9d12fca8043555bab63de9cc872e1b173efac1fa256026abba68b28fb355",
+    "9833aa1281fd5787b858dd514ed48a1adc6f69d541f78251cf8f94aa8b4bbbab"
   ],
   "components/usb/hcd_dwc.c": [
     "33fea9059ee546d1c773fc5e86ed0c294e600e645c4c14e0788ce879f596280b",
@@ -57,7 +61,7 @@
   ],
   "managed_components/espressif__esp_hosted/host/drivers/transport/sdio/sdio_drv.c": [
     "9868f97b7c68e5d8f1a3ac904dc6922b8ba0cc160c28c6a1402cd5c4147a652a",
-    "8b7f1cc4c80248547aab2b4326bdf578d73290e1fd2db025d5922252857e288f"
+    "77b01241b8e98dcb28e3b4a737a5ed8e47b915456309f633468c19246f521338"
   ],
   "managed_components/espressif__esp_hosted/host/port/include/os_wrapper.h": [
     "ca30ed1e9d9d377fea0bc92ec4176b588c1ec60deebcdcdfc018e812f6d5e9eb",

@@ -1,3 +1,4 @@
+#include "qdx_cw_tx.h"   // qdx_cw_shape - QDX CW keying shape test knob
 #include "feat/rx_rec.h"
 #include "feat/places.h"
 #include "adif_log.h"     // ADIF_BENCH_FILL
@@ -74,6 +75,8 @@
 #include "net/state_lookup.h"   // issue 25 roster: HamQTH status
 #include "adif/lotw_act.h"    // issue 25 roster slice 2: LoTW users
 #include "adif/wavelog_pull.h" // issue 25 roster: confirmations from Wavelog
+#include "adif/adif_rotate.h"
+#include "kx3_identity.h"
 #include "adif/adif_log.h"    // adif_log_count / adif_log_file_path / adif_log_clear
 #include "ft8_hop.h"          // FT8/FT4 band hopping: band names, state
 #include "adif/adif_check.h"  // #263 "check my log" - completeness pass
@@ -86,6 +89,8 @@
 #include "adif/cloudlog_upload.h" // cloudlog_upload_pending (#171)
 #include "adif/wavelog_radio.h"  // F43
 #include "util/net_guard.h"   // net_url_parse - save-time URL sanity only
+#include "swr_sweep.h"
+#include "tune_carrier.h"
 #include "tx_subnet.h"        // T206 TX interlock - off-subnet requests may not key
 #include "feat/voice_tx.h"     // F17b
 #include "web_activation.h"
@@ -162,6 +167,8 @@ extern uint32_t qmx_lv_event_chain_bad;
 #include <time.h>
 #include <sys/stat.h>
 #include "tx_band_guard.h"   // T48: refuse to key outside the region's allocation
+#include "audio/qdx_usb_tx.h"    // qdx_usb_tx_ready() - Antenna Tune on a QDX
+#include "cat/qdx_model.h"    // the QDX band set - settings GET/POST
 
 static const char *TAG = "webserver";
 
@@ -493,6 +500,7 @@ static void add_ft8_tx_status(cJSON *root)
                                             cm.kind == JS8_CHAT_FREETEXT ? "freetext"
                                                                          : "directed");
                     cJSON_AddStringToObject(o, "sender", cm.sender);
+                    cJSON_AddBoolToObject(o,   "mine",   cm.mine);
                     cJSON_AddStringToObject(o, "text",   cm.text);
                     cJSON_AddNumberToObject(o, "hz",     cm.freq_hz);
                     /* ⛔ THE BAND THE CONVERSATION RAN ON. "hz" above is the
@@ -768,6 +776,9 @@ static void web_tune_stop(bool restore)
     ESP_LOGW(TAG, "web tune: stopped (%s)", restore ? "mode restored" : "radio already out");
 }
 
+/* Also a Tab5 tune with the DiGi carrier: only one tune at a time. */
+bool webserver_tune_active(void) { return s_web_tune_active || tune_carrier_tuning(); }
+
 static void web_tune_timeout_cb(void *arg)
 {
     (void)arg;
@@ -782,8 +793,13 @@ static void web_tune_timeout_cb(void *arg)
 static bool web_tune_start(httpd_req_t *req, char *tune_err, size_t tune_err_len)
 {
     if (tune_err && tune_err_len) tune_err[0] = 0;
-    if (!cat_qmx_fw_at_least(1, 4, 0)) return false;
-    if (s_web_tune_active) return true;               // idempotent
+    const bool qdx = cat_is_qdx();
+    if (!qdx && !cat_qmx_fw_at_least(1, 4, 0)) return false;
+    if (webserver_tune_active() || ft8_tx_qdx_tune_active()) return true;   // idempotent
+    if (swr_sweep_running()) {
+        if (tune_err && tune_err_len) snprintf(tune_err, tune_err_len, "An SWR sweep is running");
+        return false;
+    }
     // Never over an FT8 burst - the poll pause and the mode write would fight.
     if (ft8_tx_get_status(NULL, 0, NULL) == FT8_TX_ACTIVE) return false;
     // Never while the operator has released the radio: Tune keys a carrier, and
@@ -804,12 +820,31 @@ static bool web_tune_start(httpd_req_t *req, char *tune_err, size_t tune_err_len
     }
     {
         char gerr[160];
-        uint32_t d = cat_get_frequency();
+        uint32_t d = cat_get_frequency() + (tune_carrier_needed() ? TUNE_CARRIER_TONE_HZ : 0);
         if (!tx_band_guard_allows(d, d, "Antenna Tune", gerr, sizeof gerr)) {
             ui_toast_alert_ms(gerr, 15000);
             ESP_LOGE(TAG, "web tune REFUSED: %s", gerr);
             return false;
         }
+    }
+    /* A QDX has no tune mode: one 1500 Hz tone through its transmit path, as
+     * the Tab5's own Tune window does. It ends by itself after 15 s and checks
+     * the model bands here and the band guard again at key-down. */
+    if (qdx) {
+        if (!ft8_tx_qdx_tune_start(tune_err, tune_err_len)) return false;
+        ui_toast(LV_SYMBOL_WARNING " Antenna Tune started from the web UI");
+        ESP_LOGW(TAG, "web tune: STARTED (QDX, 1500 Hz tone)");
+        return true;
+    }
+    /* Newer QMX firmware: MD8; gives no RF, so the carrier is made in DiGi. It
+     * times itself out and puts the mode and the power back. */
+    if (tune_carrier_needed()) {
+        if (!tune_carrier_start("Antenna Tune", cat_get_frequency(), true,
+                                (uint32_t)(WEB_TUNE_LIMIT_US / 1000), tune_err, tune_err_len))
+            return false;
+        ui_toast(LV_SYMBOL_WARNING " Antenna Tune started from the web UI");
+        ESP_LOGW(TAG, "web tune: STARTED (DiGi carrier)");
+        return true;
     }
     const char *cur = cat_get_mode_str();
     snprintf(s_web_tune_prior, sizeof(s_web_tune_prior), "%s",
@@ -915,6 +950,8 @@ static esp_err_t status_handler(httpd_req_t *req)
     if (ui_mode_get() == UI_MODE_RTTY)
         cJSON_AddNumberToObject(root, "rtty_mark_off", rtty_screen_view_mark_offset_hz());
     cJSON_AddStringToObject(root, "qmx_fw",       cat_get_qmx_fw());
+    /* The page hides QMX-only controls on a QDX (body.radio-qdx). */
+    cJSON_AddStringToObject(root, "radio",        cat_radio_name());
     cJSON_AddStringToObject(root, "mode",         ui_get_mode_str());
     // Decoded CW, EXACTLY the line the Tab5 is drawing - same grid, same wrap
     // position, same two-column gap - because the operator asked for the two
@@ -922,7 +959,7 @@ static esp_err_t status_handler(httpd_req_t *req)
     // drift the moment either side changed. Only in CW/CW-R, and only when the
     // operator has it switched on, so it costs nothing the rest of the time.
     {
-        const char *m = cat_get_mode_str();
+        const char *m = ui_demod_mode_str();
         bool cw = m && (strcmp(m, "CW") == 0 || strcmp(m, "CW-R") == 0);
         if (cw && settings_get_cw_decode_en()) {
             /* CW_GRID_CELLS, not CW_LINE_COLS - the grid is CW_LINE_ROWS rows
@@ -1045,6 +1082,13 @@ static esp_err_t status_handler(httpd_req_t *req)
         ui_mode_get() == UI_MODE_WSPR ? "wspr" :
         ui_mode_get() == UI_MODE_CW   ? "cw"   :
         ui_mode_get() == UI_MODE_RTTY ? "rtty" : "panadapter");
+    /* The mode board lies OVER the page named above, so it is its own field. */
+    cJSON_AddBoolToObject(root, "mode_board", ui_mode_board_shown());
+    cJSON_AddBoolToObject(root, "home_ready", ui_home_is_ready());
+    int home_state = 0;
+    cJSON_AddStringToObject(root, "home_status", ui_home_status(&home_state));
+    cJSON_AddNumberToObject(root, "home_state", home_state);
+    cJSON_AddStringToObject(root, "splash_by", ui_splash_byline());
     /* F09-F11: which of the keyboard-mode page's variants is up, and which of
      * the picture pages the drawer offers. */
     {
@@ -1448,9 +1492,8 @@ static esp_err_t status_handler(httpd_req_t *req)
     // a reference - so the browser must be able to say so unprompted, exactly as
     // the Tab5's bottom bar does.
     //
-    // The contact count comes from adif_log_count_activation(), which walks the log
-    // file, so it is cached for ACT_COUNT_TTL_US rather than run at 1 Hz on the
-    // httpd task. Only computed while a session is actually running.
+    // The contact count comes from adif_log_count_activation(), which reads the log
+    // file only when the log has changed. Only asked while a session is running.
     {
         cJSON *act = cJSON_AddObjectToObject(root, "activation");
         uint8_t at = settings_get_activation_type();
@@ -1466,18 +1509,7 @@ static esp_err_t status_handler(httpd_req_t *req)
         cJSON_AddNumberToObject(act, "need", (double)settings_activation_target());
         cJSON_AddStringToObject(act, "ref", aref);
         if (at != 0 && aref[0]) {
-            static const int64_t ACT_COUNT_TTL_US = 10 * 1000 * 1000;
-            static int64_t s_act_count_at = 0;
-            static int     s_act_count    = 0;
-            static char    s_act_count_ref[24] = "";
-            int64_t now = esp_timer_get_time();
-            if (s_act_count_at == 0 || now - s_act_count_at > ACT_COUNT_TTL_US ||
-                strcmp(s_act_count_ref, aref) != 0) {
-                s_act_count = adif_log_count_activation(aref);
-                s_act_count_at = now;
-                snprintf(s_act_count_ref, sizeof s_act_count_ref, "%s", aref);
-            }
-            cJSON_AddNumberToObject(act, "qsos", (double)s_act_count);
+            cJSON_AddNumberToObject(act, "qsos", (double)adif_log_count_activation(aref));
         }
     }
     cJSON_AddBoolToObject  (root, "flat_mode",   ui_get_flat_mode());
@@ -1729,7 +1761,7 @@ static esp_err_t status_handler(httpd_req_t *req)
              * fixed here. Folding the filter state and the mode into the
              * version makes a mode change invalidate the cache by itself. */
             if (cfg->spots_mode_filter)
-                sv = sv * 8u + (uint32_t)spot_mode_from_cat(cat_get_mode_str()) + 4u;
+                sv = sv * 8u + (uint32_t)spot_mode_from_cat(ui_demod_mode_str()) + 4u;
             cJSON_AddNumberToObject(root, "spots_v", (double)sv);
             char qbuf[64] = {0}, svbuf[16] = {0};
             bool want = true;
@@ -1775,7 +1807,7 @@ static esp_err_t status_handler(httpd_req_t *req)
                  * in the page keeps ONE rule: a second copy in JavaScript is
                  * exactly what produced the difference. */
                 if (cfg->spots_mode_filter) {
-                    spot_mode_t want = spot_mode_from_cat(cat_get_mode_str());
+                    spot_mode_t want = spot_mode_from_cat(ui_demod_mode_str());
                     if (want != SPOT_MODE_OTHER) {
                         int keep = 0;
                         for (int i = 0; i < ns; i++)
@@ -1825,7 +1857,7 @@ static esp_err_t status_handler(httpd_req_t *req)
     // (or the give-up) happens seconds later; without this the web never heard
     // it (Ralph DL1HR, 2026-11-10). See ui_tune_outcome().
     {
-        char tmsg[72];
+        char tmsg[160];
         uint32_t tseq = ui_tune_outcome(tmsg, sizeof(tmsg));
         if (tseq) {
             cJSON *to = cJSON_AddObjectToObject(root, "tune_out");
@@ -1849,6 +1881,21 @@ static esp_err_t status_handler(httpd_req_t *req)
         // can legitimately compute a negative.
         int64_t left_us = WEB_TUNE_LIMIT_US - (esp_timer_get_time() - s_web_tune_started_us);
         cJSON_AddNumberToObject(tn, "secs", left_us > 0 ? (int)((left_us + 999999) / 1000000) : 0);
+    }
+    else if (tune_carrier_tuning()) {
+        cJSON *tn = cJSON_AddObjectToObject(root, "tune");
+        const bool keyed = tune_carrier_state() == TUNE_CAR_KEYED;
+        float pw = 0, swr = 0;
+        if (keyed) cat_pwr_swr_async_read(&pw, &swr);
+        cJSON_AddNumberToObject(tn, "watts", pw > 0 ? pw : 0);
+        cJSON_AddNumberToObject(tn, "swr",   swr >= 1 ? swr : 0);
+        cJSON_AddNumberToObject(tn, "secs",  tune_carrier_left_s());
+        if (!keyed) cJSON_AddBoolToObject(tn, "prep", true);
+    }
+    /* No watts or swr: a QDX measures neither. */
+    else if (ft8_tx_qdx_tune_active()) {
+        cJSON *tn = cJSON_AddObjectToObject(root, "tune");
+        cJSON_AddNumberToObject(tn, "secs", ft8_tx_qdx_tune_left_s());
     }
     // Bluetooth, mirroring the Tab5's bottom-bar glyph: "the radio is up" and
     // "something is actually connected" are separate facts.
@@ -1891,8 +1938,10 @@ static esp_err_t status_handler(httpd_req_t *req)
 #if KX3_PORT_RECEIVE_ONLY
                           false);
 #else
-                          cat_qmx_fw_at_least(1, 4, 0));
+cat_qmx_fw_at_least(1, 4, 0) ||
+                                             (cat_is_qdx() && qdx_usb_tx_ready()));
 #endif
+    cJSON_AddBoolToObject(root, "sweep", swr_sweep_running());
     // Paused = the operator has released the radio to its own menu. Everything
     // frequency-, mode- and decode-shaped in this payload is frozen while it is
     // true, so the browser needs to say so rather than show stale numbers as if
@@ -2058,6 +2107,38 @@ static bool cmd_num_arg(httpd_req_t *req, cJSON *root, const char *key, double *
     return false;
 }
 
+/* The SWR sweep's band / range / from / to / step, as the browser sent them. */
+typedef struct { int band; swr_range_t range; uint32_t first, last, step; } sweep_choice_t;
+
+static sweep_choice_t sweep_choice(const cJSON *root)
+{
+    const cJSON *jb = cJSON_GetObjectItem(root, "band");
+    const cJSON *jr = cJSON_GetObjectItem(root, "range");
+    const cJSON *jf = cJSON_GetObjectItem(root, "from");
+    const cJSON *jt = cJSON_GetObjectItem(root, "to");
+    const cJSON *js = cJSON_GetObjectItem(root, "step");
+    sweep_choice_t c = { .range = SWR_RANGE_ALL };
+    if (cJSON_IsNumber(jr) && jr->valueint >= SWR_RANGE_ALL && jr->valueint <= SWR_RANGE_CUSTOM)
+        c.range = (swr_range_t)jr->valueint;
+    const uint32_t from = cJSON_IsNumber(jf) && jf->valuedouble > 0 ? (uint32_t)jf->valuedouble : 0;
+    const uint32_t to   = cJSON_IsNumber(jt) && jt->valuedouble > 0 ? (uint32_t)jt->valuedouble : 0;
+    int band = cJSON_IsNumber(jb) ? jb->valueint : -1;
+    /* A typed frequency decides the band. */
+    if (c.range == SWR_RANGE_CUSTOM && (from || to)) {
+        const int fb = swr_sweep_band_of(from ? from : to);
+        if (fb >= 0) band = fb;
+    }
+    c.band = swr_sweep_resolve(band, c.range, from, to, &c.first, &c.last);
+    if (c.band < 0) {                       /* this band has no such segment */
+        c.range = SWR_RANGE_ALL;
+        c.band = swr_sweep_resolve(band, c.range, 0, 0, &c.first, &c.last);
+    }
+    if (cJSON_IsNumber(js) && js->valuedouble > 0) c.step = (uint32_t)js->valuedouble;
+    if (c.band >= 0 && c.step
+        && swr_sweep_points(c.first, c.last, c.step) > SWR_SWEEP_MAX_PTS) c.step = 0;
+    return c;
+}
+
 static esp_err_t cmd_handler(httpd_req_t *req)
 {
     /* ⛔ THE WHOLE BODY, NOT THE FIRST 255 BYTES OF IT.
@@ -2119,7 +2200,8 @@ static esp_err_t cmd_handler(httpd_req_t *req)
     // Keep QMX-specific hardware actions out of the KX3 web surface. Regular
     // FT8/FT4 CQ, reply, parity and QSO controls are handled by the native KX3
     // PCM transmitter and intentionally pass through this filter.
-    if (action && (!strcmp(action, "tune_start") ||
+    if (action && (!strcmp(action, "sweep_start") ||
+                   !strcmp(action, "tune_start") ||
                    !strcmp(action, "tune_stop") ||
                    !strcmp(action, "cw_profile") ||
                    !strcmp(action, "clear_swr") ||
@@ -2516,7 +2598,8 @@ static esp_err_t cmd_handler(httpd_req_t *req)
                 cJSON_AddNumberToObject(out, "target_x100", cur);
             cJSON_AddBoolToObject(out, "busy",
                                   ft8_tx_get_status(NULL, 0, NULL) != FT8_TX_IDLE ||
-                                  wspr_tx_get_status(NULL, 0, NULL) != WSPR_TX_IDLE);
+                                  wspr_tx_get_status(NULL, 0, NULL) != WSPR_TX_IDLE ||
+                                  tune_carrier_active());
             cJSON_AddBoolToObject(out, "wspr_owns_pa", wspr_rx_owns_pa());
             char *txt = cJSON_PrintUnformatted(out);
             cJSON_Delete(out);
@@ -2542,7 +2625,9 @@ static esp_err_t cmd_handler(httpd_req_t *req)
         else {
             settings_set_pwr_target_watts(band, w_x100[idx]);
             bool busy = ft8_tx_get_status(NULL, 0, NULL) != FT8_TX_IDLE ||
-                        wspr_tx_get_status(NULL, 0, NULL) != WSPR_TX_IDLE;
+                        wspr_tx_get_status(NULL, 0, NULL) != WSPR_TX_IDLE ||
+                        tune_carrier_active();
+            if (tune_carrier_active()) ui_output_power_after_tune();
             bool wspr = wspr_rx_owns_pa();
             if (!busy && !wspr) {
                 cat_request_pa_voltage_x10(v_x10[idx]);
@@ -3181,6 +3266,16 @@ static esp_err_t cmd_handler(httpd_req_t *req)
         // the same single piece of state, so the two surfaces cannot drift.
         cJSON *v = cJSON_GetObjectItem(root, "value");
         ft8_screen_view_set_cq_parity(cJSON_IsNumber(v) ? v->valueint : -1);
+    } else if (action && strcmp(action, "mode_board") == 0) {
+        cJSON *o = cJSON_GetObjectItem(root, "open");
+        if (!cJSON_IsBool(o)) {
+            cJSON_Delete(root);
+            httpd_resp_set_type(req, "application/json");
+            httpd_resp_set_status(req, "400 Bad Request");
+            httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"open must be true or false\"}");
+            return ESP_OK;
+        }
+        ui_request_mode_board(cJSON_IsTrue(o));
     } else if (action && strcmp(action, "set_screen") == 0) {
         // Switch the Tab5 between the panadapter and FT8/FT4 from the browser.
         // Deferred to the LVGL task (see ui_request_base_mode) - the switch
@@ -3378,6 +3473,11 @@ static esp_err_t cmd_handler(httpd_req_t *req)
     } else if (action && strcmp(action, "js8_grid") == 0) {
         if (!tx_subnet_cmd_ok(req, root, "JS8 grid message")) return ESP_OK;
         ft8_screen_view_request_js8_macro(1);
+    } else if (action && strcmp(action, "js8_hb") == 0) {
+        /* {"action":"js8_hb"} - ONE heartbeat, the Tab5's Send HB. No station
+         * is needed and nothing repeats it. */
+        if (!tx_subnet_cmd_ok(req, root, "JS8 heartbeat")) return ESP_OK;
+        ft8_screen_view_request_js8_macro(2);
     } else if (action && strcmp(action, "js8_cmd") == 0) {
         /* {"action":"js8_cmd","cmd":"GRID?"} - the macro sheet's directives,
          * the same twelve the Tab5 shows and by the same worker.
@@ -3674,10 +3774,84 @@ static esp_err_t cmd_handler(httpd_req_t *req)
             /* Its own reason when it has one (the interlock writes one), rather
              * than the firmware-version sentence for every possible refusal. */
             httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, tune_err[0] ? tune_err :
-                "Tune needs QMX firmware 1.04+ and an idle transmitter");
+                cat_is_qdx() ? "Tune needs an idle transmitter"
+                             : "Tune needs QMX firmware 1.04+ and an idle transmitter");
             return ESP_FAIL;
         }
+    } else if (action && strcmp(action, "sweep_start") == 0) {
+        /* SWR graph (F47): transmits at every point. Band guard is in the
+         * engine; who asked is checked here (T206). */
+        if (!tx_subnet_cmd_ok(req, root, "SWR sweep")) return ESP_OK;
+        sweep_choice_t c = sweep_choice(root);
+        char serr[160] = "";
+        bool ok = c.band >= 0;
+        if (!ok) snprintf(serr, sizeof serr, "No licensed band there - check the IARU region and the dial.");
+        else ok = swr_sweep_start(c.first, c.last, c.step, serr, sizeof serr);
+        cJSON_Delete(root);
+        cJSON *rj = cJSON_CreateObject();
+        cJSON_AddBoolToObject(rj, "ok", ok);
+        if (!ok) cJSON_AddStringToObject(rj, "error", serr);
+        char *js = cJSON_PrintUnformatted(rj);
+        cJSON_Delete(rj);
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, js ? js : "{\"ok\":false}");
+        cJSON_free(js);
+        return ESP_OK;
+    } else if (action && strcmp(action, "sweep_stop") == 0) {
+        swr_sweep_stop();      /* a stop is never interlocked */
+    } else if (action && strcmp(action, "sweep_get") == 0) {
+        /* Read only: the band list, the chosen band's limits and the points. */
+        static swr_sweep_t sw;          /* httpd is one task; keep it off its stack */
+        swr_sweep_get(&sw);
+        const sweep_choice_t c = sweep_choice(root);
+        const int band = c.band;
+        cJSON *rj = cJSON_CreateObject();
+        cJSON_AddBoolToObject(rj, "ok", true);
+        cJSON_AddNumberToObject(rj, "band", band);
+        cJSON *bl = cJSON_AddArrayToObject(rj, "bands");
+        for (int i = 0; i < swr_sweep_band_count(); i++) {
+            uint32_t a, b;
+            const char *bn = "";
+            if (swr_sweep_band(i, &a, &b, &bn) >= 0)
+                cJSON_AddItemToArray(bl, cJSON_CreateString(bn));
+        }
+        cJSON_AddNumberToObject(rj, "limit", settings_get_swr_limit_x10() / 10.0);
+        if (band >= 0) {
+            cJSON_AddNumberToObject(rj, "range", c.range);
+            cJSON_AddNumberToObject(rj, "lo", c.first);
+            cJSON_AddNumberToObject(rj, "hi", c.last);
+            cJSON_AddNumberToObject(rj, "auto_step", swr_sweep_default_step(c.first, c.last));
+            /* The ranges this band has, and the steps that fit this one. */
+            cJSON *rl = cJSON_AddArrayToObject(rj, "ranges");
+            for (int r = SWR_RANGE_ALL; r <= SWR_RANGE_CUSTOM; r++)
+                if (swr_sweep_has_range(band, (swr_range_t)r))
+                    cJSON_AddItemToArray(rl, cJSON_CreateNumber(r));
+            cJSON *sl = cJSON_AddArrayToObject(rj, "steps");
+            for (uint32_t st = swr_sweep_next_step(c.first, c.last, 0); st;
+                 st = swr_sweep_next_step(c.first, c.last, st))
+                cJSON_AddItemToArray(sl, cJSON_CreateNumber(st));
+        }
+        cJSON_AddNumberToObject(rj, "state", sw.state);
+        cJSON_AddBoolToObject(rj, "keyed", sw.keyed);
+        cJSON_AddNumberToObject(rj, "n", sw.n);
+        cJSON_AddStringToObject(rj, "msg", sw.msg);
+        cJSON *pts = cJSON_AddArrayToObject(rj, "pts");
+        for (int i = 0; i < sw.done; i++) {
+            cJSON *pt = cJSON_CreateArray();
+            cJSON_AddItemToArray(pt, cJSON_CreateNumber(swr_sweep_freq_at(&sw, i)));
+            cJSON_AddItemToArray(pt, cJSON_CreateNumber(sw.swr_x100[i] / 100.0));
+            cJSON_AddItemToArray(pts, pt);
+        }
+        cJSON_Delete(root);
+        char *js = cJSON_PrintUnformatted(rj);
+        cJSON_Delete(rj);
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, js ? js : "{\"ok\":false}");
+        cJSON_free(js);
+        return ESP_OK;
     } else if (action && strcmp(action, "tune_stop") == 0) {
+        if (ft8_tx_qdx_tune_active()) ft8_tx_qdx_tune_stop();
+        if (tune_carrier_tuning()) tune_carrier_stop();
         web_tune_stop(true);
     } else if (action && strcmp(action, "greylist_clear") == 0) {
         // Un-list the AUTO-timeout entries - band conditions change, and a
@@ -3742,6 +3916,11 @@ static esp_err_t cmd_handler(httpd_req_t *req)
         // the same reason everything else is: the operator may be at the radio
         // with the Tab5 across the room, which is precisely when they want the
         // Tab5 to stop talking.
+        if (cat_is_qdx()) {
+            cJSON_Delete(root);
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "a QDX has no menus to release");
+            return ESP_FAIL;
+        }
         ui_set_cat_paused(true);
     } else if (action && strcmp(action, "resume") == 0) {
         ui_set_cat_paused(false);
@@ -3826,11 +4005,13 @@ static esp_err_t cmd_handler(httpd_req_t *req)
         bool want = cJSON_IsBool(o) ? cJSON_IsTrue(o) : true;
         cJSON *ex = cJSON_GetObjectItem(root, "expert");
         cJSON *sy = cJSON_GetObjectItem(root, "scroll_y");
+        cJSON *pg = cJSON_GetObjectItem(root, "page");
         if (display_lock(500)) {
             if (cJSON_IsBool(ex)) ui_set_drawer_expert(cJSON_IsTrue(ex));
             ui_set_drawer_open(want);
             // After open (which always scrolls to the top), so a section below
             // the fold can be brought into a screenshot.
+            if (want && cJSON_IsNumber(pg)) ui_set_drawer_page((int)pg->valuedouble);
             if (want && cJSON_IsNumber(sy)) ui_set_drawer_scroll_y((int)sy->valuedouble);
             display_unlock();
         } else display_busy = true;
@@ -4133,14 +4314,19 @@ static esp_err_t cmd_handler(httpd_req_t *req)
         httpd_resp_set_type(req, "application/json");
         httpd_resp_sendstr(req, "{\"ok\":true}");
         return ESP_OK;
-    } else if (action && strcmp(action, "update_check") == 0) {
 #if KX3_PORT_RECEIVE_ONLY
+    } else if (action && (!strcmp(action, "update_check") || !strcmp(action, "ota_install") ||
+                          !strcmp(action, "ota_reboot") || !strcmp(action, "ota_reset") ||
+                          !strcmp(action, "verify_test") ||
+                          (!strcmp(action, "reboot") &&
+                           (ota_update_get_state(NULL, NULL, 0) == OTA_RUNNING ||
+                            ota_update_reboot_pending())))) {
         cJSON_Delete(root);
         httpd_resp_set_type(req, "application/json");
-        httpd_resp_sendstr(req,
-            "{\"ok\":false,\"error\":\"Update check disabled for KX3 port\"}");
+        httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"Use the version on the Tab5\"}");
         return ESP_OK;
 #else
+    } else if (action && strcmp(action, "update_check") == 0) {
         // Force the periodic check to run now rather than waiting out the
         // interval. Makes "did the release land?" answerable in seconds
         // instead of minutes, and makes the whole update path testable.
@@ -4149,7 +4335,6 @@ static esp_err_t cmd_handler(httpd_req_t *req)
         httpd_resp_set_type(req, "application/json");
         httpd_resp_sendstr(req, "{\"ok\":true,\"note\":\"checking now\"}");
         return ESP_OK;
-#endif
     } else if (action && strcmp(action, "ota_install") == 0) {
         // #218: install a firmware release from the device. OPERATOR-INITIATED
         // ONLY - see ota_update.h for why this must never become automatic
@@ -4177,6 +4362,7 @@ static esp_err_t cmd_handler(httpd_req_t *req)
             httpd_resp_sendstr(req, body);
         }
         return ESP_OK;
+#endif
     } else if (action && strcmp(action, "upload_cursors") == 0) {
         /* Read, and optionally set, how many device-log records each upload
          * has sent: {"action":"upload_cursors"} reads; add any of "qrz",
@@ -4224,6 +4410,7 @@ static esp_err_t cmd_handler(httpd_req_t *req)
         httpd_resp_sendstr(req, "{\"ok\":true,\"note\":\"rebooting\"}");
         vTaskDelay(pdMS_TO_TICKS(250));
         esp_restart();
+#if !KX3_PORT_RECEIVE_ONLY
     } else if (action && strcmp(action, "ota_reboot") == 0) {
         // Separate from ota_install on purpose: the operator decides WHEN the
         // radio gets interrupted, and the page warns about the QMX first.
@@ -4232,6 +4419,7 @@ static esp_err_t cmd_handler(httpd_req_t *req)
         httpd_resp_sendstr(req, "{\"ok\":true}");
         vTaskDelay(pdMS_TO_TICKS(250));
         esp_restart();
+#endif
     } else if (action && strcmp(action, "band_stub") == 0) {
         /* BAND-LIST TEST STUB - KEPT, not temp (see cat.c). RAM only,
          * cleared by a reboot. Pretends
@@ -4881,7 +5069,7 @@ static esp_err_t cmd_handler(httpd_req_t *req)
         httpd_resp_sendstr(req,
             "{\"ok\":true,\"note\":\"rebooting into the ES7210 probe; it reboots "
             "again when done. Read the four per-channel RMS lines in the serial "
-            "log. The QMX will need a power cycle.\"}");
+            "log. The radio will need a power cycle.\"}");
         mic_probe_request();      /* does not return */
         return ESP_OK;
     } else if (action && strcmp(action, "webradio_play") == 0) {
@@ -4967,6 +5155,7 @@ static esp_err_t cmd_handler(httpd_req_t *req)
         httpd_resp_sendstr(req, shown ? "{\"ok\":true}"
                                       : "{\"ok\":false,\"error\":\"display busy\"}");
         return ESP_OK;
+#if !KX3_PORT_RECEIVE_ONLY
     } else if (action && strcmp(action, "ota_reset") == 0) {
         // Dev only - clear a staged update in place so the next test run does
         // not need a reflash (and therefore a radio-wedging warm reset).
@@ -4985,6 +5174,7 @@ static esp_err_t cmd_handler(httpd_req_t *req)
         httpd_resp_sendstr(req, "{\"ok\":true,\"note\":\"see the serial log\"}");
         ota_update_verify_test(quiet);
         return ESP_OK;
+#endif
     } else if (action && strcmp(action, "panic_test") == 0) {
         // Developer escape hatch: deliberately crash, to prove the #117 panic
         // hook actually records anything. A tolerant-but-silent mechanism is
@@ -5341,16 +5531,23 @@ static esp_err_t cmd_handler(httpd_req_t *req)
          * restarts the low-water mark, so "min" then belongs to what ran after
          * it and not to the whole boot. ⚠ The periodic HEAP log's min= follows
          * the same mark. No largest-free-block here: that walks the heap with
-         * interrupts off. */
+         * interrupts off. {"psram":true} asks for it, for PSRAM only: free
+         * memory does not show fragmentation (WSPR, 2026-12-28). */
+        const bool ps = cJSON_IsTrue(cJSON_GetObjectItem(root, "psram"));
         if (cJSON_IsTrue(cJSON_GetObjectItem(root, "mark"))) {
             heap_caps_monitor_local_minimum_free_size_stop();   /* FAIL if not running: fine */
             heap_caps_monitor_local_minimum_free_size_start();
         }
-        char body[128];
-        snprintf(body, sizeof body, "{\"ok\":true,\"free\":%u,\"min\":%u,\"dma\":%u}",
+        char body[160];
+        int n = snprintf(body, sizeof body, "{\"ok\":true,\"free\":%u,\"min\":%u,\"dma\":%u",
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA));
+        if (ps)
+            n += snprintf(body + n, sizeof body - n, ",\"psram\":%u,\"psram_largest\":%u",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+        snprintf(body + n, sizeof body - n, "}");
         httpd_resp_set_type(req, "application/json");
         httpd_resp_sendstr(req, body);
         cJSON_Delete(root);
@@ -5405,6 +5602,24 @@ static esp_err_t cmd_handler(httpd_req_t *req)
         char buf[96];
         snprintf(buf, sizeof(buf), "{\"ok\":true,\"wspr_en\":%s}",
                  want ? "true" : "false");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, buf);
+        cJSON_Delete(root);
+        return ESP_OK;
+    } else if (action && strcmp(action, "qdx_cw_shape") == 0) {
+        /* QDX CW keying shape, a TEST knob (2026-11-25): weight and audio
+         * ramp for the next transmission, not saved, so an A/B on the air
+         * needs no reflash. Keys nothing - the CW page's send does that.
+         *   {"action":"qdx_cw_shape","weight_ms":10,"ramp_ms":0}
+         * A field left out keeps its current value. */
+        cJSON *wj = cJSON_GetObjectItem(root, "weight_ms");
+        cJSON *rj = cJSON_GetObjectItem(root, "ramp_ms");
+        int w = cJSON_IsNumber(wj) ? wj->valueint : qdx_cw_tx_weight_ms();
+        int r = cJSON_IsNumber(rj) ? rj->valueint : qdx_cw_tx_ramp_ms();
+        qdx_cw_tx_set_shape(w, r);
+        char buf[96];
+        snprintf(buf, sizeof(buf), "{\"ok\":true,\"weight_ms\":%d,\"ramp_ms\":%d}",
+                 qdx_cw_tx_weight_ms(), qdx_cw_tx_ramp_ms());
         httpd_resp_set_type(req, "application/json");
         httpd_resp_sendstr(req, buf);
         cJSON_Delete(root);
@@ -5921,7 +6136,9 @@ static esp_err_t log_handler(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=qmx-log.txt");
+    /* qdx-log.txt on a QDX (Mark N8MH, 2026-11-27): the name says which radio. */
+    httpd_resp_set_hdr(req, "Content-Disposition", cat_is_qdx()
+                       ? "attachment; filename=qdx-log.txt" : "attachment; filename=qmx-log.txt");
 
     // Pause the spectrum stream so this download has the WiFi TX path to itself.
     webserver_ws_set_paused(true);
@@ -6004,7 +6221,8 @@ static esp_err_t saved_log_handler(httpd_req_t *req)
 {
     httpd_resp_set_type(req, "text/plain; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=qmx-log-saved.txt");
+    httpd_resp_set_hdr(req, "Content-Disposition", cat_is_qdx()
+                       ? "attachment; filename=qdx-log-saved.txt" : "attachment; filename=qmx-log-saved.txt");
 
     // Always serve the FLASH-persisted copy (rotated older generation first,
     // then the current file) - it is written every 30 s regardless of WiFi
@@ -6102,15 +6320,20 @@ static esp_err_t adif_get_handler(httpd_req_t *req)
 
     FILE *f = fopen(adif_log_file_path(), "r");
     if (!f) {
-        esp_err_t err = httpd_resp_sendstr(req,
-            "<ADIF_VER:5>3.1.4 <PROGRAMID:13>QMX-Panadapter <EOH>\n");
+        esp_err_t err = httpd_resp_sendstr(req, ROT_ARC_HEADER);
         webserver_ws_set_paused(false);
         return err;
     }
 
+    // A pre-upgrade log may still carry its original header. Rebrand the
+    // download only, preserving record bytes and archive offsets on disk.
+    char buf[1024];
     esp_err_t err = ESP_OK;
+    if (fgets(buf, sizeof buf, f)) {
+        rot_export_header(buf, sizeof buf);
+        err = httpd_resp_send_chunk(req, buf, (ssize_t)strlen(buf));
+    }
     if (!act[0] && !day[0]) {
-        char buf[1024];
         size_t n;
         while ((n = fread(buf, 1, sizeof(buf), f)) > 0 && err == ESP_OK)
             err = httpd_resp_send_chunk(req, buf, (ssize_t)n);
@@ -6123,26 +6346,21 @@ static esp_err_t adif_get_handler(httpd_req_t *req)
             err = ESP_FAIL;
         }
     } else {
-        // Line-wise so each record can be tested. The header line is always
-        // emitted - an ADIF file without one is rejected by most loggers even
-        // when every record in it is valid.
+        // The header has already been sent. Filter records only.
         char needle[40];
         if (act[0])
             snprintf(needle, sizeof(needle), "<MY_SIG_INFO:%u>%s", (unsigned)strlen(act), act);
         else
             snprintf(needle, sizeof(needle), "<QSO_DATE:8>%s", day);
-        char line[1024];
-        bool header_done = false;
-        while (fgets(line, sizeof(line), f) && err == ESP_OK) {
-            bool keep;
-            if (!header_done) { header_done = true; keep = true; }
-            else {
-                keep = false;
-                for (const char *p = line; *p && !keep; p++)
-                    if (strncasecmp(p, needle, strlen(needle)) == 0) keep = true;
+        while (err == ESP_OK && fgets(buf, sizeof buf, f)) {
+            for (const char *p = buf; *p; p++) {
+                if (strncasecmp(p, needle, strlen(needle)) == 0) {
+                    err = httpd_resp_send_chunk(req, buf, (ssize_t)strlen(buf));
+                    break;
+                }
             }
-            if (keep) err = httpd_resp_send_chunk(req, line, (ssize_t)strlen(line));
         }
+        if (ferror(f)) err = ESP_FAIL;
     }
     fclose(f);
     /* The terminating 0-length chunk MUST NOT be sent if the body failed
@@ -6489,7 +6707,10 @@ static esp_err_t adif_delete_handler(httpd_req_t *req)
     call[o] = '\0';
 
     int idx = atoi(idx_s);
-    char line[512], rec_call[24] = "";
+    /* The longest record there is: at 512 a CALL further back was not found and
+     * the record could be neither edited nor deleted (T259). httpd task only. */
+    static EXT_RAM_BSS_ATTR char line[1024];
+    char rec_call[24] = "";
     if (idx < 0 || !adif_log_get_record(idx, line, sizeof(line)) ||
         !adif_log_extract_field(line, "CALL", rec_call, sizeof(rec_call)) ||
         strcmp(rec_call, call) != 0) {
@@ -6500,7 +6721,7 @@ static esp_err_t adif_delete_handler(httpd_req_t *req)
     bool ok = adif_log_delete_record(idx);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, ok ? "{\"ok\":true}"
-                                      : "{\"ok\":false,\"error\":\"delete failed\"}");
+                                      : "{\"ok\":false,\"error\":\"the Tab5 could not write its log (storage full?) - log unchanged\"}");
 }
 
 // POST /api/adif/edit?idx=<n>&call=<CALL>&field=<F>&value=<V> - correct ONE
@@ -6727,7 +6948,10 @@ static esp_err_t adif_edit_handler(httpd_req_t *req)
         }
     }
     int idx = atoi(idx_s);
-    char line[512], rec_call[24] = "";
+    /* The longest record there is: at 512 a CALL further back was not found and
+     * the record could be neither edited nor deleted (T259). httpd task only. */
+    static EXT_RAM_BSS_ATTR char line[1024];
+    char rec_call[24] = "";
     if (idx < 0 || !adif_log_get_record(idx, line, sizeof(line)) ||
         !adif_log_extract_field(line, "CALL", rec_call, sizeof(rec_call)) ||
         strcmp(rec_call, call) != 0) {
@@ -6747,7 +6971,7 @@ static esp_err_t adif_edit_handler(httpd_req_t *req)
     }
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, ok ? "{\"ok\":true}"
-                                      : "{\"ok\":false,\"error\":\"edit failed\"}");
+                                      : "{\"ok\":false,\"error\":\"the Tab5 could not write its log (storage full?) - log unchanged\"}");
 }
 
 static const httpd_uri_t uri_adif_edit = {
@@ -7555,7 +7779,7 @@ static esp_err_t lotw_tq8_handler(httpd_req_t *req)
         return ESP_FAIL;
     }
     httpd_resp_set_type(req, "application/octet-stream");
-    httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"qmx_panadapter.tq8\"");
+    httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"" KX3_TQ8_FILENAME "\"");
     esp_err_t rc = httpd_resp_send(req, (const char *)gz, (ssize_t)gz_len);
     free(gz);
     return rc;
@@ -7610,7 +7834,8 @@ static esp_err_t config_get_handler(httpd_req_t *req)
     char *body = config_io_export(&len);
     if (!body) return httpd_resp_send_500(req);
     httpd_resp_set_type(req, "text/plain");
-    httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=qmx-config.txt");
+    httpd_resp_set_hdr(req, "Content-Disposition", cat_is_qdx()
+                       ? "attachment; filename=qdx-config.txt" : "attachment; filename=qmx-config.txt");
     esp_err_t err = httpd_resp_send(req, body, len);
     free(body);
     return err;
@@ -8010,6 +8235,12 @@ static esp_err_t js8_get_handler(httpd_req_t *req)
         for (int i = 0; who && i < have; i++)
             cJSON_AddItemToArray(who, cJSON_CreateString(sc->msgs[i].sender));
 
+        /* The ones WE sent, indexed the same way: the page must not mark our
+         * own call in them as "somebody called you". */
+        cJSON *own = cJSON_AddArrayToObject(root, "mine");
+        for (int i = 0; own && i < have; i++)
+            cJSON_AddItemToArray(own, cJSON_CreateBool(sc->msgs[i].mine));
+
         /* The band each message was heard on, indexed the same way `senders`
          * and `row_msg` are. The rendered `lines` carry it too, but a client
          * that wants to GROUP by band must not have to parse a text grid. */
@@ -8128,6 +8359,84 @@ static esp_err_t wf_get_handler(httpd_req_t *req)
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     esp_err_t err = httpd_resp_send(req, (const char *)buf, 8 + n * row_len);
     free(buf);
+    return err;
+}
+
+/* GET /api/wspr_wf?seq=N - the WSPR page's waterfall for the browser.
+ * The spectrum WebSocket is paused on the WSPR page, as on FT8, so the browser
+ * needs its own feed. The Tab5's carpet is kept in wspr_rx.c; this serves the
+ * same bytes the Tab5 paints, so the two pictures cannot disagree.
+ *
+ * Little-endian: u32 seq, u16 rows, u16 cols, then rows x cols levels, NEWEST
+ * ROW FIRST (the Tab5's own order). 255 is WSPR_WF_MARK, a cycle-boundary line.
+ * When `seq` equals the current sequence the reply is the 8-byte header with
+ * rows = 0, so a poll with nothing new costs almost nothing. A full picture is
+ * 264 x 198 = 52 kB, built in PSRAM, never on the httpd stack. */
+static esp_err_t wspr_wf_get_handler(httpd_req_t *req)
+{
+    char query[32], val[16];
+    uint32_t have = 0xFFFFFFFFu;
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK &&
+        httpd_query_key_value(query, "seq", val, sizeof(val)) == ESP_OK)
+        have = strtoul(val, NULL, 10);
+
+    const uint32_t seq = wspr_rx_waterfall_seq();
+    const uint16_t cols = WSPR_WF_COLS;
+    const size_t img = (size_t)WSPR_WF_HIST_ROWS * WSPR_WF_COLS;
+    uint8_t *buf = heap_caps_malloc(8 + img, MALLOC_CAP_SPIRAM);
+    if (!buf) return httpd_resp_send_500(req);
+
+    uint16_t rows = 0;
+    if (seq != have && wspr_rx_get_waterfall(buf + 8)) rows = WSPR_WF_HIST_ROWS;
+    const uint32_t out_seq = seq;
+    memcpy(buf, &out_seq, 4);
+    memcpy(buf + 4, &rows, 2);
+    memcpy(buf + 6, &cols, 2);
+    httpd_resp_set_type(req, "application/octet-stream");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t err = httpd_resp_send(req, (const char *)buf, 8 + (size_t)rows * cols);
+    free(buf);
+    return err;
+}
+
+/* GET /api/wspr_marks - the letters on the WSPR carpet (A, B, C... and '?'),
+ * for the browser's overlay. Raw data only: the browser finds the boundary
+ * lines in the image itself and applies the Tab5's rule (the k-th line from the
+ * top closes boundary_cycle - k * 120). `wf_seq` is the carpet sequence these
+ * belong to; the browser draws only when it equals the image it holds, so a
+ * letter cannot sit under a line of a different cycle. */
+static esp_err_t wspr_marks_get_handler(httpd_req_t *req)
+{
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return httpd_resp_send_500(req);
+    cJSON_AddNumberToObject(root, "wf_seq", (double)wspr_rx_waterfall_seq());
+    const int64_t newest = wspr_rx_boundary_cycle();
+    cJSON_AddNumberToObject(root, "boundary_cycle", (double)newest);
+    cJSON *cycles = cJSON_AddArrayToObject(root, "cycles");
+    for (int k = 0; newest > 0 && k < 6; k++) {
+        wspr_mark_t m[WSPR_MARKS_MAX];
+        const int64_t cyc = newest - (int64_t)k * 120;
+        const int n = wspr_rx_get_marks_for_cycle(cyc, m, WSPR_MARKS_MAX);
+        if (n <= 0) continue;
+        cJSON *c = cJSON_CreateObject();
+        cJSON_AddNumberToObject(c, "cycle", (double)cyc);
+        cJSON *arr = cJSON_AddArrayToObject(c, "marks");
+        for (int i = 0; i < n; i++) {
+            cJSON *o = cJSON_CreateObject();
+            cJSON_AddNumberToObject(o, "hz", m[i].freq_hz);
+            char ch[2] = { m[i].ch, 0 };
+            cJSON_AddStringToObject(o, "ch", ch);
+            cJSON_AddItemToArray(arr, o);
+        }
+        cJSON_AddItemToArray(cycles, c);
+    }
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    if (!out) return httpd_resp_send_500(req);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t err = httpd_resp_send(req, out, HTTPD_RESP_USE_STRLEN);
+    cJSON_free(out);
     return err;
 }
 
@@ -8410,6 +8719,9 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
      * that reason alone - the write path was already there. */
     cJSON_AddStringToObject(root, "rx_source",       rx_source_str(c->rx_source));
     cJSON_AddNumberToObject(root, "line_in_gain_db", c->line_in_gain_db);
+    cJSON_AddStringToObject(root, "qdx_model",       qdx_model_str(c->qdx_model));
+    /* Settings form: QDX_HIDDEN_FIELDS are left out on a QDX. */
+    cJSON_AddStringToObject(root, "radio",           cat_radio_name());
     cJSON_AddBoolToObject(root, "sota_en",           c->sota_en);
     cJSON_AddBoolToObject(root, "wspr_en",           c->wspr_en);
     cJSON_AddBoolToObject(root, "wspr_net_en",       c->wspr_net_en);
@@ -8507,6 +8819,7 @@ static esp_err_t settings_get_handler(httpd_req_t *req)
                                     settings_get_rxaud_am_half_bw_h100() * 200);
             cJSON_AddNumberToObject(ra, "agc_release_ms", settings_get_rxaud_agc_release_ms());
             cJSON_AddBoolToObject  (ra, "agc_off",        settings_get_rxaud_agc_off());
+            cJSON_AddBoolToObject  (ra, "agc_hang",       settings_get_rxaud_agc_hang());
             /* ⛔ THE ENABLE AND THE VOLUME WERE TAB5-ONLY until 2026-10-17.
                Every knob around them was reachable - gain, pan, AGC, AM
                bandwidth - but not the switch that decides whether any of it
@@ -8867,6 +9180,16 @@ static esp_err_t settings_post_handler(httpd_req_t *req)
             return ESP_FAIL;
         }
     }
+    /* Same rule for the QDX band set: a typo must not store half a body. */
+    if ((s = cJSON_GetStringValue(cJSON_GetObjectItem(root, "qdx_model")))) {
+        uint8_t m;
+        if (!qdx_model_parse(s, &m)) {
+            cJSON_Delete(root);
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                "qdx_model: use low, high, m80, m60, m40, m30, m20, m17, m15, m12 or m10");
+            return ESP_FAIL;
+        }
+    }
 
     /* PORT.A mode. This is the sequencer, not a plain store: it hands the pins
      * between the relay and the Unit GPS UART, and it can REFUSE (a pulse in
@@ -8976,6 +9299,11 @@ static esp_err_t settings_post_handler(httpd_req_t *req)
              * has taken effect by the time the reply is sent. */
             if (line_in_running()) line_in_set_gain_db(db);
         }
+    }
+    /* QDX band set (cat/qdx_model.h) - the QDX TX limit. Validated above. */
+    if ((s = cJSON_GetStringValue(cJSON_GetObjectItem(root, "qdx_model")))) {
+        uint8_t m;
+        if (qdx_model_parse(s, &m)) settings_set_qdx_model(m);
     }
 
     // #221 API AUDIT: the settings below had NO route at all - not here, not via
@@ -9523,7 +9851,7 @@ static esp_err_t settings_post_handler(httpd_req_t *req)
         settings_set_charge_limit_pct((uint8_t)it->valuedouble);   // clamps 50..100
 
     /* RX audio. ⛔ EACH ONE WRITES THE SETTING **AND** APPLIES IT LIVE, which
-     * is what ui/resource_mgmt_modal.c's sliders do and for the reason stated
+     * is what ui/audio_modal.c's sliders do and for the reason stated
      * there: the DSP holds its own copy and would otherwise not hear the
      * change until the next boot. Persisting alone would be a control that
      * looks saved and does nothing - the same failure the SWR limit below had,
@@ -9543,7 +9871,7 @@ static esp_err_t settings_post_handler(httpd_req_t *req)
             if (cJSON_IsNumber(v = cJSON_GetObjectItem(ra, "gain_d10"))) {
                 int g = RA_CLAMP((int)v->valuedouble, 5, 150);
                 settings_set_rxaud_gain_d10((uint8_t)g);
-                rx_audio_set_agc_gain_max((float)g * 10.0f);
+                rx_audio_apply_agc_ceiling();
             }
             if (cJSON_IsNumber(v = cJSON_GetObjectItem(ra, "am_bw_hz"))) {
                 /* RF width in, half-bandwidth stored - same convention as the
@@ -9581,6 +9909,11 @@ static esp_err_t settings_post_handler(httpd_req_t *req)
                 bool off = cJSON_IsTrue(v);
                 settings_set_rxaud_agc_off(off);
                 rx_audio_set_agc_off(off);
+            }
+            if (cJSON_IsBool(v = cJSON_GetObjectItem(ra, "agc_hang"))) {
+                bool hang = cJSON_IsTrue(v);
+                settings_set_rxaud_agc_hang(hang);
+                rx_audio_set_agc_hang(hang);
             }
             /* ⛔ AN ESCAPE HATCH, NOT A PREFERENCE - two operators lost all
              * audio to the headphone auto-mute after v1.16.4. It is on the
@@ -10231,6 +10564,19 @@ static esp_err_t wspr_handler(httpd_req_t *req)
           cJSON_AddNumberToObject(root, "advised_dbm", wspr_tx_advised_dbm());
       } }
     cJSON_AddNumberToObject(root, "pa_voltage_x10", cat_get_pa_voltage_x10());
+    /* The wattage this voltage gives on THIS band, from the same calibration the
+     * Tab5 line uses ("PA 2.3 V = 200 mW"). Absent when the voltage or the band
+     * is not in the sweep: the browser then prints the voltage alone, never a
+     * guessed wattage. pa_dbm lets it use the Tab5 colours. */
+    { int pv = cat_get_pa_voltage_x10();
+      if (pv >= 0) {
+          const char *pb = adif_log_band_for_freq(cat_get_frequency());
+          uint16_t pw100;
+          if (pb && pb[0] && power_cal_watts_for_voltage(pb, (uint16_t)pv, &pw100)) {
+              cJSON_AddNumberToObject(root, "pa_w_x100", pw100);
+              cJSON_AddNumberToObject(root, "pa_dbm", power_cal_dbm_for_watts(pw100));
+          }
+      } }
     /* The web WSPR poll used to fetch the WHOLE /api/settings every 5 s just to
      * read this one flag - and every settings GET queued an RG; to the radio
      * (log audit 2026-09-13). Carried here instead. */
@@ -10912,7 +11258,8 @@ static const httpd_uri_t uri_signal = {
 };
 
 // ---------------------------------------------------------------------------
-// GET/POST /api/drawer_map - the Tab5's Basic/Advanced menu membership.
+// GET/POST /api/drawer_map - the Tab5's Basic/Advanced menu membership and its
+// favourites (the starred cards).
 //
 // Reached only from the web UI's "Tab5 config" button, next to Save in the
 // Settings window (operator, 2026-08-28): "This way it is not prominent - but
@@ -10930,14 +11277,15 @@ static esp_err_t drawer_map_get_handler(httpd_req_t *req)
     int n = ui_drawer_map_count();
     for (int i = 0; i < n; i++) {
         int id = 0; const char *grp = NULL; const char *lbl = NULL;
-        bool b = false, a = false;
-        if (!ui_drawer_map_entry(i, &id, &grp, &lbl, &b, &a)) continue;
+        bool b = false, a = false, f = false;
+        if (!ui_drawer_map_entry(i, &id, &grp, &lbl, &b, &a, &f)) continue;
         cJSON *o = cJSON_CreateObject();
         cJSON_AddNumberToObject(o, "id",    id);
         cJSON_AddStringToObject(o, "group", grp ? grp : "");
         cJSON_AddStringToObject(o, "label", lbl ? lbl : "");
         cJSON_AddBoolToObject  (o, "basic", b);
         cJSON_AddBoolToObject  (o, "adv",   a);
+        cJSON_AddBoolToObject  (o, "fav",   f);
         cJSON_AddItemToArray(items, o);
     }
     char *txt = cJSON_PrintUnformatted(root);
@@ -10948,9 +11296,16 @@ static esp_err_t drawer_map_get_handler(httpd_req_t *req)
     return r;
 }
 
+static esp_err_t drawer_map_busy(httpd_req_t *req)
+{
+    httpd_resp_set_status(req, "503 Service Unavailable");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"the Tab5 screen is busy - try again\"}");
+}
+
 static esp_err_t drawer_map_post_handler(httpd_req_t *req)
 {
-    // Body is a list of {id, basic, adv}. Sized from content_len with a receive
+    // Body is a list of {id, basic, adv, fav}. Sized from content_len with a receive
     // LOOP, never a fixed buffer and a single recv: CLAUDE.md records exactly
     // that shape silently truncating a settings POST once one checkbox too many
     // was added, and every save then failing with an unexplained 400.
@@ -10980,7 +11335,7 @@ static esp_err_t drawer_map_post_handler(httpd_req_t *req)
     cJSON *jdef = root ? cJSON_GetObjectItem(root, "defaults") : NULL;
     if (jdef && cJSON_IsTrue(jdef)) {
         cJSON_Delete(root);
-        ui_drawer_map_defaults();
+        if (!ui_drawer_map_defaults()) return drawer_map_busy(req);
         httpd_resp_set_type(req, "application/json");
         return httpd_resp_sendstr(req, "{\"ok\":true,\"note\":\"defaults restored\"}");
     }
@@ -10998,8 +11353,8 @@ static esp_err_t drawer_map_post_handler(httpd_req_t *req)
     // hand - posting a single item hid the entire drawer but one section, which
     // is exactly what happened the first time it was tested. This endpoint is
     // aimed at people who will curl it, so it has to survive being curled.
-    uint64_t basic = 0, adv = 0;
-    ui_drawer_map_masks(&basic, &adv);
+    uint64_t basic = 0, adv = 0, fav = 0;
+    ui_drawer_map_masks(&basic, &adv, &fav);
     cJSON *it = NULL;
     cJSON_ArrayForEach(it, items) {
         cJSON *jid = cJSON_GetObjectItem(it, "id");
@@ -11008,13 +11363,15 @@ static esp_err_t drawer_map_post_handler(httpd_req_t *req)
         if (id < 0 || id > 63) continue;            // bit index must be in range
         cJSON *jb = cJSON_GetObjectItem(it, "basic");
         cJSON *ja = cJSON_GetObjectItem(it, "adv");
+        cJSON *jf = cJSON_GetObjectItem(it, "fav");
         // Set OR clear per mentioned id; absent keys leave that bit as it was.
         if (jb) { if (cJSON_IsTrue(jb)) basic |= 1ULL << id; else basic &= ~(1ULL << id); }
         if (ja) { if (cJSON_IsTrue(ja)) adv   |= 1ULL << id; else adv   &= ~(1ULL << id); }
+        if (jf) { if (cJSON_IsTrue(jf)) fav   |= 1ULL << id; else fav   &= ~(1ULL << id); }
     }
     cJSON_Delete(root);
 
-    ui_drawer_map_set(basic, adv);
+    if (!ui_drawer_map_set(basic, adv, fav)) return drawer_map_busy(req);
     httpd_resp_set_type(req, "application/json");
     return httpd_resp_sendstr(req, "{\"ok\":true}");
 }
@@ -11028,6 +11385,14 @@ static const httpd_uri_t uri_drawer_map_post = {
 
 static const httpd_uri_t uri_wf_get = {
     .uri = "/api/wf", .method = HTTP_GET, .handler = wf_get_handler,
+};
+
+static const httpd_uri_t uri_wspr_wf_get = {
+    .uri = "/api/wspr_wf", .method = HTTP_GET, .handler = wspr_wf_get_handler,
+};
+
+static const httpd_uri_t uri_wspr_marks_get = {
+    .uri = "/api/wspr_marks", .method = HTTP_GET, .handler = wspr_marks_get_handler,
 };
 
 static const httpd_uri_t uri_tone_get = {
@@ -11313,14 +11678,16 @@ static esp_err_t term_post_handler(httpd_req_t *req)
     char term_err[128] = {0};
 
     if (!strcmp(action, "open")) {
-        ok = qmx_term_open();
+        const bool qdx = cat_is_qdx();
+        ok = !qdx && qmx_term_open();
         /* The CAT link-up sets "USB serial ports" to 2 by itself; the radio
          * offers the port only after a power cycle (measured 2026-12-06). */
-        if (!ok) err = cat_qmx_usb_serial_ports() == 2
+        if (!ok) err = qdx ? "Radio menus are not available on a QDX."
+            : cat_qmx_usb_serial_ports() == 2
             ? "The radio is set to 2 USB serial ports, but it offers the second "
               "port only after a restart. Power-cycle the QMX once."
             : "The radio did not offer a second serial port. Set "
-              "System config > GPS & Ser. ports > USB serial ports to 2, "
+              "Configuration > System config > GPS & Ser. ports > USB serial ports to 2, "
               "then power-cycle the QMX.";
     } else if (!strcmp(action, "close")) {
         qmx_term_close();
@@ -11648,7 +12015,13 @@ esp_err_t webserver_start(void)
      * rx_audio frame httpd ran 35 ms, rx_audio itself 19 ms - one of the
      * ~60 s stalls that each made a codec underrun. At 2 a request uses
      * core-1 idle time (25-45 %); keying runs in its own tasks (rtty_tx 7). */
-    config.task_priority   = 2;
+    config.task_priority   = WEB_HTTPD_PRIO;
+    /* Core 1, always. Without affinity this port pins the task to the core of
+     * its first float instruction, so the core was a lottery at each boot.
+     * Measured on bench1 (97c82606, 2026-12-28): on core 0, below taskLVGL
+     * (prio 4, 70 % of the core), the median reply was 0.27-0.40 s and one
+     * request in 30-80 took 5-12 s. */
+    config.core_id         = 1;
     // LWIP_MAX_SOCKETS is 16; httpd reserves 3, so up to 13 sessions are safe.
     // Give the browser headroom (WS + /api polls + reconnect bursts) so a stale
     // session can be LRU-purged instead of bouncing new connects off ENFILE.
@@ -11769,6 +12142,8 @@ esp_err_t webserver_start(void)
     reg(&uri_drawer_map_get);
     reg(&uri_drawer_map_post);
     reg(&uri_wf_get);
+    reg(&uri_wspr_wf_get);
+    reg(&uri_wspr_marks_get);
     reg(&uri_tone_get);
     reg(&uri_tone_post);
     reg(&uri_memory_get);
@@ -11818,6 +12193,20 @@ esp_err_t webserver_start(void)
     ESP_LOGI(TAG, "HTTP server started");
     MEM_LEDGER("httpd + ws start");   // DMA-pool bracket, 2026-10-04
     return ESP_OK;
+}
+
+/* 2026-12-28: during a PSK/Olivia over the web server answered nothing, so a
+ * web Stop did not arrive until the over had ended (53 s, four 8 s timeouts).
+ * httpd runs on core 1 (config.core_id above). There rx_audio
+ * (prio 3) takes 48 % on the Olivia page and the over task (prio 7) the rest,
+ * and httpd is at 2. The reason for 2 is receive audio (see task_priority
+ * above), which nobody hears during an over.
+ * 4, not higher: cat_rx is at 4 and carries the power reading of the over.
+ * Not for FT8/WSPR/CW/RTTY: they key over CAT and need little CPU. */
+void webserver_tx_priority(bool on_air)
+{
+    TaskHandle_t t = xTaskGetHandle("httpd");
+    if (t) vTaskPrioritySet(t, on_air ? WEB_HTTPD_PRIO_TX : WEB_HTTPD_PRIO);
 }
 
 void webserver_stop(void)

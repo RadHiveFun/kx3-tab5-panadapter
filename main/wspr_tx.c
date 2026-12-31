@@ -28,6 +28,7 @@
 
 #include "cat/cat.h"
 #include "ft8_tx.h"   // ft8_tx_trip_swr / ft8_tx_swr_tripped - the STATION SWR latch
+#include "audio/qdx_usb_tx.h"   // QDX WSPR TX: the four tones go over USB audio
 #include "storage/settings.h"
 #include "util/psram_task.h"
 #include "adif/adif_log.h"   /* adif_log_band_for_freq() - for the burst-start log's watts figure */
@@ -397,6 +398,62 @@ int wspr_tx_pick_tone_hz(void)
     return WSPR_TX_DEFAULT_FREQ_HZ - WSPR_TX_RANDOM_SPAN_HZ + (int)r;
 }
 
+/* ── QDX WSPR burst (Mark Hammond N8MH, 2026-11-19) ────────────────────
+ * A QDX takes no TA; tones. It transmits the audio it is given, so the 162
+ * symbols go out as 4-FSK USB audio through the same path as QDX FT8
+ * (ft8_tx.c qdx_ft8_burst): native mode on the true dial, the QDX model bands
+ * and the band guard at the keying site, TX;, the tones timed by the sample
+ * count (8192 samples at 12 kHz = 32768 at 48 kHz per symbol), RX;, then IQ
+ * receive again. Called with the poll hold taken and the T48 guard passed;
+ * gives the hold back itself. A QDX has no power or SWR readback. */
+static void qdx_wspr_burst(const wspr_tx_request_t *req, uint32_t dial_hz)
+{
+    const int64_t t0 = esp_timer_get_time();
+#if !WSPR_TX_SEND_LIVE
+    ESP_LOGI(TAG, "[DRY RUN] QDX WSPR burst on %lu Hz + %d Hz - radio not keyed",
+             (unsigned long)dial_hz, req->audio_freq_hz);
+    cat_poll_release(CAT_HOLD_TX_BURST);
+    return;
+#endif
+    bool keyed = false;
+    int  sent  = 0;
+    if (cat_qdx_tx_enter(dial_hz) != ESP_OK) {
+        ESP_LOGE(TAG, "QDX WSPR: the radio did not confirm native mode on %lu Hz - NOT keying",
+                 (unsigned long)dial_hz);
+        ui_toast_alert_ms("WSPR not transmitted: the QDX did not confirm the TX dial", 10000);
+    } else {
+        char gerr[160] = "";
+        const uint32_t rf_lo = dial_hz + (uint32_t)req->audio_freq_hz;
+        if (cat_qdx_key_down(dial_hz, rf_lo, rf_lo + 6u, "WSPR", gerr, sizeof gerr) != ESP_OK) {
+            ESP_LOGE(TAG, "QDX WSPR not keyed: %s", gerr[0] ? gerr : "TX; failed");
+            if (gerr[0]) ui_toast_alert_ms(gerr, 12000);
+        } else {
+            keyed = true;
+            struct timeval tvk;
+            gettimeofday(&tvk, NULL);
+            ESP_LOGI(TAG, "QDX WSPR key down at +%ld ms into the minute (switch-over %lld ms)",
+                     (long)((tvk.tv_sec % 60) * 1000 + tvk.tv_usec / 1000),
+                     (long long)((esp_timer_get_time() - t0) / 1000));
+            const uint32_t sps = 8192u * QDX_USB_TX_RATE_HZ / 12000u;   /* 32768 */
+            esp_err_t perr = ESP_OK;
+            sent = qdx_usb_tx_play_fsk(req->tones, WSPR_NSYM, (float)req->audio_freq_hz,
+                                       WSPR_TONE_SPACING_HZ, sps, &s_abort_requested, &perr);
+            if (perr != ESP_OK)
+                ESP_LOGW(TAG, "QDX WSPR audio: first error %s", esp_err_to_name(perr));
+        }
+        /* Always: also covers a TX; that landed but reported an error. */
+        if (cat_qdx_key_up() != ESP_OK)
+            ESP_LOGE(TAG, "QDX WSPR: RX; NOT confirmed sent - check the QDX is receiving");
+    }
+    cat_qdx_tx_exit(dial_hz);
+    cat_poll_release(CAT_HOLD_TX_BURST);
+    ESP_LOGI(TAG, "QDX WSPR burst %s (%d/%d symbols, %.1f s)",
+             !keyed ? "NOT SENT" : (sent < WSPR_NSYM ? "ABORTED" : "complete"),
+             sent, WSPR_NSYM, (double)(esp_timer_get_time() - t0) / 1e6);
+    if (keyed && sent < WSPR_NSYM && !s_abort_requested)
+        ui_toast_ms("WSPR burst cut short - the USB audio to the QDX stopped", 8000);
+}
+
 static void run_burst(const wspr_tx_request_t *req)
 {
 #if KX3_PORT_WSPR_TX_ENABLED
@@ -628,7 +685,8 @@ static void run_burst(const wspr_tx_request_t *req)
              pa_x10 > 0 ? pa_x10 / 10 : 0, pa_x10 > 0 ? pa_x10 % 10 : 0, wbuf,
              s_burst_sim      ? "  [SIMULATION - radio not keyed]"
              : WSPR_TX_SEND_LIVE ? "" : "  [DRY RUN - logging only, radio not keyed]");
-    if (pa_x10 <= 0) ESP_LOGW(TAG, "  ...PA voltage UNKNOWN - this burst cannot be attributed");
+    if (pa_x10 <= 0 && !cat_is_qdx())   /* a QDX has no PA-voltage register */
+        ESP_LOGW(TAG, "  ...PA voltage UNKNOWN - this burst cannot be attributed");
 
     // Exclusive use of the CDC-ACM link for the whole burst - see
     // ft8_tx.c's identical reasoning. Cooperative flag only, never
@@ -648,6 +706,12 @@ static void run_burst(const wspr_tx_request_t *req)
             s_state = WSPR_TX_IDLE;
             return;
         }
+    }
+
+    /* A QDX: the four tones go over USB audio, not as TA; commands. */
+    if (!s_burst_sim && cat_is_qdx()) {
+        qdx_wspr_burst(req, rf_hz - (uint32_t)req->audio_freq_hz);
+        return;
     }
 
     int64_t t0 = esp_timer_get_time();
@@ -972,6 +1036,25 @@ bool wspr_tx_arm(const wspr_tx_request_t *req, char *out_err, size_t out_err_len
         return false;
     }
 #endif
+    /* QDX: the tones go over USB audio, so it needs its playback interface
+     * claimed. Its model bands are refused here, at arm, with the reason -
+     * and again at key-down (cat_qdx_key_down). */
+    const bool qdx = cat_is_qdx() && !settings_get_sim_mode_en();
+    if (qdx) {
+        if (!qdx_usb_tx_ready()) {
+            if (out_err) snprintf(out_err, out_err_len,
+                                  "QDX TX unavailable: its USB audio output did not open");
+            return false;
+        }
+        const uint32_t lo = cat_get_frequency() + (uint32_t)req->audio_freq_hz;
+        if (!cat_qdx_tx_band_ok(lo, lo + 6u)) {
+            if (out_err) snprintf(out_err, out_err_len, "WSPR: %lu kHz is outside the %s bands",
+                                  (unsigned long)(cat_get_frequency() / 1000),
+                                  cat_qdx_model_label());
+            return false;
+        }
+    }
+
     /* ⛔ THE SWR LATCH REFUSES AT ARM TIME, NOT ONLY AT KEY-DOWN.
      *
      * The key-down check in run_burst() stays - it is the one that cannot be
@@ -1008,7 +1091,15 @@ bool wspr_tx_arm(const wspr_tx_request_t *req, char *out_err, size_t out_err_len
      * This WARNS, it does not refuse: the declared power is the operator's
      * call, and a refusal here would break anyone legitimately running a
      * higher-power rig. It just has to be impossible to miss. */
-    if (!KX3_PORT_WSPR_TX_ENABLED && req->power_dbm > 30) {
+    if (qdx) {
+        /* A QDX has no power control or readback: its output is set by its
+         * supply (Mark's QDX at 12.0 V: 2.9-3.7 W, i.e. 35-36 dBm). The
+         * declared figure goes out inside the message, so say what it is. */
+        ESP_LOGW(TAG, "QDX WSPR: declaring %d dBm. A QDX cannot measure its output - "
+                      "about 3 W (35 dBm) at 12 V; WSPR's nearest steps are 33 (2 W) "
+                      "and 37 (5 W). Set Declared power to match your QDX.",
+                 req->power_dbm);
+    } else if (!KX3_PORT_WSPR_TX_ENABLED && req->power_dbm > 30) {
         ESP_LOGW(TAG, "WSPR at %d dBm is above 1 W. A burst is 110.6 s of "
                       "continuous key-down - about nine times an FT8 slot with "
                       "no gap to cool - and a lower PA voltage does not shorten "
@@ -1030,11 +1121,14 @@ bool wspr_tx_arm(const wspr_tx_request_t *req, char *out_err, size_t out_err_len
     // A LIVE build keeps the check unconditionally. There the pre-flight is the
     // real thing - it is what stops a burst going out in the wrong mode.
     bool preflight_required = true;
-    if (sim_active()) {
+    if (qdx) {
+        /* A QDX cannot be set to a mode; its USB audio is its digital mode. */
+        preflight_required = false;
+    } else if (sim_active()) {
         ESP_LOGI(TAG, "arm: SIMULATION - skipping the Digi pre-flight, nothing will be sent");
         preflight_required = false;
     }
-    /* ⛔ No radio, no arm (Mark N8MH, 2026-12-05). With the radio gone the arm
+    /* ⛔ No radio, no arm (Mark N8MH, 2026-12-05). With the QDX gone the arm
      * read the mode CACHED from the lost link ("USB"), sent a mode switch to
      * nothing and refused with "won't switch to Digi" - the wrong reason. */
     if (preflight_required && WSPR_TX_SEND_LIVE && !cat_is_ready()) {

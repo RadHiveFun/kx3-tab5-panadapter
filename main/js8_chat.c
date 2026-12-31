@@ -1,12 +1,21 @@
 #include "js8_chat.h"
 
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 
 #if defined(ESP_PLATFORM)
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include <sys/lock.h>
 static const char *TAG = "js8_chat";
+/* newlib's lock: created on first use, so no init order to get wrong. */
+static _lock_t s_lock;
+#define LOCK()   _lock_acquire(&s_lock)
+#define UNLOCK() _lock_release(&s_lock)
+#else
+#define LOCK()   ((void)0)
+#define UNLOCK() ((void)0)
 #endif
 
 /* The ring, newest at s_head - 1. Kept as a plain array rather than a list:
@@ -23,7 +32,7 @@ static js8_chat_store_t *s_store;
  * forever. One complaint, then the page is simply empty. */
 static bool s_tried;
 
-bool js8_chat_init(void)
+static bool chat_init(void)
 {
     if (s_store) return true;
     if (s_tried)  return false;
@@ -43,10 +52,19 @@ bool js8_chat_init(void)
     return true;
 }
 
+bool js8_chat_init(void)
+{
+    LOCK();
+    bool ok = chat_init();
+    UNLOCK();
+    return ok;
+}
+
 void js8_chat_clear(void)
 {
-    if (!s_store) return;
-    memset(s_store, 0, sizeof(*s_store));
+    LOCK();
+    if (s_store) memset(s_store, 0, sizeof(*s_store));
+    UNLOCK();
 }
 
 /* Index into msg[] of the i-th newest, or -1. */
@@ -74,10 +92,11 @@ static bool same_run(const js8_chat_msg_t *a, const js8_chat_msg_t *b)
      * different station's text, and the page would show one row that had
      * never been sent by anybody. */
     if (a->proto != b->proto) return false;
+    if (a->mine != b->mine) return false;
     return a->first_utc == b->first_utc && d <= TOL_HZ;
 }
 
-void js8_chat_add(const js8_chat_msg_t *m)
+static void chat_add(const js8_chat_msg_t *m)
 {
     if (!s_store || !m) return;
 
@@ -109,16 +128,24 @@ void js8_chat_add(const js8_chat_msg_t *m)
     if (s_store->n < JS8_CHAT_MAX_MSGS) s_store->n++;
 }
 
+void js8_chat_add(const js8_chat_msg_t *m)
+{
+    LOCK();
+    chat_add(m);
+    UNLOCK();
+}
+
 void js8_chat_tick(int64_t now_utc, int quiet_s)
 {
-    if (!s_store) return;
-    for (int i = 0; i < s_store->n; i++) {
+    LOCK();
+    for (int i = 0; s_store && i < s_store->n; i++) {
         int k = idx_newest(i);
         if (k < 0) break;
         if (!s_store->msg[k].active) continue;
         if (now_utc - s_store->msg[k].last_utc >= quiet_s)
             s_store->msg[k].active = false;
     }
+    UNLOCK();
 }
 
 int js8_chat_count(void)
@@ -128,10 +155,25 @@ int js8_chat_count(void)
 
 bool js8_chat_at(int i, js8_chat_msg_t *out)
 {
+    LOCK();
     int k = idx_newest(i);
-    if (k < 0 || !out) return false;
-    *out = s_store->msg[k];
-    return true;
+    bool ok = (k >= 0 && out);
+    if (ok) *out = s_store->msg[k];
+    UNLOCK();
+    return ok;
+}
+
+/* `call` as a whole word in `text`: OZ1LAV is not in OZ1LAVX or OZ1LAV/P. */
+static bool text_names(const char *text, const char *call)
+{
+    const size_t n = strlen(call);
+    for (const char *p = text; (p = strstr(p, call)) != NULL; p++) {
+        const char a = (p == text) ? ' ' : p[-1], b = p[n];
+        const bool la = isalnum((unsigned char)a) || a == '/';
+        const bool lb = isalnum((unsigned char)b) || b == '/';
+        if (!la && !lb) return true;
+    }
+    return false;
 }
 
 int js8_chat_copy(const char *sel, js8_chat_msg_t *out, int max)
@@ -143,7 +185,9 @@ int js8_chat_copy(const char *sel, js8_chat_msg_t *out, int max)
     for (int i = 0; i < n; i++) {
         js8_chat_msg_t m;
         if (!js8_chat_at(i, &m)) continue;
-        if (sel && sel[0] && strcmp(m.sender, sel) != 0) continue;
+        if (sel && sel[0] &&
+            !(m.mine ? text_names(m.text, sel) : strcmp(m.sender, sel) == 0))
+            continue;
         out[have++] = m;
     }
     return have;

@@ -103,6 +103,13 @@ int wspr_spots_count(void)
     return n;
 }
 
+/* `<...>` is every station whose hash we cannot name, not one station. */
+static bool same_station(const wspr_spot_t *a, const wspr_spot_t *b)
+{
+    if (strcmp(a->call, b->call)) return false;
+    return a->call[0] != '<' || !strcmp(a->grid, b->grid);
+}
+
 int wspr_spots_unique_calls(void)
 {
     if (!s_ring) return 0;
@@ -117,7 +124,7 @@ int wspr_spots_unique_calls(void)
         bool seen = false;
         for (int b = 0; b < a && !seen; b++) {
             int ib = (s_head - 1 - b + WSPR_SPOT_RING * 2) % WSPR_SPOT_RING;
-            if (strcmp(s_ring[ia].call, s_ring[ib].call) == 0) seen = true;
+            if (same_station(&s_ring[ia], &s_ring[ib])) seen = true;
         }
         if (!seen) unique++;
     }
@@ -149,10 +156,10 @@ int wspr_spots_repeat_calls(void)
          * again later - so each repeated station is counted exactly once. */
         int seen_before = 0, seen_after = 0;
         for (int j = 0; j < i; j++)
-            if (!strcmp(s_ring[j].call, s_ring[i].call)) { seen_before = 1; break; }
+            if (same_station(&s_ring[j], &s_ring[i])) { seen_before = 1; break; }
         if (seen_before) continue;
         for (int j = i + 1; j < s_count; j++)
-            if (!strcmp(s_ring[j].call, s_ring[i].call)) { seen_after = 1; break; }
+            if (same_station(&s_ring[j], &s_ring[i])) { seen_after = 1; break; }
         if (seen_after) n++;
     }
     xSemaphoreGive(s_mtx);

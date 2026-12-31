@@ -7,6 +7,11 @@
 #include "net/ota_update.h"
 #include "net/update_check.h"
 #include "kx3_port.h"
+#if KX3_PORT_RECEIVE_ONLY
+#include "net/kx3_ota.h"
+#include "virtual_touch.h"
+#include "wifi/wifi.h"
+#endif
 #include "util/status.h"
 #include "storage/settings.h"   /* settings_set_wspr_en() - the hidden unlock */
 #include "wspr_rx.h"            /* wspr_feature_enabled(), wspr_rx_stop() */
@@ -45,6 +50,11 @@ typedef enum {
 } ota_action_t;
 
 static ota_action_t s_action = ACT_NONE;
+#if KX3_PORT_RECEIVE_ONLY
+static ota_action_t pressed_action;
+static char shown_version[32], pressed_version[32], refusal[96];
+static uint32_t refused_at;
+#endif
 
 static void close_modal(void);   /* used by the hidden unlock below */
 
@@ -113,6 +123,11 @@ static void unlock_tap_cb(lv_event_t *e)
 static void close_modal(void)
 {
     s_open = false;
+#if KX3_PORT_RECEIVE_ONLY
+    virtual_touch_set_local_only(false);
+    pressed_action = ACT_NONE;
+    refusal[0] = 0;
+#endif
     if (s_timer) { lv_timer_del(s_timer); s_timer = NULL; }
     if (s_modal) lv_obj_add_flag(s_modal, LV_OBJ_FLAG_HIDDEN);
     ui_kbd_set_buttons(NULL, NULL);
@@ -131,6 +146,31 @@ static void later_btn_cb(lv_event_t *e)
     close_modal();
 }
 
+#if KX3_PORT_RECEIVE_ONLY
+static void refresh(void);
+
+// The dialog refreshes while the finger is down. A press on Check must
+// never become Download or Install if the worker finishes during a tap.
+static void ok_btn_cb(lv_event_t *e)
+{
+    lv_indev_t *input = lv_indev_active();
+    if (!s_open || !input || lv_indev_get_type(input) != LV_INDEV_TYPE_POINTER) return;
+    if (lv_event_get_code(e) == LV_EVENT_PRESSED) {
+        pressed_action = s_action;
+        snprintf(pressed_version, sizeof(pressed_version), "%s", shown_version);
+        return;
+    }
+    ota_action_t action = pressed_action;
+    pressed_action = ACT_NONE;
+    if (action != s_action || strcmp(pressed_version, shown_version)) return;
+    refusal[0] = 0;
+    if (action == ACT_CHECK) update_check_now();
+    else if (action == ACT_DOWNLOAD) kx3_ota_download(pressed_version, refusal, sizeof(refusal));
+    else if (action == ACT_RESTART) kx3_ota_install(refusal, sizeof(refusal));
+    if (refusal[0]) refused_at = lv_tick_get();
+    refresh();
+}
+#else
 static void do_restart(void)
 {
     ESP_LOGW(TAG, "operator confirmed restart into the new firmware");
@@ -184,6 +224,8 @@ static void ok_btn_cb(lv_event_t *e)
     }
 }
 
+#endif
+
 // Re-read the world and re-render. Runs on the modal's own timer AND on open,
 // so there is exactly one place that decides what this window says.
 static void refresh(void)
@@ -204,11 +246,43 @@ static void refresh(void)
     const char *ok_text = NULL;
 
 #if KX3_PORT_RECEIVE_ONLY
-    (void)running;
-    snprintf(title, sizeof(title), "KX3 firmware updates");
-    snprintf(body, sizeof(body),
-             "No compatible OTA release channel is configured.\nInstall KX3 firmware by USB.");
+    snprintf(shown_version, sizeof(shown_version), "%s", latest);
+    const char *error = kx3_ota_check_error();
     s_action = ACT_NONE;
+    if (st == OTA_DONE) {
+        snprintf(title, sizeof(title), "%s verified", latest);
+        snprintf(body, sizeof(body), "Install and restart this Tab5?\nPower off to discard the download.");
+        ok_text = "Install & restart";
+        ok_col = 0x2E7D46;
+        s_action = ACT_RESTART;
+    } else if (st == OTA_RUNNING) {
+        if (kx3_ota_installing()) snprintf(title, sizeof(title), "Installing %s", latest);
+        else snprintf(title, sizeof(title), "Downloading  %d%%", pct);
+        snprintf(body, sizeof(body), "Keep the Tab5 powered on.\nTransmit controls are paused.");
+    } else if (update_check_in_progress()) {
+        snprintf(title, sizeof(title), "Checking GitHub");
+        snprintf(body, sizeof(body), "Looking for KX3 firmware newer than\n%s.", running);
+    } else if (st == OTA_FAILED) {
+        snprintf(title, sizeof(title), "Update stopped");
+        snprintf(body, sizeof(body), "%s", msg);
+        ok_text = "Check again";
+        s_action = ACT_CHECK;
+    } else if (update_check_available() && latest[0] && wifi_is_connected()) {
+        snprintf(title, sizeof(title), "KX3 update %s", latest);
+        snprintf(body, sizeof(body), "Running %s. TX pauses for download.\nYou choose when to install.", running);
+        ok_text = "Download now";
+        s_action = ACT_DOWNLOAD;
+    } else {
+        bool online = wifi_is_connected();
+        snprintf(title, sizeof(title), "%s", !online ? "Wi-Fi offline" :
+                 error ? "Check failed" : latest[0] ? "Up to date" : "KX3 firmware");
+        snprintf(body, sizeof(body), "Running %s.\n%s", running, !online ?
+                 "Connect to Wi-Fi to check GitHub." : error ? error : "Check GitHub for stable KX3 updates.");
+        ok_text = "Check now";
+        s_action = ACT_CHECK;
+    }
+    if (refusal[0] && lv_tick_get() - refused_at < 4500)
+        snprintf(body, sizeof(body), "%s", refusal);
 #else
     if (st == OTA_DONE) {
         snprintf(title, sizeof(title), "%s is ready", latest[0] ? latest : "A new version");
@@ -348,6 +422,9 @@ static void modal_build(void)
     lv_obj_set_size(s_ok_btn, 360, 84);
     lv_obj_align(s_ok_btn, LV_ALIGN_BOTTOM_MID, 0, -92);
     lv_obj_set_style_radius(s_ok_btn, 8, 0);
+#if KX3_PORT_RECEIVE_ONLY
+    lv_obj_add_event_cb(s_ok_btn, ok_btn_cb, LV_EVENT_PRESSED, NULL);
+#endif
     lv_obj_add_event_cb(s_ok_btn, ok_btn_cb, LV_EVENT_CLICKED, NULL);
     s_ok_lbl = lv_label_create(s_ok_btn);
     lv_label_set_text(s_ok_lbl, "");
@@ -370,17 +447,28 @@ static void modal_build(void)
     lv_obj_center(s_no_lbl);
 
     // Enter/Esc from the snap-on keyboard, same as every other modal here.
+#if KX3_PORT_RECEIVE_ONLY
+    ui_kbd_set_buttons(NULL, s_no_btn);
+#else
     ui_kbd_set_buttons(s_ok_btn, s_no_btn);
+#endif
 }
 
 void ota_modal_show(void)
 {
     modal_build();
     if (s_open) return;
+#if KX3_PORT_RECEIVE_ONLY
+    virtual_touch_set_local_only(true);
+#endif
     s_open = true;
     lv_obj_clear_flag(s_modal, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(s_modal);
-    ui_kbd_set_buttons(s_ok_btn, s_no_btn);   // Enter = the action, Esc = Dismiss
+#if KX3_PORT_RECEIVE_ONLY
+    ui_kbd_set_buttons(NULL, s_no_btn);
+#else
+    ui_kbd_set_buttons(s_ok_btn, s_no_btn);
+#endif   // Enter = the action, Esc = Dismiss
     refresh();
     // 500 ms: fast enough that a percentage looks live, slow enough to be
     // free. Only exists while the window is open.

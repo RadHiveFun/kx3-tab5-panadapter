@@ -15,6 +15,15 @@ static vt_finger_t  s_f[2];
 static int          s_fingers;
 static int64_t      s_start_us, s_len_us;
 static volatile bool s_busy;
+static bool s_local_only;
+
+void virtual_touch_set_local_only(bool local)
+{
+    portENTER_CRITICAL(&s_mux);
+    s_local_only = local;
+    if (local && s_busy) s_len_us = 0; // lift any earlier virtual gesture
+    portEXIT_CRITICAL(&s_mux);
+}
 static esp_err_t  (*s_hw_read)(esp_lcd_touch_handle_t);
 
 bool virtual_touch_start(const vt_finger_t *f, int fingers, int ms)
@@ -23,7 +32,7 @@ bool virtual_touch_start(const vt_finger_t *f, int fingers, int ms)
     if (ms < 100) ms = 100;
     if (ms > 5000) ms = 5000;
     portENTER_CRITICAL(&s_mux);
-    bool ok = !s_busy;
+    bool ok = !s_busy && !s_local_only;
     if (ok) {
         for (int i = 0; i < fingers; i++) s_f[i] = f[i];
         s_fingers  = fingers;

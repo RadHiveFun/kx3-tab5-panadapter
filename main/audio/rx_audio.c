@@ -4,6 +4,7 @@
 #include "cat/cat.h"
 #include "rtty_rx.h"
 #include "feat/olivia_mode.h"
+#include "cw_rx.h"          // QDX CW decoder - a fourth consumer of the chain (Mark N8MH)
 #include "feat/rx_rec.h"   // F17: recorder is a consumer of this chain
 
 #include <string.h>
@@ -369,6 +370,15 @@ static inline float alpha_from_seconds(float tau_s, int decim_d)
 static volatile float s_agc_gain_max = DEF_AGC_GAIN_MAX;
 /* AGC bypass (Samuel W7STF, 2026-09-25). See rx_audio_set_agc_off(). */
 static volatile bool  s_agc_off      = false;
+/* Hang AGC on CW (Mark Hammond N8MH, 78ec44c4). The hold has to outlast the
+ * gaps INSIDE a word - a character gap is 3 dits, 360 ms at 10 WPM - and end
+ * within a word gap at normal speeds, so the band comes back up between
+ * overs. Saved: settings rxaud_agc_hang (NVS rxa_agchang). */
+static volatile bool  s_agc_hang     = false;
+#define AGC_HANG_S          0.40f
+#define AGC_HANG_RELEASE_S  0.06f
+#define AGC_HANG_REFRESH    0.5f    /* |audio| above this x envelope = still signal */
+static int s_hang_left = 0;        /* samples of hold left */
 
 // How many output samples hit s_out_clamp since the last read - an objective
 // answer to "how much is it actually clicking", instead of judging by ear.
@@ -835,6 +845,76 @@ static int64_t  s_in_win_us    = 0;      /* when that window started */
 #define RXA_BACKLOG_TRIM_MAX       0.003f
 #define RXA_BACKLOG_FLUSH_PAIRS    12800u   /* 267 ms = 4 USB chunks */
 static float s_noise   = 1.0f;     // slow noise-floor estimate (for squelch)
+
+/* ⛔ QDX AGC: THE GAIN CEILING FOLLOWS THE NOISE, BECAUSE A FIXED ONE NEVER
+ * LET THE AGC ACT. Ported from Mark Hammond N8MH's QDX port (d33982df,
+ * aa9ea0da); his measurements, his on-air tuning.
+ *
+ * MEASURED by Mark, 2026-11-21: raising the ceiling 1000 -> 4000 made the
+ * speaker 3.8x louder (median rms 779 -> 2938, 40 m CW, 1 kHz filter), i.e.
+ * the gain sat AT the ceiling. The QDX's I/Q is so weak (rms ~13 counts
+ * wideband, envelope ~1 in a CW filter) that target/envelope was always above
+ * it, so Fast, Slow and Off were the same fixed gain. Confirmed again on QDX
+ * test build 1 (Mark, 2026-11-23: "AGC fast/slow/off don't function").
+ *
+ * On a QDX: the ceiling is the gain that puts the band NOISE at
+ * QDX_AGC_NOISE_REL of the target (a floor tracker: fast down, slow up, so a
+ * CW signal does not lift it), still capped by the operator's AGC Ceiling;
+ * the target is QDX_AGC_TARGET_REL of the QMX's so the loudness stays about
+ * where the volume is set. Off = the gain pinned at that ceiling.
+ *
+ * ⚠ NOISE_REL 0.12 -> 0.30 (Mark, on air, same day): at 0.12 a signal was
+ * levelled only ~18 dB over the noise, which few QDX signals reach, so Off
+ * sounded like the AGC. At 0.30 the AGC takes hold ~10 dB over the noise and
+ * Off lets strong stations through audibly louder.
+ *
+ * A QMX never enters any of this: every use is gated on cat_is_qdx(). */
+#define QDX_AGC_TARGET_REL  0.15f    /* 4500 of the QMX's 30000 */
+#define QDX_AGC_NOISE_REL   0.30f
+#define QDX_FLOOR_DOWN_S    0.2f
+#define QDX_FLOOR_UP_S      8.0f
+static float s_qdx_floor = 1.0f;
+/* Last per-sample gain and cap, read only by the 10 s diag line below. QDX
+ * test build 2 (Mark, 2026-11-23): "I can't hear any difference between
+ * Fast/Slow/OFF" with no numbers to tell why - these make the next report a
+ * measurement. Plain floats: a torn read costs one wrong log value, nothing. */
+static float s_qdx_dbg_gain = 0.0f;
+static float s_qdx_dbg_cap  = 0.0f;
+
+/* ⛔ A STEADY CARRIER MUST NOT BECOME THE NOISE FLOOR, AND OFF MUST NOT MOVE.
+ *
+ * MEASURED on QDX test build 3 (Mark, "diag: QDX AGC" lines in /api/log): the
+ * gain was AT cap in every sample, Fast/Slow/Off alike, with envelope/floor
+ * 0.95-2.16 - while the AGC only regulates above 1/QDX_AGC_NOISE_REL = 3.3.
+ * Cause: the floor rises toward the envelope over QDX_FLOOR_UP_S (8 s), so a
+ * carrier that stays on simply BECOMES the floor, the cap drops to match it,
+ * and the AGC never takes hold. Off (= cap) followed the floor too, so Off
+ * was an AGC of its own with an 8 s time constant.
+ *
+ * Fix 1 - the floor may RISE only while the input looks like noise. The test
+ * is the spread of |z| of the complex baseband (before the pitch NCO, so the
+ * audio pitch does not matter) over QDX_STEADY_BLOCK_S blocks: band noise has
+ * a Rayleigh envelope, std/mean ~0.52 whatever the filter width; a carrier of
+ * amplitude A in noise sigma has std/mean ~sigma/A, so below QDX_STEADY_CV
+ * (0.25) = a carrier ~9 dB or more above the noise the floor holds. Falling
+ * is always allowed (fast down, as before). Keyed CW and speech swing far
+ * over 0.25 per block, so they behave exactly as before. Not in AM: the AM
+ * carrier is steady by nature and would freeze the floor for good.
+ *
+ * Fix 2 - Off is a FIXED gain: the noise cap latched when Off is selected
+ * (after QDX_OFF_SETTLE_S of floor tracking on this link, so a boot with Off
+ * saved does not latch the 1.0 start value), then held until the AGC is
+ * switched back on or the QDX link ends. The AGC Ceiling still bounds it. */
+#define QDX_STEADY_BLOCK_S  0.1f
+#define QDX_STEADY_CV       0.25f
+#define QDX_OFF_SETTLE_S    2.0f
+static float    s_qdx_st_sum   = 0.0f;
+static float    s_qdx_st_sq    = 0.0f;
+static int      s_qdx_st_n     = 0;
+static bool     s_qdx_rise_ok  = true;
+static uint32_t s_qdx_settle_n = 0;
+static float    s_qdx_off_gain = 0.0f;     /* 0 = not latched */
+static float    s_qdx_dbg_cv   = 0.0f;     /* last block's std/mean, diag only */
 // Linear-interpolation upsample state, one per ear - the value each
 // channel's ramp ended on, carried forward so the next frame's ramp starts
 // from where the last one left off instead of jumping. In plain mono these
@@ -1328,7 +1408,19 @@ static void retune(int center_hz, int half_bw_hz, int if_offset_hz, rxaud_mode_t
     /* QMX uses its 12 kHz IF plus CW trim; KX3 already supplies absolute
      * zero-IF centers above, including its own CW calibration. */
     const int if_cal = (mode == RXAUD_MODE_CW) ? (int)ui_get_if_cal_hz() : 0;
-    const int nco1_iq = s_nco1_iq_hz ? s_nco1_iq_hz : 12000 + center_hz + if_cal;
+    /* ⛔ QDX CW: THE QDX DOES NOT OFFSET ITS LO BY THE PITCH - THE QMX DOES.
+     * The QMX in CW tunes its own LO so a signal ON the dial lands at
+     * IF + pitch; that is what the mix above assumes. A QDX has no CW mode
+     * (CW is the Tab5's demodulator), and cat.c tunes it exactly IF below the
+     * dial, so the dial lands at IF + 0 - where the display and the passband
+     * overlay already put it. Mixing at IF + pitch put the speaker 700 Hz
+     * above the screen: a CW signal on the dial was not heard (Mark Hammond
+     * N8MH, 684b91c2, 7.020 MHz 2026-11-21). Without the pitch in the first
+     * mix, w2 below plays the dial at the pitch. The trim is a QMX-in-CW
+     * thing (ui_get_if_offset_hz adds it only when the RADIO says CW). */
+    int qdx_cw = 0;
+    if (mode == RXAUD_MODE_CW && cat_is_qdx()) qdx_cw = center_hz + if_cal;
+    const int nco1_iq = s_nco1_iq_hz ? s_nco1_iq_hz : 12000 + center_hz + if_cal - qdx_cw;
     w1 = 2.0f * (float)M_PI * (float)nco1_iq / fs;
 #endif
 
@@ -1876,8 +1968,11 @@ static void rx_audio_task(void *arg)
 #if KX3_PORT_RECEIVE_ONLY
         if (!rtty) kx3_spur_reset(&s_rt_spur);
 #endif
+        /* QDX CW decoder (cw_rx.c): like RTTY, reads the raw I/Q, plays
+         * nothing, and is not a listener. On a QDX, CW page only. */
+        bool cwrx = cw_rx_wanted();
         bool rec  = rx_rec_is_on();   // F17: reads the chain like RTTY, plays nothing
-        if ((!s_enabled || s_suspended) && !s_web_en && !rtty && !rec) {
+        if ((!s_enabled || s_suspended) && !s_web_en && !rtty && !cwrx && !rec) {
             if (active_prev) { dsp_rxaudio_forward_enable(false); active_prev = false; }
             // Fully asleep - zero wakeups, zero cost - until
             // rx_audio_set_enabled(true) gives this notification. This is the
@@ -1895,8 +1990,12 @@ static void rx_audio_task(void *arg)
          * it back on disconnect. Nothing is persisted, so a reboot restores
          * whatever he set. */
         bool codec_out = (s_enabled && s_codec_ready && !s_web_en);
-        rxaud_mode_t mode = (codec_out || s_web_en || rtty || rec) ? mode_from_cat_str(cat_get_mode_str())
-                                                            : RXAUD_MODE_NONE;
+        /* QDX: the radio always reports USB; the mode is the Tab5's own
+         * demodulator, chosen in the UI (cat_request_mode on a QDX). Mark
+         * Hammond N8MH, c3d085d6. */
+        const char *mode_src = cat_is_qdx() ? ui_get_mode_str() : cat_get_mode_str();
+        rxaud_mode_t mode = (codec_out || s_web_en || rtty || cwrx || rec) ? mode_from_cat_str(mode_src)
+                                                                           : RXAUD_MODE_NONE;
         /* The QMX streams the same I/Q in every mode, so RTTY needs no
          * particular one; in a mode the audio path does not demodulate
          * (DIGI) it runs on the USB setup, D=8 = 6 kHz. */
@@ -2254,6 +2353,7 @@ static void rx_audio_task(void *arg)
              * rtty_fe_run(). (The one-pitch CW error of R005 is covered there
              * too: the mapping is ui_get_if_offset_hz(), the spectrum's own.) */
             if (rtty) rtty_fe_run(s_rxbuf, pairs);
+            if (cwrx) cw_rx_fe_run(s_rxbuf, pairs);
             // Stage 2: the actual mode-width selectivity, at the now-
             // decimated rate - see the FIR_LEN comment above for why this
             // has to be a second, non-decimating pass rather than folded
@@ -2311,6 +2411,28 @@ static void rx_audio_task(void *arg)
         float agc_gain_max = s_agc_gain_max;
         bool  agc_off      = s_agc_off;
         float out_clamp    = s_out_clamp;
+        /* QDX: see QDX_AGC_NOISE_REL. Per frame, not per sample. */
+        const bool  qdx_agc     = cat_is_qdx();
+        const float qdx_fl_down = alpha_from_seconds(QDX_FLOOR_DOWN_S, s_decim_d);
+        const float qdx_fl_up   = alpha_from_seconds(QDX_FLOOR_UP_S,   s_decim_d);
+        /* Hang: CW only, and only while the AGC is on. */
+        const bool  hang_now     = s_agc_hang && !agc_off && (mode == RXAUD_MODE_CW);
+        const int   hang_n       = (int)(AGC_HANG_S * (float)DSP_SAMPLE_RATE_HZ / (float)s_decim_d);
+        const float hang_release = alpha_from_seconds(AGC_HANG_RELEASE_S, s_decim_d);
+        if (qdx_agc) agc_target *= QDX_AGC_TARGET_REL;
+        const float qdx_fs_dec    = (float)DSP_SAMPLE_RATE_HZ / (float)s_decim_d;
+        const int   qdx_block_n   = (int)(qdx_fs_dec * QDX_STEADY_BLOCK_S);
+        const uint32_t qdx_settle = (uint32_t)(qdx_fs_dec * QDX_OFF_SETTLE_S);
+        if (!qdx_agc) {
+            /* No QDX on the link: the next link starts unsettled, unlatched. */
+            s_qdx_settle_n = 0;
+            s_qdx_off_gain = 0.0f;
+            s_qdx_rise_ok  = true;
+            s_qdx_st_sum = s_qdx_st_sq = 0.0f;
+            s_qdx_st_n   = 0;
+        } else if (!agc_off) {
+            s_qdx_off_gain = 0.0f;   /* re-latch on the next Off */
+        }
         bool  panoramic_now = (mode == RXAUD_MODE_CW) && s_binaural_en;
         s_web_panoramic = panoramic_now;   /* the browser's stereo/mono choice */
         bool  am_now        = (mode == RXAUD_MODE_AM);
@@ -2410,8 +2532,19 @@ static void rx_audio_task(void *arg)
             // apart independently, which defeats the spatial cue this whole
             // feature exists to provide.
             float a = panoramic_now ? fmaxf(fabsf(re_l), fabsf(re_r)) : fabsf(re_l);
-            if (a > s_agc_env) s_agc_env += (a - s_agc_env) * agc_attack;
-            else               s_agc_env += (a - s_agc_env) * agc_release;
+            if (a > s_agc_env) {
+                s_agc_env += (a - s_agc_env) * agc_attack;
+                if (hang_now) s_hang_left = hang_n;
+            } else if (hang_now) {
+                /* Hold the gain while the signal is still keying (a rectified
+                 * tone dips to 0 every half cycle, so "still signal" is any
+                 * sample above half the envelope), then let go quickly. */
+                if (a > AGC_HANG_REFRESH * s_agc_env) s_hang_left = hang_n;
+                if (s_hang_left > 0) s_hang_left--;
+                else s_agc_env += (a - s_agc_env) * hang_release;
+            } else {
+                s_agc_env += (a - s_agc_env) * agc_release;
+            }
 
             s_noise += (s_agc_env - s_noise) * AGC_NOISE_TC;
             if (s_noise < 1.0f) s_noise = 1.0f;
@@ -2427,12 +2560,51 @@ static void rx_audio_task(void *arg)
              * below uses s_agc_env/s_noise, and switching the AGC off must
              * not also silently switch the squelch off. */
             float gain;
-            if (agc_off) {
-                gain = agc_gain_max;
-            } else {
-                gain = agc_target / (s_agc_env + 1.0f);
-                if (gain > agc_gain_max) gain = agc_gain_max;
+            float cap = agc_gain_max;
+            /* The +1 guards a divide by zero; on a QDX the envelope itself is
+             * ~1, so it would halve the gain - a much smaller guard there. */
+            float env_guard = 1.0f;
+            if (qdx_agc) {
+                /* Steadiness gate - see QDX_STEADY_CV. */
+                if (am_now) {
+                    s_qdx_rise_ok = true;
+                } else {
+                    float zr = s_narrow_re[i], zi = s_narrow_im[i];
+                    float zm = sqrtf(zr * zr + zi * zi);
+                    s_qdx_st_sum += zm;
+                    s_qdx_st_sq  += zm * zm;
+                    if (++s_qdx_st_n >= qdx_block_n) {
+                        float m   = s_qdx_st_sum / (float)s_qdx_st_n;
+                        float var = s_qdx_st_sq / (float)s_qdx_st_n - m * m;
+                        float cv  = (m > 1e-6f) ? sqrtf(var > 0.0f ? var : 0.0f) / m : 1.0f;
+                        s_qdx_dbg_cv  = cv;
+                        s_qdx_rise_ok = (cv >= QDX_STEADY_CV);
+                        s_qdx_st_sum = s_qdx_st_sq = 0.0f;
+                        s_qdx_st_n   = 0;
+                    }
+                }
+                float d = s_agc_env - s_qdx_floor;
+                if (d < 0.0f)           s_qdx_floor += d * qdx_fl_down;
+                else if (s_qdx_rise_ok) s_qdx_floor += d * qdx_fl_up;
+                if (s_qdx_floor < 0.01f) s_qdx_floor = 0.01f;
+                float nref = agc_target * QDX_AGC_NOISE_REL / s_qdx_floor;
+                if (nref < cap) cap = nref;
+                env_guard = 0.01f;
+                if (s_qdx_settle_n < qdx_settle) s_qdx_settle_n++;
             }
+            if (agc_off && qdx_agc) {
+                /* Fixed gain - see QDX_OFF_SETTLE_S. Until the floor has
+                 * settled on this link, the live cap (as before). */
+                if (s_qdx_off_gain <= 0.0f && s_qdx_settle_n >= qdx_settle)
+                    s_qdx_off_gain = cap;
+                gain = (s_qdx_off_gain > 0.0f) ? fminf(s_qdx_off_gain, agc_gain_max) : cap;
+            } else if (agc_off) {
+                gain = cap;
+            } else {
+                gain = agc_target / (s_agc_env + env_guard);
+                if (gain > cap) gain = cap;
+            }
+            if (qdx_agc) { s_qdx_dbg_gain = gain; s_qdx_dbg_cap = cap; }
 
             float snr = s_agc_env / s_noise;
             float sq  = (snr - SQ_LO) / (SQ_HI - SQ_LO);
@@ -3106,6 +3278,21 @@ static void rx_audio_task(void *arg)
                              (rl > 4 * (rr + 1) || rr > 4 * (rl + 1))
                                  ? "  <-- CHANNELS LOPSIDED" : "");
                 }
+                /* QDX only: what the AGC is doing. gain == cap means the AGC is
+                 * NOT regulating (pinned at the noise cap or the bound); then
+                 * Fast/Slow/Off cannot sound different. See s_qdx_dbg_gain. */
+                if (cat_is_qdx()) {
+                    ESP_LOGI(TAG, "diag: QDX AGC %s release %.2fs  env %.3f  floor %.3f  "
+                             "cap %.0f  gain %.0f  bound %.0f%s  "
+                             "cv %.2f floor-rise %s  off-hold %.0f",
+                             s_agc_off ? "OFF" : "on", (double)s_agc_release_s,
+                             (double)s_agc_env, (double)s_qdx_floor,
+                             (double)s_qdx_dbg_cap, (double)s_qdx_dbg_gain,
+                             (double)s_agc_gain_max,
+                             (s_qdx_dbg_gain >= s_qdx_dbg_cap * 0.999f) ? "  (gain AT cap)" : "",
+                             (double)s_qdx_dbg_cv, s_qdx_rise_ok ? "ok" : "HELD(steady)",
+                             (double)s_qdx_off_gain);
+                }
                 {
                     uint32_t drop = 0, fmin = 0;
                     dsp_rxaudio_fwd_stats(&drop, &fmin);
@@ -3144,7 +3331,7 @@ static void rx_audio_task(void *arg)
  * inside the ranges rx_audio.h documents. */
 void rx_audio_apply_settings(void)
 {
-    rx_audio_set_agc_gain_max((float)settings_get_rxaud_gain_d10()       * 10.0f);
+    rx_audio_apply_agc_ceiling();
     rx_audio_set_pan_width   ((float)settings_get_rxaud_pan_width_x10()  / 10.0f);
     rx_audio_set_pan_blend   ((float)settings_get_rxaud_pan_blend_x100() / 100.0f);
     rx_audio_set_pan_overlap ((float)settings_get_rxaud_pan_ovlp_x100()  / 100.0f);
@@ -3152,6 +3339,7 @@ void rx_audio_apply_settings(void)
     rx_audio_set_am_half_bw_hz ((int)settings_get_rxaud_am_half_bw_h100() * 100);
     rx_audio_set_agc_release_ms(settings_get_rxaud_agc_release_ms());
     rx_audio_set_agc_off       (settings_get_rxaud_agc_off());
+    rx_audio_set_agc_hang      (settings_get_rxaud_agc_hang());
     /* The toggle, not just the shape. Without this the stored value was
      * loaded and never reached the DSP, which is the same defect one layer
      * down from the one being fixed. */
@@ -3710,7 +3898,21 @@ void rx_audio_set_agc_target(float v)   { if (v > 0.0f) s_agc_target   = v; }
 void rx_audio_set_agc_attack(float v)   { if (v > 0.0f && v <= 1.0f) s_agc_attack  = v; }
 void rx_audio_set_agc_release(float v)  { if (v > 0.0f && v <= 1.0f) s_agc_release = v; }
 void rx_audio_set_agc_gain_max(float v) { if (v > 0.0f) s_agc_gain_max = v; }
+/* ⛔ THE ONE PLACE THE SAVED CEILING BECOMES A LIVE ONE. On a QDX the factory
+ * 20 (= 200x) means the 20000x bound - see qdx_link_run() in cat.c. Every
+ * web Settings save posts gain_d10 and re-applied it as 200x, so the QDX AGC
+ * sat at 200x and the speaker went quiet until a new link (Mark N8MH, QDX
+ * build 21, 2026-12-04: bound 20000 -> 200 at the save). All callers that
+ * apply the SETTING come here. The link-down path in cat.c does not: there
+ * the radio type is still QDX and it must restore the plain value. */
+void rx_audio_apply_agc_ceiling(void)
+{
+    const uint8_t d10 = settings_get_rxaud_gain_d10();
+    rx_audio_set_agc_gain_max((cat_is_qdx() && d10 == 20) ? 20000.0f : (float)d10 * 10.0f);
+}
 void rx_audio_set_agc_off(bool off)     { s_agc_off = off; }
+void rx_audio_set_agc_hang(bool hang)   { s_agc_hang = hang; }
+bool rx_audio_get_agc_hang(void)        { return s_agc_hang; }
 
 /* Operator-facing units (ms) for the two coefficients above - same tau ~=
  * 1/(alpha*fs_dec) relationship DEF_AGC_ATTACK/DEF_AGC_RELEASE derive from,

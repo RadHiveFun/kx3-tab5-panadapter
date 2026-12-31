@@ -21,6 +21,7 @@
 // EVERY upload, never cached; see the header there for why that ordering is the
 // whole safety argument.
 
+#include "esp_attr.h"   // EXT_RAM_BSS_ATTR
 #include "cloudlog_upload.h"
 #include "adif_log.h"
 #include "settings.h"
@@ -41,7 +42,7 @@ static const char *TAG = "cloudlog";
 // Records per request. Cloudlog accepts many; the cap keeps one PSRAM buffer
 // bounded and means a failure costs at most this much re-sending.
 #define CL_BATCH_MAX   20
-#define CL_RECORD_MAX  512
+#define CL_RECORD_MAX  1024   // a whole record (T259)
 #define CL_BODY_CAP    (CL_BATCH_MAX * (CL_RECORD_MAX + 8) + 512)
 
 typedef struct { char *buf; size_t len; size_t cap; } resp_buf_t;
@@ -176,7 +177,7 @@ bool cloudlog_upload_pending(cloudlog_upload_result_t *result)
         size_t alen = 0;
         uint32_t batch_end = n;
         for (int i = 0; i < CL_BATCH_MAX && (int)batch_end < total; i++, batch_end++) {
-            char record[CL_RECORD_MAX];
+            static EXT_RAM_BSS_ATTR char record[CL_RECORD_MAX];   // upload task only
             if (!adif_log_get_record((int)batch_end, record, sizeof(record))) {
                 ESP_LOGW(TAG, "couldn't read record %u from log", (unsigned)batch_end);
                 break;

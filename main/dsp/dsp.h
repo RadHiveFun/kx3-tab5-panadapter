@@ -141,6 +141,12 @@ esp_err_t dsp_ft8_capture(float *dst_180000, uint32_t timeout_ms);
 // finish() returns. progress() returns the decimated-12 kHz sample count so far.
 esp_err_t dsp_ft8_capture_begin(float *dst, uint32_t target_samples,
                                 uint32_t backfill_samples);
+/* The same capture into segments of 2^seg_shift floats each (the last one may be
+ * shorter), so the caller needs no large contiguous block. seg and the buffers
+ * must stay valid until finish() returns. Used by WSPR: docs/wspr-memory.md. */
+esp_err_t dsp_ft8_capture_begin_seg(float *const *seg, unsigned seg_shift,
+                                    uint32_t target_samples,
+                                    uint32_t backfill_samples);
 int       dsp_ft8_capture_progress(void);
 esp_err_t dsp_ft8_capture_finish(uint32_t timeout_ms);
 

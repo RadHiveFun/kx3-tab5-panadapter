@@ -39,8 +39,10 @@ typedef struct {
 esp_err_t lotw_store_cert_b64(const char *cert_b64);
 esp_err_t lotw_store_key_b64(const char *key_b64);
 
-// True when both cert and key files are present and non-empty.
+// True when both cert and key files are present and non-empty. From RAM: safe
+// to call from a poll. lotw_cert_rescan() reads the files (at mount and after a store).
 bool lotw_cert_present(void);
+void lotw_cert_rescan(void);
 
 // Read back the stored single-line base64 (PSRAM malloc'd, caller free()s).
 // NULL when absent. Used by the config export (full-backup decision).

@@ -19,6 +19,29 @@ bool tx_band_guard_allows(uint32_t rf_lo_hz, uint32_t rf_hi_hz,
     if (err && err_len) err[0] = '\0';
     if (!what) what = "TX";
 
+#if KX3_PORT_TX_BENCH_ENABLED
+    if (cat_kx3_update_held()) {
+        if (err && err_len) snprintf(err, err_len, "Firmware update in progress");
+        return false;
+    }
+#endif
+    /* ⛔ A QDX TRANSMITS ONLY INSIDE ITS OWN MODEL'S BANDS - and this comes
+     * BEFORE the guard-off setting and the dial-0 pass below, so neither can
+     * open a band the QDX's output filters were not built for. The guard-off
+     * setting is about the operator's licence; this is about the hardware.
+     * A dial of 0 is in no band, so an unknown dial refuses on a QDX.
+     * cat_qdx_key_down() checks the same before it reaches this call; every
+     * other keying path is refused for a QDX by cat_tx()'s allowlist. */
+    if (cat_is_qdx() && !cat_qdx_tx_band_ok(rf_lo_hz, rf_hi_hz)) {
+        if (err && err_len)
+            snprintf(err, err_len, "%s refused: %lu kHz is outside the bands of a %s "
+                     "(set QDX model)", what, (unsigned long)(rf_lo_hz / 1000),
+                     cat_qdx_model_label());
+        ESP_LOGW(TAG, "%s refused: %lu-%lu Hz outside the %s bands", what,
+                 (unsigned long)rf_lo_hz, (unsigned long)rf_hi_hz, cat_qdx_model_label());
+        return false;
+    }
+
     if (settings_get_tx_band_guard_off()) return true;
 
     /* ⚠ A dial of 0 means CAT has not told us where the radio is, not that the

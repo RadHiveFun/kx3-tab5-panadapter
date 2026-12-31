@@ -66,6 +66,33 @@ int wspr_pack_message(const char *callsign, const char *grid, int power_dbm,
 int wspr_unpack_message(const wspr_msg_bytes_t *in, char callsign_out[7],
                          char grid_out[5], int *power_dbm_out);
 
+/* ---- ALL THREE MESSAGE TYPES ---------------------------------------------
+ *
+ * Type 1: CALL GRID4 DBM. Type 2: PFX/CALL or CALL/SFX, DBM, no grid.
+ * Type 3: a 15-bit HASH of a call, a 6-character grid, DBM. A station with a
+ * 6-character grid or a compound call sends type 3 every second transmission,
+ * so a receiver that reads only type 1 drops half of what it sends.
+ *
+ * Bit layouts and the hash follow wsprd (GPL-3, K1JT/K9AN), as they must: they
+ * are what the other end transmits. */
+#define WSPR_CALL_LEN    12          /* "PFX/CALL6S" or "CALL6S/99", + NUL */
+#define WSPR_GRID_LEN    7           /* 6-character grid + NUL */
+#define WSPR_CALL_UNKNOWN "<...>"    /* type 3 whose hash we cannot name */
+
+typedef struct {
+    int      type;                   /* 1, 2 or 3 */
+    char     callsign[WSPR_CALL_LEN];/* WSPR_CALL_UNKNOWN for type 3 */
+    char     grid[WSPR_GRID_LEN];    /* 4 characters, none, or 6 */
+    int      power_dbm;
+    uint16_t hash;                   /* type 3 only */
+} wspr_message_t;
+
+/* Returns 0 if the bits are not a well-formed message of any type. */
+int wspr_unpack_any(const wspr_msg_bytes_t *in, wspr_message_t *out);
+
+/* The 15-bit hash a type 3 message carries in place of the callsign. */
+uint16_t wspr_call_hash(const char *callsign);
+
 #ifdef __cplusplus
 }
 #endif

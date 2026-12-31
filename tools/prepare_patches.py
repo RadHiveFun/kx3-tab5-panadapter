@@ -34,21 +34,29 @@ def prepare(root, check_only):
     files = json.loads((PATCHES / "sha256.json").read_text())
     if not check_only:
         copy_sdk_components(root, files)
-    pending = []
+    # Accept only our pinned earlier checker on incremental upgrades.
+    # Apply the full patch to its pristine SDK source in staging.
+    old_checker = "a452a79c6aa0993a436a94bfece27a3c1b26e5003b6799ca5dbeb368c117ef3c"
+    pending = {}
     for name, (original, patched) in files.items():
-        actual = digest(root / name)
+        source = root / name
+        actual = digest(source)
         if actual == patched:
             continue
+        if (not check_only and name == "components/spiffs/spiffs/src/spiffs_check.c"
+                and actual == old_checker):
+            source = Path(os.environ["IDF_PATH"]) / name
+            actual = digest(source)
         if check_only or actual != original:
             raise SystemExit(f"Unexpected component source: {name}. Clean the build and select ESP-IDF v5.5.5.")
-        pending.append(name)
+        pending[name] = source
     if pending:
         with tempfile.TemporaryDirectory() as tmp:
             stage = Path(tmp).resolve()
             for name in pending:
                 dest = stage / name
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes((root / name).read_bytes().replace(b"\r\n", b"\n"))
+                dest.write_bytes(pending[name].read_bytes().replace(b"\r\n", b"\n"))
             cmd = ["git", "apply", "--whitespace=nowarn", *("--include=" + name for name in pending),
                    str(PATCHES / "tab5.patch")]
             subprocess.run(cmd, cwd=stage, check=True,

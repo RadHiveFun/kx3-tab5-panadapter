@@ -272,6 +272,10 @@ static void push_to_qmx(time_t utc)
     return;
 #endif
     if (!cat_is_ready()) return;
+    /* A QDX has no clock and no GPS over CAT (TM/GP are not on its
+     * allowlist). Without this every QDX link-up logged "push deferred - radio
+     * has not said yet whether it has a GPS fitted": it never will. */
+    if (cat_is_qdx()) return;
     if (s_qmx_gps_confirmed) {
         ESP_LOGD(TAG, "QMX is GPS-disciplined — skipping Tab5→QMX time push");
         return;
@@ -1247,6 +1251,11 @@ static void qmx_sync_once(void)
     int h, m, s;
     int64_t flip_us;
     bool sntp_up = wifi_is_connected() && wifi_time_is_valid();
+
+    /* A QDX has no clock to read: TM; and GP; are refused by the QDX CAT
+     * allowlist, so every pass only logged "refused CAT write 'TM;'" and
+     * "GPS tick: no second flip" (Mark N8MH's logs, 2026-12-06). */
+    if (cat_is_qdx()) return;
 
     /* ⭐ GP FIRST, FOR THE DATE AND THE GPS VERDICT - NOT FOR THE CLOCK.
      * It settles whether this radio has a GPS from the radio's own answer

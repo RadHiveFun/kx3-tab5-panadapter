@@ -402,7 +402,7 @@ static void repaint(void)
     // for. With the filter OFF the label carries a mode suffix instead (see
     // the label pass), because THEN the lane is genuinely ambiguous.
     if (st.spots_mode_filter) {
-        spot_mode_t want = spot_mode_from_cat(cat_get_mode_str());
+        spot_mode_t want = spot_mode_from_cat(ui_demod_mode_str());
         if (want != SPOT_MODE_OTHER) {
             int keep = 0;
             for (int i = 0; i < n; i++)

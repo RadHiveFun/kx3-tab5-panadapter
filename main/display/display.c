@@ -11,6 +11,7 @@
 #include "esp_lvgl_port.h"
 #include "hal/axi_icm_ll.h"
 #include "esp_timer.h"
+#include "usb/uac_host.h"   /* uac_host_dbg_lock_wait (QDX build 12) */
 #include "nvs.h"
 
 static const char *TAG = "display";
@@ -288,7 +289,11 @@ static const char *volatile s_lock_site;   /* __func__ of the caller - see displ
 #undef display_lock
 bool display_lock_tagged(uint32_t timeout_ms, const char *site)
 {
+    /* QDX build 12 (2026-11-27): the TX stall sampler names the task waiting
+     * here, to test whether taskLVGL runs the stalls on an inherited priority. */
+    uac_host_dbg_lock_wait(site, true);
     bool ok = bsp_display_lock(timeout_ms);
+    uac_host_dbg_lock_wait(site, false);
     if (ok) {
         s_lock_at_us = esp_timer_get_time();
         s_lock_owner = pcTaskGetName(NULL);

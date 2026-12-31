@@ -213,6 +213,9 @@ static uint32_t battery_color(int level)
 static void short_ver(const char *in, char *out, size_t out_sz)
 {
     if (!in || !out || !out_sz) { if (out && out_sz) out[0] = 0; return; }
+#if KX3_PORT_RECEIVE_ONLY
+    if (strstr(in, "-r")) { strlcpy(out, in, out_sz); return; }
+#endif
     size_t n = 0, dashes = 0;
     while (in[n] && n < out_sz - 1) {
         if (in[n] == '-' && ++dashes >= 1) break;   // stop at the first -N-g...
@@ -413,11 +416,15 @@ static void status_task(void *arg)
                 // same version and update_check already has it, so fall back to
                 // that and the line reads the same from the first tick.
                 const char *tgt = over_s[0] ? over_s : latest_s;
+#if KX3_PORT_RECEIVE_ONLY
+                snprintf(vline, sizeof(vline), "%s  %d%%", tgt, opct);
+#else
                 if (running_s[0] && tgt[0])
                     snprintf(vline, sizeof(vline), "%s " UI_ARROW " %s  %d%%",
                              running_s, tgt, opct);
                 else
                     snprintf(vline, sizeof(vline), "updating  %d%%", opct);
+#endif
                 vcol = 0xFFA040;                       // amber - working
             } else if (ost == OTA_DONE) {
                 ota_failed_ticks = 0;
@@ -426,12 +433,16 @@ static void status_task(void *arg)
                 // and what remains is a RESTART - he suggested exactly this
                 // ("tap to reboot" / "tap to finish"). #237: and it is a hold,
                 // not a tap. The banner below has the room to say both.
+#if KX3_PORT_RECEIVE_ONLY
+                snprintf(vline, sizeof(vline), "%s ready", over_s);
+#else
                 if (running_s[0] && over_s[0])
                     snprintf(vline, sizeof(vline), "%s " UI_ARROW " %s ?", running_s, over_s);
                 else if (over_s[0])
                     snprintf(vline, sizeof(vline), "%s ready ?", over_s);
                 else
                     snprintf(vline, sizeof(vline), "ready ?");
+#endif
                 // BREATHING, not static. This state waits for a person and
                 // will sit there for hours otherwise; a dim static line in a
                 // 264 px slot is exactly what nobody notices. Same animation as
@@ -460,7 +471,11 @@ static void status_task(void *arg)
                 // nothing wrong, and this IS what happened (a connection
                 // that could not be reached), not a vague failure.
                 ota_failed_ticks++;
+#if KX3_PORT_RECEIVE_ONLY
+                snprintf(vline, sizeof(vline), "Update failed - tap");
+#else
                 snprintf(vline, sizeof(vline), "Server busy - tap retries");
+#endif
                 ui_set_update_line_tappable(true);
                 ui_set_update_line_failed(vline);
                 skip_plain_update_line = true;
@@ -475,8 +490,12 @@ static void status_task(void *arg)
                 // #237 ended up fixed by construction rather than by wording:
                 // the press now only OPENS ota_modal, so it is safe as a plain
                 // tap and "tap?" is true again.
+#if KX3_PORT_RECEIVE_ONLY
+                snprintf(vline, sizeof(vline), "Update %s", latest_s);
+#else
                 snprintf(vline, sizeof(vline), "%s " UI_ARROW " %s  tap?",
                               running_s, latest_s);
+#endif
                 vcol = 0x40D8E0;                       // cyan - offered, nothing fetched
             } else {
                 ota_failed_ticks = 0;
@@ -504,10 +523,7 @@ static void status_task(void *arg)
             // bottom bar.
             if (!skip_plain_update_line) {
 #if KX3_PORT_RECEIVE_ONLY
-                /* The KX3 baseline has no compatible OTA channel.  Keep the
-                 * build identifier visible without presenting a dead update
-                 * action or stealing touch area from the band-plan strip. */
-                ui_set_update_line_tappable(false);
+                ui_set_update_line_tappable(true);
 #else
                 ui_set_update_line_tappable(ost != OTA_RUNNING);
 #endif

@@ -336,6 +336,9 @@ static void ss_tap_cb(lv_event_t *e)
     }
 
     s_ss_mode = (ss_mode_t)((s_ss_mode + 1) % 3);
+    /* A QDX has no clock to read (TM; is refused), so "radio source" is not a
+     * choice there - skip it. From Mark Hammond N8MH's M8b (c3d085d6). */
+    if (s_ss_mode == SS_SYNC_QMX && cat_is_qdx()) s_ss_mode = SS_SYNC_FT8;
     char b[4];
 
     if (s_ss_mode == SS_SYNC_NTP) {

@@ -125,6 +125,9 @@ esp_err_t cat_set_mode(const char *mode);
  */
 esp_err_t cat_set_passband_hz(uint32_t hz);
 
+#include <stdbool.h>
+#include <stddef.h>
+
 /**
  * @brief Returns true once the QMX has fully booted on the CAT link.
  *
@@ -156,6 +159,10 @@ bool cat_kx3_tx_bench_active(void);
 bool cat_kx3_is_transmitting(void);
 /* Cached state only. Includes key-up and recovery after a missed RX reply. */
 bool cat_kx3_rx_blocked_by_tx(void);
+/* Serialize OTA writes and boot selection with PCM and CW key-up. */
+bool cat_kx3_update_hold(void);
+void cat_kx3_update_release(void);
+bool cat_kx3_update_held(void);
 /* start_us is the monotonic start of the audio, including capture backfill. */
 bool cat_digital_rx_window_valid(int64_t start_us);
 #else
@@ -165,6 +172,49 @@ static inline bool cat_digital_rx_window_valid(int64_t start_us)
     return true;
 }
 #endif
+/* Which radio is on the CAT link, from its VN; reply (cat_identity_parse.c).
+ * UNKNOWN until VN; answers, and for a reply that does not parse - an unknown
+ * radio keeps the QMX path, exactly as before QDX support existed. Reset to
+ * UNKNOWN when the link drops. */
+typedef enum {
+    CAT_RADIO_UNKNOWN = 0,
+    CAT_RADIO_QMX,
+    CAT_RADIO_QDX,
+} cat_radio_type_t;
+cat_radio_type_t cat_radio_type(void);
+/* True for a QRP Labs QDX. cat_tx() refuses every command off the QDX
+ * allowlist (cat_transport_policy.c); "TX;" passes only inside
+ * cat_qdx_key_down() below. */
+bool cat_is_qdx(void);
+/* "QMX" / "QDX" / "radio" (none identified) for user-visible text. */
+const char *cat_radio_name(void);
+/* Counts the times a radio went away since boot. What was measured or counted on
+ * one radio is not true of the next one: keep this with it and compare. */
+uint32_t cat_link_gen(void);
+
+/* QDX transmit switch-over (Mark Hammond N8MH's QDX TX). TX tasks only, while
+ * they hold CAT_HOLD_TX_BURST.
+ *   enter:    Q9 0 + the true dial, both read back from the radio
+ *   key_down: QDX model bands and tx_band_guard_allows() on rf_lo..rf_hi,
+ *             then TX; - only on the dial enter confirmed. `what` names the
+ *             mode in a refusal ("FT8", "WSPR", "RTTY", "CW", "Antenna Tune").
+ *   key_up:   RX;, three tries
+ *   exit:     IQ mode back on, VFO back under the dial
+ * exit must run after every enter, whatever happened in between. */
+esp_err_t   cat_qdx_tx_enter(uint32_t dial_hz);
+esp_err_t   cat_qdx_key_down(uint32_t dial_hz, uint32_t rf_lo_hz, uint32_t rf_hi_hz,
+                             const char *what, char *err, size_t err_len);
+esp_err_t   cat_qdx_key_up(void);
+void        cat_qdx_tx_exit(uint32_t dial_hz);
+/* True if lo..hi lies inside one band of the configured QDX model
+ * (settings_get_qdx_model(), cat/qdx_model.h). */
+bool        cat_qdx_tx_band_ok(uint32_t lo_hz, uint32_t hi_hz);
+/* "QDX 80-20 m", "QDX 20-10 m", "QDX-M 40 m" ... - for refusal messages. */
+const char *cat_qdx_model_label(void);
+/* True from a QDX TX; that was accepted until its RX;. Render pauses the
+ * panadapter and the CW decoder holds off for that time. */
+bool        cat_qdx_keyed(void);
+
 /* True once cat_init() has opened the CDC host, i.e. once the Tab5 is actually
  * capable of seeing a QMX. Before this, cat_is_ready() being false says nothing
  * about the radio - it only means we have not started looking. The "turn on
@@ -460,6 +510,8 @@ esp_err_t cat_send_external_cmd(const char *cmd, int sockfd, char *err, size_t e
  *         neither responded, ESP_ERR_INVALID_STATE if CAT is not connected.
  */
 esp_err_t cat_query_power_swr(float *power_w, float *swr);
+/* True if a 0.0 W reading during a TX means no RF, not just low power. */
+bool cat_zero_power_is_no_rf(float swr);
 
 /**
  * @brief Non-blocking power/SWR query for live display during an FT8 TX burst.
@@ -851,7 +903,9 @@ const char *cat_kx3_cw_error(void);
  * plus a short hang. From the CW-mode KD;SW; poll and any PC;SW; read. ⚠ Not
  * yet measured against a hand key - see tx_sense_note() in cat.c. Any task. */
 bool cat_radio_transmitting(void);
-void cat_cw_poll_set_active(bool active);     /* TB; poll while CW page visible */
+void cat_cw_poll_set_active(bool active);
+/* Is the CW page up? On a QDX this runs the Tab5's own CW decoder (cw_rx.c). */
+bool cat_cw_page_active(void);     /* TB; poll while CW page visible */
 
 /**
  * @brief Cooperatively pause/resume the background FA;/MD;/FW; poll loop.

@@ -9,6 +9,7 @@
 // content-sized panel holding a title + a scrollable lv_list + a Close
 // button. Read-only, so no per-row tap action.
 
+#include "esp_attr.h"   // EXT_RAM_BSS_ATTR
 #include "adif_view_modal.h"
 #include "ui_theme.h"
 #include "ui.h"
@@ -197,7 +198,8 @@ static void sel_highlight(lv_obj_t *row)
 static void del_bar_show(void)
 {
     if (!s_del_bar || s_sel_fidx < 0) return;
-    char line[512], call[20] = "?", date[9] = "", rcvd[8] = "";
+    static EXT_RAM_BSS_ATTR char line[1024];   // LVGL task only; a whole record (T259)
+    char call[20] = "?", date[9] = "", rcvd[8] = "";
     if (adif_log_get_record(s_sel_fidx, line, sizeof(line))) {
         adif_log_extract_field(line, "CALL",     call, sizeof(call));
         adif_log_extract_field(line, "QSO_DATE", date, sizeof(date));

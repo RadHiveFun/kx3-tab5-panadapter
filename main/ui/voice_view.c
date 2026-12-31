@@ -6,6 +6,7 @@
 
 #include "lvgl.h"
 
+#include "cat/cat.h"
 #include "feat/voice_tx.h"
 #include "ui/ui.h"
 #include "ui/ui_theme.h"
@@ -44,7 +45,7 @@ static void refresh(void)
         else               lv_label_set_text(s_len[i], "empty");
         const bool can = s_secs[i] > 0 && on_air < 0;
         lv_obj_set_state(s_listen[i], LV_STATE_DISABLED, !can);
-        lv_obj_set_state(s_send[i],   LV_STATE_DISABLED, !can);
+        lv_obj_set_state(s_send[i],   LV_STATE_DISABLED, !can || cat_is_qdx());
     }
 }
 

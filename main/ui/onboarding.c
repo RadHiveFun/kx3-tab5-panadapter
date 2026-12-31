@@ -164,6 +164,11 @@ static void onboarding_run(lv_timer_t *t)
     start_identity_step();
 }
 
+void onboarding_raise(void)
+{
+    if (s_open && s_modal) lv_obj_move_foreground(s_modal);
+}
+
 void onboarding_init(void)
 {
     prompt_build();   // build now, while internal heap is at its boot maximum

@@ -103,7 +103,8 @@ int js8_page_render(const js8_chat_msg_t *msgs, int n, int64_t now_utc,
         /* Live beats truncated in the flag column. A run that is still
          * arriving will show '~' as soon as it stops, so nothing is hidden
          * permanently, and '*' is the mark that decays. */
-        lines[row][0] = m->active     ? JS8_PAGE_FLAG_LIVE
+        lines[row][0] = m->mine       ? JS8_PAGE_FLAG_MINE
+                      : m->active     ? JS8_PAGE_FLAG_LIVE
                       : m->truncated  ? JS8_PAGE_FLAG_TRUNC
                                       : JS8_PAGE_FLAG_NONE;
 
@@ -128,6 +129,7 @@ int js8_page_render(const js8_chat_msg_t *msgs, int n, int64_t now_utc,
             JS8_PAGE_W_BAND);
 
         put(lines[row], JS8_PAGE_COL_SENDER,
+            m->mine ? JS8_PAGE_MINE_SENDER :
             m->sender[0] ? m->sender : JS8_PAGE_UNKNOWN_SENDER,
             JS8_PAGE_W_SENDER);
 

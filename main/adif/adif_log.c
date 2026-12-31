@@ -66,8 +66,7 @@ static uint32_t s_archived  = 0;
 static uint32_t s_arc_bytes = 0;
 static bool     s_rot_mismatch = false;   // this boot's rotation said the card's archive is not ours
 // The log was missing at boot on a unit that had one: SPIFFS power-cut damage
-// (tools/spiffs_host BASELINE: boot check deletes the file in ~9 % of cuts
-// that land in a write). The SD task restores it from the card.
+// can still require the SD task to restore the file from the card.
 static bool     s_log_lost  = false;
 // Merge the card copy back in: s_log_lost, or a qso.tmp promoted at boot.
 static bool     s_repair_from_card = false;
@@ -143,6 +142,15 @@ static bool           s_worked_full  = false;  // ceiling hit; say so once
 // incrementally and starts again when this changes - see
 // adif_log_worked_snapshot().
 static uint32_t       s_worked_epoch = 0;
+
+// Bumped after EVERY change to the records in qso.adi, so an answer worked out
+// from the file can be kept until the file changes (adif_log_count_activation()).
+static _Atomic uint32_t s_log_gen = 0;
+static void log_changed(void)
+{
+    s_log_gen++;
+    sd_archive_mark_adif_dirty();
+}
 
 // ---------------------------------------------------------------------------
 
@@ -257,19 +265,25 @@ bool adif_log_extract_field(const char *line, const char *field,
     return true;
 }
 
+#define ADIF_RECORD_MAX_BYTES 1024   // longest record, with its newline
+
 // Scan the ADIF file and populate s_count + s_worked cache.
 static void load_from_file(void)
 {
     FILE *f = fopen(FILE_PATH, "r");
     if (!f) return;
 
-    char line[512];
+    // A whole record, up to the longest there is. At 512 a longer one was read in
+    // two pieces and its station never read as worked before (T259). On the heap:
+    // several tasks come through here and some have small stacks.
+    char *line = malloc(ADIF_RECORD_MAX_BYTES);   // must load even with PSRAM full
+    if (!line) { ESP_LOGE(TAG, "no memory to read the log"); fclose(f); return; }
     int  count = 0;
     bool first = true;
 
     // One record per line, terminated by <EOR>. Extract CALL + BAND together
     // and cache the pair (the header line has no <EOR> and is skipped).
-    while (fgets(line, sizeof(line), f)) {
+    while (fgets(line, ADIF_RECORD_MAX_BYTES, f)) {
         if (first) {
             // The header line says how much of this log is on the card.
             first = false;
@@ -289,6 +303,7 @@ static void load_from_file(void)
         }
     }
 
+    free(line);
     fclose(f);
     s_count = count;
     ESP_LOGI(TAG, "Loaded %d QSOs from ADIF log", s_count);
@@ -380,7 +395,7 @@ static void repair_legacy_submode_field(void)
         if (ok) { remove(FILE_PATH); ok = (rename(TMP_PATH, FILE_PATH) == 0); }
         if (ok) {
             ESP_LOGI(TAG, "repaired legacy duplicate-SUBMODE field(s) in %s", FILE_PATH);
-            sd_archive_mark_adif_dirty();   // re-mirror the repaired file to SD too
+            log_changed();   // re-mirror the repaired file to SD too
         } else {
             remove(TMP_PATH);
             ESP_LOGW(TAG, "could not rewrite %s for SUBMODE repair - log left as it was", FILE_PATH);
@@ -452,7 +467,7 @@ static void repair_partial_tail(void)
                       "no QSO is written until it is cut");
         return;
     }
-    sd_archive_mark_adif_dirty();
+    log_changed();
 }
 
 void adif_log_init(void)
@@ -469,7 +484,8 @@ void adif_log_init(void)
         .base_path              = "/spiffs",
         .partition_label        = "storage",
         .max_files              = 4,
-        .format_if_mount_failed = true,
+        // A failed mount after a power cut must not erase an existing log.
+        .format_if_mount_failed = !settings_qso_log_seen(),
     };
     spiffs_guard_init();   // before any SPIFFS writer, incl. the diag persist task
     esp_err_t err = esp_vfs_spiffs_register(&conf);
@@ -478,6 +494,7 @@ void adif_log_init(void)
         return;
     }
     s_mounted = true;
+    lotw_cert_rescan();
 
     // Repair before anything reads or writes a byte. Found necessary in
     // practice (2026-08-25): a unit reported `used` far exceeding what its
@@ -589,8 +606,19 @@ void adif_log_init(void)
     {
         static const char *TMP_PATH = "/spiffs/qso.tmp";
         long tmp_sz = file_size(TMP_PATH);
+        if (tmp_sz < 0 && errno != ENOENT) {
+            ESP_LOGE(TAG, "cannot inspect pending log - refusing to overwrite it");
+            s_mounted = false;
+            return;
+        }
         if (tmp_sz >= 0) {
-            if (file_size(FILE_PATH) < 0) {
+            long original = file_size(FILE_PATH);
+            if (original < 0 && errno != ENOENT) {
+                ESP_LOGE(TAG, "cannot inspect original log - preserving both copies");
+                s_mounted = false;
+                return;
+            }
+            if (original < 0) {
                 if (rename(TMP_PATH, FILE_PATH) == 0) {
                     ESP_LOGW(TAG, "recovered %s from %s (%ld B) - a rewrite was "
                                   "interrupted after the old log was removed",
@@ -623,13 +651,15 @@ void adif_log_init(void)
     }
 
     FILE *f = fopen(FILE_PATH, "r");
+    if (!f && errno != ENOENT) {
+        ESP_LOGE(TAG, "cannot read QSO log (%s) - refusing to recreate it", strerror(errno));
+        s_mounted = false;
+        return;
+    }
     if (!f && settings_qso_log_seen()) {
         // ⛔ A UNIT THAT HAD A LOG AND NOW HAS NONE LOST IT.
-        // Measured on the real SPIFFS code (tools/spiffs_host, BASE=1): a
-        // power cut during ANY write to this partition - the diag log's most
-        // of all - leaves qso.adi unreadable in ~17 % of cuts, and the
-        // gc+check above then deletes it. Nothing here can bring it back; the
-        // card's copy can, and the SD task restores from it (adif_log_
+        // Even with interrupted GC repaired, the file can be missing on a
+        // damaged partition. The SD task restores the card copy (adif_log_
         // restore_lost_from_sd). Until then the upload cursors point into a
         // log that no longer exists: they go to 0 now, so a QSO logged before
         // the restore is not skipped, and are put back after it.
@@ -813,7 +843,6 @@ static void write_record(FILE *f, const adif_qso_t *qso)
 // and friends) and the rest are short fixed fields. Reserved as the bound,
 // not the actual length, because the record is formatted straight into the
 // stream.
-#define ADIF_RECORD_MAX_BYTES 1024
 
 // The size the log had before an append that FAILED after its reserve check
 // passed, or -1. While set, the file may end in a fragment of an unwritten
@@ -969,7 +998,7 @@ bool adif_log_record(const adif_qso_t *qso)
     spiffs_guard_take();
     // Under the guard: no other writer can move the end of the file now.
     long before = (s_fragment_at >= 0) ? s_fragment_at : file_size(FILE_PATH);
-    admitted = spiffs_guard_reserve(ADIF_RECORD_MAX_BYTES);
+    admitted = s_mounted && spiffs_guard_reserve(ADIF_RECORD_MAX_BYTES);
     if (admitted) write_ok = append_record(qso, before, &err);
     spiffs_guard_give();
 
@@ -1013,7 +1042,7 @@ bool adif_log_record(const adif_qso_t *qso)
              qso->rst_sent ? qso->rst_sent : "?",
              qso->rst_rcvd ? qso->rst_rcvd : "?");
 
-    sd_archive_mark_adif_dirty();  // re-mirror the ADIF file to SD if a card is in
+    log_changed();  // re-mirror the ADIF file to SD if a card is in
     wsjtx_udp_qso(qso);            // F01: only a QSO that was really written
     return true;
 }
@@ -1190,12 +1219,6 @@ int adif_log_count_activation(const char *sig_info)
 {
     if (!s_mounted || !sig_info || !sig_info[0]) return 0;
 
-    // One pass over the file. Deliberately NOT a loop over
-    // adif_log_get_record(), which reopens and re-scans the file per record -
-    // that is O(n^2) file I/O on SPIFFS for a number shown on a modal.
-    FILE *f = fopen(FILE_PATH, "r");
-    if (!f) return 0;
-
     char needle[32];
     snprintf(needle, sizeof(needle), "<MY_SIG_INFO:%u>%s", (unsigned)strlen(sig_info), sig_info);
 
@@ -1233,6 +1256,28 @@ int adif_log_count_activation(const char *sig_info)
         if (tmv.tm_year + 1900 >= 2020)
             strftime(today, sizeof(today), "%Y%m%d", &tmv);
     }
+
+    // The last answer, until the log, the reference or the UTC day changes.
+    // ⛔ NOT an optimisation of the scan: SPIFFS has ONE lock, held for a whole
+    // write or garbage collection. With storage nearly full that is seconds, so
+    // /api/status and the settings drawer must not touch the file on every poll.
+    // The generation is read BEFORE the scan: a change during it is seen next time.
+    static char     c_ref[32], c_day[9];
+    static uint32_t c_gen;
+    static int      c_n;
+    static bool     c_ok;
+    uint32_t gen = s_log_gen;
+    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool hit_cache = c_ok && c_gen == gen && !strcmp(c_ref, sig_info) && !strcmp(c_day, today);
+    int  cached_n = c_n;
+    if (s_lock) xSemaphoreGive(s_lock);
+    if (hit_cache) return cached_n;
+
+    // One pass over the file. Deliberately NOT a loop over
+    // adif_log_get_record(), which reopens and re-scans the file per record -
+    // that is O(n^2) file I/O on SPIFFS for a number shown on a modal.
+    FILE *f = fopen(FILE_PATH, "r");
+    if (!f) return 0;
 
     // Heap (PSRAM), never the stack: this runs from activation_modal.c's
     // refresh() on taskLVGL, which CLAUDE.md already documents as having
@@ -1285,7 +1330,17 @@ int adif_log_count_activation(const char *sig_info)
         }
     }
     if (seen) free(seen);
+    bool read_ok = !ferror(f);
     fclose(f);
+    if (read_ok && strlen(sig_info) < sizeof(c_ref)) {
+        if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
+        strcpy(c_ref, sig_info);
+        strcpy(c_day, today);
+        c_gen = gen;
+        c_n   = n;
+        c_ok  = true;
+        if (s_lock) xSemaphoreGive(s_lock);
+    }
     return n;
 }
 
@@ -1343,11 +1398,14 @@ static bool set_field_admitted(int idx, const char *field, const char *value)
         if (rec < 0) { fputs(line, out); rec = 0; continue; }   /* header */
         if (rec != idx) { fputs(line, out); rec++; continue; }
 
-        /* Rebuild this one record: copy it, dropping any existing instance of
-         * the field, then append the new one before <EOR>. Working on a copy
-         * keeps the parse simple and the original intact if anything fails. */
+        /* Rebuild this one record: the new value takes the old one's PLACE; a
+         * field the record did not have goes before <EOR>. It used to move every
+         * edited field to the end. Several readers hold a record in 512 bytes, so
+         * after a callsign edit in a long record they no longer found the CALL and
+         * refused every later edit (T259, found after Gyula HA3HZ's report). */
         char rebuilt[1024];
         size_t o = 0;
+        bool placed = !(value && value[0]);
         const char *p = line;
         while (*p) {
             if (*p == '<' && strncasecmp(p, open_tag, flen + 2) == 0) {
@@ -1358,6 +1416,13 @@ static bool set_field_admitted(int idx, const char *field, const char *value)
                 if (!gt || vlen < 0) break;            /* malformed - bail out */
                 p = gt + 1 + vlen;
                 while (*p == ' ') p++;                 /* and its separator */
+                if (!placed) {
+                    int w = snprintf(rebuilt + o, sizeof(rebuilt) - o, "<%s:%u>%s ",
+                                     field, (unsigned)strlen(value), value);
+                    if (w < 0 || (size_t)w >= sizeof(rebuilt) - o) break;
+                    o += (size_t)w;
+                    placed = true;
+                }
                 continue;
             }
             if (o + 1 >= sizeof(rebuilt)) break;
@@ -1372,11 +1437,17 @@ static bool set_field_admitted(int idx, const char *field, const char *value)
         *eor = '\0';
 
         char newrec[1200];
-        if (value && value[0]) {
+        if (!placed) {
             snprintf(newrec, sizeof(newrec), "%s<%s:%u>%s <EOR>\n",
                      rebuilt, field, (unsigned)strlen(value), value);
         } else {
             snprintf(newrec, sizeof(newrec), "%s<EOR>\n", rebuilt);
+        }
+        /* Longer than any reader takes: it would come back as two broken pieces.
+         * Leave the record as it was; the edit then reports a failure. */
+        if (strlen(newrec) >= ADIF_RECORD_MAX_BYTES) {
+            ESP_LOGE(TAG, "edit refused - record %d would be over %d bytes", idx, ADIF_RECORD_MAX_BYTES);
+            fputs(line, out); rec++; continue;
         }
         fputs(newrec, out);
         edited = true;
@@ -1413,7 +1484,7 @@ static bool set_field_admitted(int idx, const char *field, const char *value)
     }
 
     ESP_LOGI(TAG, "QSO #%d: %s = '%s'", idx, field, value ? value : "(removed)");
-    sd_archive_mark_adif_dirty();
+    log_changed();
     return true;
 }
 
@@ -1524,7 +1595,7 @@ static int delete_matching_admitted(bool (*want_gone)(int idx, const char *raw, 
     load_from_file();
 
     ESP_LOGI(TAG, "batch delete: removed %d record(s) in one rewrite (%d remain)", removed, s_count);
-    sd_archive_mark_adif_dirty();
+    log_changed();
     return removed;
 }
 
@@ -1643,12 +1714,17 @@ static bool delete_record_admitted(int idx)
     load_from_file();
 
     ESP_LOGI(TAG, "Deleted QSO record #%d (%d remain)", idx, s_count);
-    sd_archive_mark_adif_dirty();   // re-mirror the edited file to SD
+    log_changed();   // re-mirror the edited file to SD
     return true;
 }
 
 void adif_log_clear(void)
 {
+    spiffs_guard_take();
+    if (!s_mounted) {
+        spiffs_guard_give();
+        return;
+    }
     s_fragment_at = -1;   // the whole file goes; nothing left to cut
     if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
     s_count       = 0;
@@ -1656,7 +1732,6 @@ void adif_log_clear(void)
     s_worked_epoch++;
     if (s_lock) xSemaphoreGive(s_lock);
 
-    spiffs_guard_take();
     remove(FILE_PATH);
     // The remove frees whole blocks, so this reservation is expected to pass.
     // The header is written even if it does not: a log with no header line
@@ -1668,6 +1743,7 @@ void adif_log_clear(void)
     if (f) { write_header(f); if (!file_commit_close(f)) ESP_LOGE(TAG, "clear: header write failed"); }
     else   ESP_LOGE(TAG, "clear: cannot create %s (%s)", FILE_PATH, strerror(errno));
     spiffs_guard_give();
+    s_log_gen++;   // not log_changed(): a clear does not re-mirror to the card
 
     // The QRZ/eQSL/LoTW upload cursors are record counts into this log; with
     // the log gone they must go back to 0 or every QSO logged after the clear
@@ -1749,7 +1825,9 @@ static int import_ex_admitted(const char *adif_text, adif_import_result_t *res)
     if (existing) {
         FILE *rf = fopen(FILE_PATH, "r");
         if (rf) {
-            char line[512];
+            // Whole records: at 512 a longer one was not seen here, so importing
+            // the same file again logged it twice (T259). One import at a time.
+            static EXT_RAM_BSS_ATTR char line[ADIF_RECORD_MAX_BYTES];
             while (n_existing < cap && fgets(line, sizeof(line), rf)) {
                 if (!strstr(line, "<EOR>")) continue;
                 key_t *k = &existing[n_existing];
@@ -1771,7 +1849,9 @@ static int import_ex_admitted(const char *adif_text, adif_import_result_t *res)
     }
 
     int added = 0;
-    char norm[512];
+    // A whole record (T259): at 512 a longer one, also from our own log, could not
+    // be restored. Runs under the storage guard, so one user at a time.
+    static EXT_RAM_BSS_ATTR char norm[ADIF_RECORD_MAX_BYTES];
 
     while (cursor < end) {
         const char *eor = find_ci(cursor, end, "<eor>");
@@ -1870,7 +1950,7 @@ static int import_ex_admitted(const char *adif_text, adif_import_result_t *res)
         if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
         s_count += added;
         if (s_lock) xSemaphoreGive(s_lock);
-        sd_archive_mark_adif_dirty();
+        log_changed();
     }
     ESP_LOGI(TAG, "ADIF import: %d found, %d added, %d duplicate, %d unreadable; log now has %d",
              res->found, res->added, res->duplicate, res->unreadable, s_count);
@@ -1943,7 +2023,9 @@ static int import_update_guarded(const char *adif_text, adif_import_result_t *re
     const char *eoh = find_ci(adif_text, end, "<eoh>");
     if (eoh) cursor = eoh + 5;
 
-    char norm[512];
+    // A whole record (T259): at 512 a longer one, also from our own log, could not
+    // be restored. Runs under the storage guard, so one user at a time.
+    static EXT_RAM_BSS_ATTR char norm[ADIF_RECORD_MAX_BYTES];
     while (cursor < end && ks.n < n_eor) {
         const char *eor = find_ci(cursor, end, "<eor>");
         if (!eor) break;
@@ -1997,7 +2079,11 @@ static int import_update_guarded(const char *adif_text, adif_import_result_t *re
 static bool admit_rewrite(size_t need, const char *what)
 {
     spiffs_guard_take();
-    if (spiffs_guard_reserve(need)) return true;
+    // A file takes more flash than its bytes (page headers + index pages), and
+    // above about 175 KB that is more than the guard's margin: rewrites were admitted
+    // and then ran out part way (host replay 2026-12-29, 15 cases; the log
+    // itself is not touched by that). With 1/24 extra: none.
+    if (s_mounted && spiffs_guard_reserve(need + need / 24)) return true;
     spiffs_guard_give();
     ESP_LOGE(TAG, "%s refused - the log storage cannot take %u B now; log unchanged",
              what, (unsigned)need);
@@ -2169,7 +2255,7 @@ int adif_log_export_activation(const char *sig_info, char *out_path, size_t out_
         ESP_LOGE(TAG, "activation export: cannot create %s", path);
         return -1;
     }
-    fprintf(out, "<ADIF_VER:5>3.1.4 <PROGRAMID:13>QMX-Panadapter <EOH>\n");
+    fputs(ROT_ARC_HEADER, out);
 
     char needle[40];
     snprintf(needle, sizeof(needle), "<MY_SIG_INFO:%u>%s",
@@ -2281,7 +2367,13 @@ static bool rio_close(void *c, void *h)
     x->f = NULL;
     return ok;
 }
-static long rio_size(void *c, int w)               { (void)c; return file_size(rio_path(w)); }
+static long rio_size(void *c, int w)
+{
+    (void)c;
+    long n = file_size(rio_path(w));
+    // Only ENOENT authorizes relinking a missing archive.
+    return n < 0 && errno != ENOENT ? -2 : n;
+}
 static bool rio_remove(void *c, int w)             { (void)c; return remove(rio_path(w)) == 0; }
 static bool rio_rename(void *c)                    { (void)c; return rename(TMP_LOG, FILE_PATH) == 0; }
 static bool rio_trunc(void *c, int w, long len)    { (void)c; return w == ROT_ARC && truncate(rio_path(w), len) == 0; }
@@ -2314,6 +2406,22 @@ static uint32_t lowest_sent_cursor(void)
     return m;
 }
 
+// Keep any subsequent writer from creating a new log over an interrupted
+// swap, even when rename fails without an actual power loss.
+static void rotate_guarded(const rot_io_t *io, uint32_t maxr, rot_result_t *r)
+{
+    spiffs_guard_take();
+    if (cut_pending_fragment(NULL)) {
+        rot_run(io, maxr, r);
+        if (r->status == ROT_IO && file_size(FILE_PATH) < 0 && file_size(TMP_LOG) >= 0)
+            s_mounted = false;
+    } else {
+        r->status = ROT_FULL;
+        ESP_LOGW(TAG, "rotation: a partial record could not be cut first");
+    }
+    spiffs_guard_give();
+}
+
 int adif_log_rotate(const char *arc_path)
 {
     if (!s_mounted || s_repair_from_card || !arc_path) return 0;
@@ -2333,10 +2441,7 @@ int adif_log_rotate(const char *arc_path)
                         rio_relinked };
         s_rio_arc = arc_path;
         int64_t t0 = esp_timer_get_time();
-        spiffs_guard_take();
-        if (cut_pending_fragment(NULL)) rot_run(&io, maxr, &r);
-        else { r.status = ROT_FULL; ESP_LOGW(TAG, "rotation: a partial record could not be cut first"); }
-        spiffs_guard_give();
+        rotate_guarded(&io, maxr, &r);
         // ⛔ AT THE WALL THE REWRITE IS REFUSED AT EVERY BOOT. Measured
         // (tools/spiffs_host, WALL=1): a 404 KB log with both diag logs on
         // flash, refused 3 of 3 boots; dropping only diag.0.log did not help;
@@ -2359,9 +2464,7 @@ int adif_log_rotate(const char *arc_path)
                 }
                 ESP_LOGW(TAG, "rotation: refused at the wall - diag logs copied to the card and dropped, %d/64 gc passes; retrying", ok);
                 memset(&r, 0, sizeof r);
-                spiffs_guard_take();
-                if (cut_pending_fragment(NULL)) rot_run(&io, maxr, &r);
-                spiffs_guard_give();
+                rotate_guarded(&io, maxr, &r);
             }
         }
         for (int i = 0; i < 4; i++) if (s_rio[i].f) { fclose(s_rio[i].f); s_rio[i].f = NULL; }
@@ -2376,7 +2479,10 @@ int adif_log_rotate(const char *arc_path)
     // Read by adif_log_worked_index_sync(), which runs right after this.
     s_rot_mismatch = (r.status == ROT_MISMATCH);
     int moved = 0;
-    if (r.status == ROT_DONE || r.relinked) {
+    if (!s_mounted) {
+        ESP_LOGE(TAG, "rotation: log swap incomplete - restart to recover qso.tmp");
+        ui_toast("Log swap incomplete - restart to recover the log");
+    } else if (r.status == ROT_DONE || r.relinked) {
         if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
         s_count = 0;
         s_worked_count = s_idx_count;
@@ -2384,7 +2490,7 @@ int adif_log_rotate(const char *arc_path)
         if (s_lock) xSemaphoreGive(s_lock);
         load_from_file();                          // count, pairs, s_archived from the new header
         settings_shift_upload_cursors(s_archived);
-        sd_archive_mark_adif_dirty();
+        log_changed();
         moved = (int)r.rotated;
     }
     if (s_upload_mx) xSemaphoreGive(s_upload_mx);
@@ -2736,6 +2842,18 @@ void adif_log_restore_lost_from_sd(void)
     s_repair_from_card = false;
     bool was_lost = s_log_lost;
     s_log_lost = false;
+    if (!was_lost && s_arc_bytes != 0) {
+        // A verified rotation can be promoted before the SD mirror catches
+        // up. Its old header may differ in length after an upgrade. Importing
+        // the entire stale mirror would put archived records back on flash.
+        long bytes = 0;
+        uint32_t records = 0;
+        if (!sd_archive_archive_info(&bytes, &records) || bytes != (long)s_arc_bytes ||
+            records != s_archived || !sd_archive_adif_has_archive_prefix(false, bytes)) {
+            ESP_LOGW(TAG, "recovered log: skipping automatic merge of a missing or stale mirror");
+            return;
+        }
+    }
     adif_import_result_t r;
     int added = adif_log_import_from_sd(&r);
     if (added < 0 || (was_lost && added == 0)) {

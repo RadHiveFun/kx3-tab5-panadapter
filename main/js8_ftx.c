@@ -351,3 +351,21 @@ bool js8_ftx_frame_text(char *out, size_t out_len)
     out[take] = '\0';
     return true;
 }
+
+bool js8_ftx_text_so_far(char *out, size_t out_len, bool *first)
+{
+    if (out && out_len) out[0] = '\0';
+    if (!s_run.active || !out || out_len == 0) return false;
+    const int idx = s_run.sent;
+    if (idx < 0 || idx >= s_run.total) return false;
+
+    size_t n = 0;
+    for (int i = 0; i <= idx; i++) n += (size_t)s_run.used[i];
+    const size_t len = strlen(s_run.text);
+    if (n > len || idx == s_run.total - 1) n = len;
+    if (n >= out_len) n = out_len - 1;
+    memcpy(out, s_run.text, n);
+    out[n] = '\0';
+    if (first) *first = (idx == 0);
+    return true;
+}

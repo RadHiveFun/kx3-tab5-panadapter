@@ -16,8 +16,16 @@ bool qmx_prompt_gate_tick(qmx_prompt_gate_t *g, bool boot_complete,
         g->boot_ms   = now_ms;
     }
 
-    // WiFi off entirely, or associated: settled either way.
-    bool settled = !wifi_enabled || wifi_connected;
+    /* WiFi off entirely is settled at once. Connected (= has an IP) counts only
+     * after QMX_PROMPT_IP_SETTLE_MS, so the address is on screen first. */
+    if (!wifi_connected) {
+        g->ip_seen = false;
+    } else if (!g->ip_seen) {
+        g->ip_seen = true;
+        g->ip_ms   = now_ms;
+    }
+    bool settled = !wifi_enabled ||
+                   (g->ip_seen && (uint32_t)(now_ms - g->ip_ms) >= QMX_PROMPT_IP_SETTLE_MS);
 
     // ... or it has had long enough and is not going to. Wrap-safe subtraction:
     // the difference of two uint32 tick counts is correct across the 49.7-day

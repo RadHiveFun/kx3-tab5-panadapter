@@ -89,7 +89,7 @@ typedef struct {
  * This firmware did precisely that until 2026-09-19: WSPR_TX_DEFAULT_FREQ_HZ,
  * unconditionally, on every burst. The operator spotted it from the receive
  * list - "I had a feeling that all users were using the same tx tone" - and he
- * was right: every QMX Panadapter beacon in the world was on the same 6 Hz.
+ * was right: every QRP-Atlas beacon in the world was on the same 6 Hz.
  *
  * ⛔ WSJT-X DOES NOT DO THIS, AND THAT IS NOT A COUNTER-ARGUMENT. There you pick
  * the Tx tone by double-clicking the waterfall and it stays put, which works

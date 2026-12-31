@@ -483,7 +483,6 @@ static void tone_label_cb(lv_event_t *e)
     settings_set_wspr_tx_tone_hz(0);
     ESP_LOGI(TAG, "WSPR TX tone released - a fresh random tone every burst again");
     tx_tone_label_refresh();
-    ui_toast("WSPR TX tone: random again");
 }
 
 /* ---- TX tone picker ------------------------------------------------------
@@ -810,7 +809,6 @@ static void clear_spots_cb(lv_event_t *e)
         wspr_spots_clear();
         if (s_lbl_clr) lv_label_set_text(s_lbl_clr, "Flush");
         ESP_LOGI(TAG, "WSPR decode list cleared by the operator");
-        ui_toast("Decodes cleared");
         return;
     }
     s_clr_armed_us = now;
@@ -1478,6 +1476,15 @@ static void tx_toggle_cb(lv_event_t *e)
         return;
     }
 
+    /* The SWR latch blocks every TX. A tap clears it, as on the FT8 page, and
+     * leaves transmit OFF: the operator checks the antenna, then switches on. */
+    if (ft8_tx_swr_tripped(NULL)) {
+        ESP_LOGI(TAG, "SWR trip indicator tapped - clearing latch, WSPR TX off");
+        ft8_tx_clear_swr_trip();
+        settings_set_wspr_tx_en(false);
+        return;
+    }
+
     /* TX ON must describe a schedule that can actually transmit. A persisted
      * "Receive only" count used to let this button turn blue and count forever
      * while tx_possible stayed false in the scheduler. The press itself is an
@@ -1633,6 +1640,14 @@ static char s_rx_mode_before[12] = { 0 };
 
 static void wspr_claim_mode(void)
 {
+    /* QDX: there is no mode to claim. It cannot be SET to a mode (MD writes
+     * are not on its allowlist), and in IQ mode its I/Q is the same whatever
+     * it reports - Mark decoded WSPR with the label on USB (test build 3,
+     * 2026-11-24). What he saw was the LABEL stuck on USB after entering the
+     * page from the web: cat.c shows DiGi on this page only when the radio's
+     * mode digit changes, and a QDX in USB never changes it. So set the label
+     * here, and queue nothing. */
+    if (cat_is_qdx()) { ui_update_mode("DiGi"); return; }
     const char *now = cat_get_mode_str();
     if (!now || !now[0]) return;                  /* CAT has not answered yet */
     if (strstr(now, "DiGi") || strstr(now, "DIG")) return;   /* already there */
@@ -1645,6 +1660,12 @@ static void wspr_claim_mode(void)
 
 static void wspr_release_mode(void)
 {
+    /* QDX: give the label back to what the radio says (see wspr_claim_mode). */
+    if (cat_is_qdx()) {
+        const char *now = cat_get_mode_str();
+        if (now && now[0]) ui_update_mode(now);
+        return;
+    }
     if (!s_rx_mode_before[0]) return;
     char want[sizeof(s_rx_mode_before)];
     snprintf(want, sizeof(want), "%s", s_rx_mode_before);
@@ -1691,7 +1712,8 @@ static void arm_dial_push(const char *why)
  *   = 53 + 9 single spaces = 62. Full. Nothing more fits.
  *
  * Consequences worth knowing before editing this:
- *  - GRID is 4 because WSPR_SPOT_GRID_MAX is 5. A 6-char grid cannot arrive.
+ *  - GRID is 4. A type 3 message brings 6; the row shows the first 4 and the
+ *    distance uses all 6.
  *  - KM is 5 because the antipode is ~20000 km.
  *  - DRIFT is headed DRF: the word is 5 characters and the data is 3, and
  *    since ONE format string serves header and rows the column would have to
@@ -1852,7 +1874,9 @@ static void fmt_row(char *out, size_t n, const wspr_spot_t *sp, const char *utc)
     char sch[2] = { wspr_rx_mark_for_freq(sp->freq_hz, sp->cycle_utc), 0 };
     if (!sch[0]) sch[0] = ' ';
 
-    snprintf(out, n, ROW_FMT, sch, utc, sp->call, sp->grid, country_field(sp),
+    char grid4[W_GRID + 1];
+    snprintf(grid4, sizeof(grid4), "%.*s", W_GRID, sp->grid);
+    snprintf(out, n, ROW_FMT, sch, utc, sp->call, grid4, country_field(sp),
              bnd ? bnd : "", pwr, snr, hz, drift, dt, km);
 }
 
@@ -2943,7 +2967,7 @@ void wspr_screen_view_tick(void)
             /* ⚠ AND NOT RIGHT AFTER ANY RETUNE OF THE PAGE'S DIAL. Only the
              * entry push armed the settle below, so every band hop (and the
              * web's wspr_dial_hz) logged a false mismatch 5 ms after its own
-             * FA write: 708 of them in Mark N8MH's logs (2026-12-06), one
+             * FA write: 708 of them in Mark N8MH's QDX logs (2026-12-06), one
              * per hop, every one "old band vs new band". Arm the settle when
              * the page's dial CHANGES, whoever changed it. */
             static uint32_t s_seen_want = 0;

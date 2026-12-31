@@ -3,7 +3,9 @@
 #include "tx_band_guard.h"
 #include "tx_subnet.h"      /* T206 - the TX interlock, consulted before the band guard */
 #include "cw_txq.h"
+#include "qdx_cw_tx.h"   /* QDX CW: the Tab5 is the keyer (no KY, no KS, no TB) */
 #include "util/cat_restore.h"   // what the band scan sends to undo itself
+#include "net/mdns_svc.h"       // QDX: qdx.local follows the identified radio
 
 #include <string.h>
 #include <stdarg.h>
@@ -36,6 +38,12 @@
 #include "kx3_port.h"
 #include "kx3_control_protocol.h"
 #include "kx3_cw.h"
+#include "cat_identity_parse.h"   // VN; -> QMX / QDX
+#include "cat_rx_policy.h"        // which replies a QDX may deliver
+#include "cat_transport_policy.h" // what a QDX may be sent
+#include "rx_audio.h"              // QDX AGC ceiling
+#include "audio.h"                 // QDX TX: monitor, floor re-seed after a burst
+#include "qdx_model.h"             // QDX TX: the operator-set model's bands
 
 static const char *TAG = "cat";
 
@@ -64,6 +72,7 @@ static bool kx3_frequency_valid(uint32_t hz)
 
 static volatile bool s_kx3_transmitting = false;
 static volatile bool s_kx3_cw_owned = false;
+static volatile bool s_kx3_update_held;
 static volatile bool s_kx3_cw_abort = false;
 static volatile bool s_kx3_split_or_xit = false;
 static volatile uint32_t s_kx3_tx_state_seq = 0;
@@ -296,6 +305,75 @@ static volatile int64_t s_kx3_if_seen_us = 0;
 static volatile int64_t s_kx3_tb_seen_us = 0;
 static void kx3_cw_reset(void);
 
+/* QDX receive support (ported from Mark Hammond N8MH's QDX port, receive part).
+ * s_radio_type is written by the RX task (VN; reply) and by link_task (reset). */
+static volatile cat_radio_type_t s_radio_type = CAT_RADIO_UNKNOWN;
+/* True from link-up until the VN; wait ends: FA/MD/FW replies are dropped
+ * (stale replies from the dead link). Written by link_task, read by RX. */
+static volatile bool s_identifying = false;
+cat_radio_type_t cat_radio_type(void) { return s_radio_type; }
+bool cat_is_qdx(void) { return !KX3_PORT_RECEIVE_ONLY && s_radio_type == CAT_RADIO_QDX; }
+static volatile uint32_t s_link_gen = 0;
+uint32_t cat_link_gen(void) { return s_link_gen; }
+/* The attached radio's name for user-visible text: "QMX", "QDX", or "radio"
+ * before one is identified ("your radio will need a power cycle" reads right).
+ * From Mark Hammond N8MH's M5c (7fdfb9bd), 2026-11-28. Product names
+ * ("QRP-Atlas") and text for QMX-only features keep "QMX". */
+const char *cat_radio_name(void)
+{
+#if KX3_PORT_RECEIVE_ONLY
+    return "KX3";
+#endif
+    return s_radio_type == CAT_RADIO_QDX ? "QDX"
+         : s_radio_type == CAT_RADIO_QMX ? "QMX" : "radio";
+}
+
+/* ⭐ A QDX IN IQ MODE (Q9 1;) IS ZERO-IF: its LO sits on the VFO, so hum and LO
+ * noise land on the dial. MEASURED by Mark against WWV, 2026-11-17 (WWV on
+ * 10.000 MHz was drawn at 9.988 when the display assumed a 12 kHz IF). His
+ * "option 1": tune the QDX VFO 12 kHz BELOW the dial. The I/Q then has a true
+ * 12 kHz IF, the same geometry as a QMX, and nothing downstream changes.
+ * Applied in exactly two places: the FA write (set_frequency_from) and the FA
+ * parse (process_cat_message). A QMX gets 0, so its bytes are unchanged. */
+#define QDX_VFO_OFFSET_HZ 12000u
+static inline uint32_t radio_vfo_offset_hz(void)
+{
+    return s_radio_type == CAT_RADIO_QDX ? QDX_VFO_OFFSET_HZ : 0u;
+}
+/* First FA of a QDX link = its power-up frequency: take it as the dial and
+ * move the VFO below it. Not done when the QDX was already in IQ mode (a USB
+ * re-plug inside one power-up), or the dial would walk 12 kHz down per re-plug. */
+static volatile bool     s_qdx_align_pending = false;
+static volatile uint32_t s_qdx_align_dial_hz = 0;  /* display held here until the VFO lands */
+/* The dial to go back to at plug-in, read before the first FA can overwrite
+ * the saved one. 0 = none. Used once, by the alignment below. */
+static volatile uint32_t s_qdx_restore_hz = 0;
+/* Dial-write readback check: the QDX refuses a frequency outside its own band
+ * table without saying so; the next FA reply shows it. */
+#define QDX_TUNE_VERIFY_MS 1500
+static volatile uint32_t s_qdx_tune_target_hz   = 0;  /* raw VFO value sent */
+static volatile uint32_t s_qdx_tune_dial_hz     = 0;
+static volatile int64_t  s_qdx_tune_deadline_us = 0;
+/* QDX transmit (Mark Hammond N8MH's QDX TX, 2026-11-18). While a burst holds
+ * the link the QDX is switched out of IQ mode (Q9 0) and tuned to the TRUE
+ * dial:
+ *   s_qdx_native      true from "Q9 0;" until IQ mode and the offset VFO are
+ *                     restored - the FA parser then hands raw replies to
+ *                     s_qdx_native_fa instead of adding the VFO offset;
+ *   s_qdx_native_fa   the last raw FA reply seen in that state;
+ *   s_qdx_tx_dial_ok  the dial the radio CONFIRMED (Q90 + FA readback) - the
+ *                     only dial cat_qdx_key_down() will key on;
+ *   s_qdx_key_permit  true only for the one "TX;" write in cat_qdx_key_down(),
+ *                     after its band checks passed (cat_tx's key window);
+ *   s_qdx_keyed       from an accepted TX; to its RX; - render and the CW
+ *                     decoder pause on it (cat_qdx_keyed). */
+static volatile bool     s_qdx_native     = false;
+static volatile uint32_t s_qdx_native_fa  = 0;
+static volatile uint32_t s_qdx_tx_dial_ok = 0;
+static volatile bool     s_qdx_key_permit = false;
+static volatile bool     s_qdx_keyed      = false;
+bool cat_qdx_keyed(void) { return s_qdx_keyed; }
+
 /* ⭐ THE ONE PLACE A CAT COMMAND LEAVES THIS FIRMWARE (T46).
  *
  * Every write to the radio goes through here. Before 2026-10-21 this file made
@@ -415,6 +493,16 @@ static esp_err_t cat_tx(const void *data, size_t len, uint32_t timeout_ms)
 {
     cdc_acm_dev_hdl_t dev = s_cdc_dev;
     if (!dev) return ESP_ERR_INVALID_STATE;
+    /* ⛔ An identified QDX may be sent ONLY its allowlist, plus "TX;" while
+     * cat_qdx_key_down() holds the key window open (after its band checks).
+     * A QMX and an unidentified radio are not checked here - their path is
+     * unchanged. */
+    if (s_radio_type == CAT_RADIO_QDX && !cat_transport_policy_qdx_allows(data, len) &&
+        !cat_transport_policy_qdx_allows_key(data, len, s_qdx_key_permit)) {
+        ESP_LOGW(TAG, "QDX: refused CAT write '%.*s'", (int)(len > 24 ? 24 : len),
+                 (const char *)data);
+        return ESP_ERR_NOT_ALLOWED;
+    }
     tx_hist_note(data, len);
     return cdc_acm_host_data_tx_blocking(dev, (const uint8_t *)data, len, timeout_ms);
 }
@@ -611,6 +699,8 @@ static volatile int s_rf_gain = -1;
 static volatile int s_split_readback = -1;
 static char   s_q9_resp[16] = {0};  // last Q9 (IQ mode) response, e.g. "Q91;"
 static size_t s_q9_resp_len = 0;
+static char   s_lc_resp[48] = {0};  // last LC (radio display) response, T254
+static volatile size_t s_lc_resp_len = 0;
 static volatile bool s_iq_mode_confirmed = false;  // true once Q9; readback confirms IQ mode ON
 static volatile uint32_t s_vn_answers = 0;         // VN; replies seen - link-up waits on it
 // A failed handshake is re-checked before the banner goes up - see iq_recheck().
@@ -805,8 +895,16 @@ bool cat_radio_has_band(const char *name)
     if (n <= 0 || !b) return true;        /* not known yet - allow all */
     /* .name is a fixed char array in cat_band_entry_t, never a pointer, so
      * there is nothing to null-check here - GCC 12+ rejects the attempt. */
-    for (int i = 0; i < n; i++)
-        if (strcmp(b[i].name, name) == 0) return true;
+    /* The radio's list says "20", never "20m". The beacon tab asked for "20m"
+     * and so dimmed and refused all its rows on every radio (v2.4.0, v2.4.1).
+     * A trailing m on either side is ignored, so no caller can repeat that. */
+    size_t want = strlen(name);
+    if (want > 1 && (name[want - 1] == 'm' || name[want - 1] == 'M')) want--;
+    for (int i = 0; i < n; i++) {
+        size_t have = strlen(b[i].name);
+        if (have > 1 && (b[i].name[have - 1] == 'm' || b[i].name[have - 1] == 'M')) have--;
+        if (have == want && strncmp(b[i].name, name, want) == 0) return true;
+    }
     return false;
 }
 static uint64_t s_last_tx_us = 0;   // for rate-limiting cat_set_frequency
@@ -1009,6 +1107,10 @@ void cat_request_rit_hz(int hz)
         ESP_LOGW(TAG, "RIT %+d Hz refused: the CW transmit offset (split) is engaged", hz);
         return;
     }
+    if (hz != 0 && cat_is_qdx()) {
+        ESP_LOGW(TAG, "RIT %+d Hz refused: not available on a QDX", hz);
+        return;
+    }
     if (hz >  CAT_RIT_MAX_HZ) hz =  CAT_RIT_MAX_HZ;
     if (hz < -CAT_RIT_MAX_HZ) hz = -CAT_RIT_MAX_HZ;
     s_pending_rit_hz = hz;
@@ -1025,7 +1127,27 @@ void cat_request_mode(const char *mode)
              mode ? mode : "null");
     return;
 #else
-    s_pending_mode_digit = hamlib_mode_to_digit(mode);
+    const char d = hamlib_mode_to_digit(mode);
+    /* QDX: the radio cannot be SET to a mode (MD writes are refused) and its
+     * I/Q is the same in every mode, so the mode that matters is the one the
+     * Tab5 demodulates: rx_audio follows ui_get_mode_str() on a QDX. One place
+     * for every caller - mode popup, keypad, CW page, web, memories, spots.
+     * Design after Mark Hammond N8MH (c3d085d6, b527e996). TUNE and FM have no
+     * Tab5 demodulator and are dropped, as the radio would have dropped them. */
+    if (s_radio_type == CAT_RADIO_QDX) {
+        const char *m = NULL;
+        switch (d) {
+        case '1': m = "LSB";  break;
+        case '2': m = "USB";  break;
+        case '3': case '7': m = "CW"; break;
+        case '5': m = "AM";   break;
+        case '6': case '9': m = "DiGi"; break;
+        default: break;
+        }
+        if (m) { ESP_LOGI(TAG, "QDX: Tab5 demodulator -> %s", m); ui_update_mode(m); }
+        return;
+    }
+    s_pending_mode_digit = d;
 #endif
 }
 
@@ -1278,17 +1400,26 @@ void cat_request_keyer_wpm(uint16_t wpm)
      * would be invented, and an invented ceiling silently refusing a speed
      * the radio would have accepted is worse than letting the radio answer
      * for itself. The read-back below is what the surfaces then show. */
+    /* QDX: no KS - the Tab5 keys a QDX itself (qdx_cw_tx.c) and keeps the
+     * speed. Not saved: a reboot is back to QDX_CW_TX_WPM_DEF. */
+    if (cat_is_qdx()) { qdx_cw_tx_set_wpm((int)wpm); return; }
     s_pending_keyer_p1 = (uint32_t)wpm + 1;
 }
 
 void cat_query_keyer_wpm(void)
 {
+    if (cat_is_qdx()) return;   /* a QDX has no KS; the speed is the Tab5's */
     s_keyer_query_pending = true;
 }
 
 /* ⚠ The PADDLE speed, also while the radio is at the send speed (F36) - every
- * surface that shows or steps "WPM" means the paddle. */
-int cat_get_keyer_wpm(void) { return s_cw_speed.over ? s_cw_speed.key_wpm : s_keyer_wpm; }
+ * surface that shows or steps "WPM" means the paddle. A QDX has no paddle: the
+ * speed is the Tab5's own Morse keyer (qdx_cw_tx.c). */
+int cat_get_keyer_wpm(void)
+{
+    if (cat_is_qdx()) return qdx_cw_tx_wpm();
+    return s_cw_speed.over ? s_cw_speed.key_wpm : s_keyer_wpm;
+}
 
 void cat_query_af_gain(void)
 {
@@ -1388,7 +1519,13 @@ bool cat_get_vox_disabled(void) { return s_vox_disabled; }
 
 bool cat_qmx_fw_at_least(int major, int minor, int patch)
 {
+#if KX3_PORT_RECEIVE_ONLY
+    return false;
+#endif
     if (s_qmx_fw[0] == '\0') return false;
+    /* A QDX answers VN1_06; or VN1_05_003; - a QDX version, not a QMX one.
+     * Without this a three-part QDX version would open QMX 1_04+ features. */
+    if (s_radio_type == CAT_RADIO_QDX) return false;
     int maj = 0, min = 0, pat = 0;
     if (sscanf(s_qmx_fw, "%d_%d_%d", &maj, &min, &pat) != 3) return false;
     if (maj != major) return maj > major;
@@ -1505,6 +1642,9 @@ bool cat_request_cw_send(const char *text)
                              "KX3 CW", s_kx3_cw_error, sizeof(s_kx3_cw_error))) return false;
 #endif
     if (!text || !text[0]) return true;
+    /* QDX: no KY - the text is keyed as audio Morse by qdx_cw_tx.c, which
+     * keys through cat_qdx_key_down() (QDX model bands + band guard). */
+    if (cat_is_qdx()) return qdx_cw_tx_push(text);
     /* F36: the speed may have been turned on the radio since the last read, and
      * it is the one to restore. The query goes out before the queue drains. */
     if (settings_get_cw_send_wpm() && !s_cw_speed.over) s_keyer_query_pending = true;
@@ -1524,6 +1664,7 @@ bool cat_request_cw_send(const char *text)
 
 int cat_cw_send_cancel(void)
 {
+    if (cat_is_qdx()) return qdx_cw_tx_cancel();   /* stops the element too, unlike KY */
     portENTER_CRITICAL(&s_cw_send_mux);
     int n = cw_txq_cancel(&s_cw_txq);
 #if KX3_PORT_RECEIVE_ONLY
@@ -1537,17 +1678,32 @@ int cat_cw_send_cancel(void)
 
 int cat_cw_send_queued(void)
 {
+    if (cat_is_qdx()) return qdx_cw_tx_queued();
     portENTER_CRITICAL(&s_cw_send_mux);
     int n = cw_txq_queued(&s_cw_txq);
     portEXIT_CRITICAL(&s_cw_send_mux);
     return n;
 }
 
-int  cat_get_cw_tx_remaining(void) { return s_cw_tx_remaining; }
+int  cat_get_cw_tx_remaining(void)
+{
+    /* QDX: no TB - report "still sending" from the Tab5's own keyer. */
+    if (cat_is_qdx()) {
+        if (!qdx_cw_tx_keyed()) return 0;
+        int q = qdx_cw_tx_queued();
+        return q > 9 ? 9 : (q < 1 ? 1 : q);
+    }
+    return s_cw_tx_remaining;
+}
+
+bool cat_cw_page_active(void) { return s_cw_poll_active; }
 
 void cat_cw_poll_set_active(bool active)
 {
     s_cw_poll_active = active;
+    /* QDX: the CW decoder is a consumer of rx_audio's chain (cw_rx.c), and the
+     * chain may be asleep with no listener - same wake as RTTY's. */
+    if (active) rx_audio_wake();
     if (!active) {
         s_cw_tx_remaining = -1;   // stale TX-progress must not linger
         /* Leaving the CW page stops what has not been keyed yet. Typed-ahead
@@ -1649,6 +1805,18 @@ esp_err_t cat_send_external_cmd(const char *cmd, int sockfd, char *err, size_t e
                  k.verb, (unsigned long)lo, cmd);
     }
     return cat_send_raw_cmd("%s", cmd);
+}
+
+/* PC has 0.1 W steps. At a low Max. PA voltage the radio transmits and PC
+ * still reads 0: 1.3 V (the 0.10 W step) gave PC00 with SW151, measured on
+ * bench1 2026-12-23, and PSK31 aborted with "set SSB Input to USB" (Bryan
+ * N0LUF). At 8.5 V a PSK31 over read 0.6 W; 5.0 V leaves about 0.2 W.
+ * A zero reading proves a fault only with a bare SW (radio in receive), an
+ * unknown PA voltage, or 5.0 V and up. */
+bool cat_zero_power_is_no_rf(float swr)
+{
+    const int pa = cat_get_pa_voltage_x10();
+    return swr < 0 || pa < 0 || pa >= 50;
 }
 
 esp_err_t cat_query_power_swr(float *power_w, float *swr)
@@ -1851,6 +2019,24 @@ bool cat_kx3_is_transmitting(void)
     return s_kx3_transmitting;
 }
 
+bool cat_kx3_update_hold(void)
+{
+    taskENTER_CRITICAL(&s_kx3_pending_mux);
+    bool ok = !s_kx3_update_held && !cat_kx3_rx_blocked_by_tx() && !cat_kx3_cw_busy();
+    if (ok) s_kx3_update_held = true;
+    taskEXIT_CRITICAL(&s_kx3_pending_mux);
+    return ok;
+}
+
+void cat_kx3_update_release(void)
+{
+    taskENTER_CRITICAL(&s_kx3_pending_mux);
+    s_kx3_update_held = false;
+    taskEXIT_CRITICAL(&s_kx3_pending_mux);
+}
+
+bool cat_kx3_update_held(void) { return s_kx3_update_held; }
+
 bool cat_kx3_rx_blocked_by_tx(void)
 {
     return s_kx3_tx_bench_active || s_kx3_transmitting || s_force_rx_pending;
@@ -1954,7 +2140,7 @@ static esp_err_t kx3_tx_bench_begin_with_watchdog(int64_t watchdog_us,
     bool key_attempted = false;
     taskENTER_CRITICAL(&s_kx3_pending_mux);
     bool cw_busy = cat_kx3_cw_busy();
-    bool busy = cw_busy || s_kx3_tx_bench_active;
+    bool busy = cw_busy || s_kx3_tx_bench_active || s_kx3_update_held;
     if (!busy) {
         s_kx3_tx_boundary_us = esp_timer_get_time();
         s_kx3_tx_bench_active = true;
@@ -2270,7 +2456,7 @@ static void handle_cdc_event(const cdc_acm_host_dev_event_data_t *event, void *u
          *
          * 2026-12-06, CAUSE FOUND: stock in_xfer_cb() returned after the
          * error and never polled IN again, so receive was dead by
-         * construction. Mark N8MH's radio proved it: 3 queued "Q91" replies
+         * construction. Mark N8MH's QDX proved it: 3 queued "Q91" replies
          * arrived at once on reopen. apply_cdc_acm_in_error_rearm.ps1 now
          * re-arms the poll right after this callback returns; the watchdog
          * stays as the backstop for a re-arm that fails or is rate-limited. */
@@ -2712,6 +2898,25 @@ static void process_cat_message(const char *msg, size_t len)
     }
 #endif
 
+    /* A QDX may deliver only replies to commands it is allowed to be sent
+     * (cat_rx_policy.c), so it can never drive a QMX-only parser below. */
+    if (s_radio_type == CAT_RADIO_QDX && !cat_rx_policy_qdx_admits(msg, len))
+        return;
+    /* ⛔ NO FA/MD/FW STATE BEFORE WE KNOW WHICH RADIO IS TALKING.
+     * At link-up the radio's IN FIFO can still hold replies to polls sent
+     * while the old link was dead. Read as UNKNOWN (= QMX path) they were
+     * taken at face value: a QDX's raw VFO became the dial 12 kHz low, its
+     * IQ-mode MD3 became CW, and both were written to band memory - Mark
+     * N8MH 2026-12-06: "band memory: 7074000 Hz band -> 7026600 Hz LSB",
+     * "Mode = CW", "left CW - cleared the decoded line", 100 ms before VN
+     * identified the QDX. The poll asks again within 150 ms of start-up. */
+    if (s_identifying && len >= 2 &&
+        ((msg[0] == 'F' && (msg[1] == 'A' || msg[1] == 'W')) ||
+         (msg[0] == 'M' && msg[1] == 'D'))) {
+        ESP_LOGI(TAG, "link-up: dropped '%.*s' - radio not identified yet",
+                 (int)(len > 16 ? 16 : len), msg);
+        return;
+    }
     // TB: decoded CW from the radio's own decoder. First, because it is the
     // only response whose payload is arbitrary text - it can legitimately
     // contain the punctuation the QMX decodes (? . , " ` ( ) + - : @ $ < ! >),
@@ -2773,6 +2978,72 @@ static void process_cat_message(const char *msg, size_t len)
             }
             freq_hz = freq_hz * 10 + (d - '0');
         }
+        if (s_radio_type == CAT_RADIO_QDX && s_qdx_native) {
+            /* QDX TX: out of IQ mode the VFO IS the dial. Hand the raw reply
+             * to cat_qdx_tx_enter() and leave the display alone - the burst
+             * is short and the dial is unchanged. */
+            s_qdx_native_fa = freq_hz;
+            return;
+        }
+        if (s_radio_type == CAT_RADIO_QDX) {
+            /* QDX: the reply is the raw VFO, kept QDX_VFO_OFFSET_HZ below the
+             * dial. Convert to the dial; everything below works in dial terms. */
+            const uint32_t raw = freq_hz;
+            uint32_t target = s_qdx_tune_target_hz;
+            if (target != 0) {
+                if (raw == target) {
+                    s_qdx_tune_target_hz = 0;
+                } else if (esp_timer_get_time() >= s_qdx_tune_deadline_us) {
+                    s_qdx_tune_target_hz = 0;
+                    s_qdx_align_dial_hz  = 0;
+                    uint32_t dial = s_qdx_tune_dial_hz;
+                    ESP_LOGW(TAG, "QDX did not accept %lu Hz (VFO %lu, reads %lu) - "
+                                  "outside its band table?", (unsigned long)dial,
+                             (unsigned long)target, (unsigned long)raw);
+                    char m[96];
+                    snprintf(m, sizeof m, "QDX did not accept %lu.%03lu MHz - outside "
+                             "its configured bands", (unsigned long)(dial / 1000000),
+                             (unsigned long)((dial / 1000) % 1000));
+                    ui_toast_ms(m, 6000);
+                }
+            }
+            if (s_qdx_align_pending) {
+                /* Power-up frequency: it IS the dial. Park the re-tune for
+                 * link_task (this RX task does not write to the pipe).
+                 *
+                 * A QDX powers up on its own firmware frequency, not on the
+                 * last one used (a QMX keeps its dial; Mark N8MH, 2026-12-02).
+                 * So go back to the saved dial instead, if the chosen QDX
+                 * model covers it. Only on a power-up: a QDX that was
+                 * already in IQ mode kept our dial and never gets here. */
+                uint32_t dial = raw;
+                const uint32_t want = s_qdx_restore_hz;
+                s_qdx_restore_hz = 0;
+                if (want && want != raw &&
+                    qdx_model_tx_band_ok(settings_get_qdx_model(), want, want)) {
+                    dial = want;
+                    ESP_LOGI(TAG, "QDX: powered up on %lu Hz, restoring the last dial %lu Hz",
+                             (unsigned long)raw, (unsigned long)want);
+                }
+                s_qdx_align_pending = false;
+                s_qdx_align_dial_hz = dial;
+                s_pending_freq_hz   = dial;
+                ESP_LOGI(TAG, "QDX: aligning - dial %lu Hz, VFO will be %lu Hz",
+                         (unsigned long)dial, (unsigned long)(dial - QDX_VFO_OFFSET_HZ));
+            } else {
+                freq_hz = raw + QDX_VFO_OFFSET_HZ;
+                uint32_t hold = s_qdx_align_dial_hz;
+                if (hold) {
+                    if (freq_hz == hold) {
+                        s_qdx_align_dial_hz = 0;
+                        ESP_LOGI(TAG, "QDX: aligned, VFO %lu Hz under dial %lu Hz",
+                                 (unsigned long)raw, (unsigned long)hold);
+                    } else {
+                        freq_hz = hold;   /* hold the display until the VFO lands */
+                    }
+                }
+            }
+        }
         if (freq_hz != s_last_freq_hz) {
             s_last_freq_hz = freq_hz;
             ESP_LOGI(TAG, "Freq = %lu Hz (%lu.%03lu MHz)",
@@ -2809,10 +3080,28 @@ static void process_cat_message(const char *msg, size_t len)
             ESP_LOGW(TAG, "Bad mode digit in MD response: '%c'", d);
             return;
         }
+        /* QDX firmware before 1.08 answers MD3 (CW) for its USB mode - QRP
+         * Labs 1_08: "CAT MD; correctly returns 2 for USB, 1 for LSB (was 3
+         * = CW)". A QDX has no CW receive mode, so read 3 as 2. Without this a
+         * QDX on fw 1.06 showed "CW" on the WSPR page (QDX test build 2, Mark
+         * 2026-11-23), and everything keyed on CW mode followed the label.
+         * Ported from Mark Hammond N8MH (9ff42918). */
+        if (s_radio_type == CAT_RADIO_QDX && d == '3') d = '2';
         static const char *kw_modes[] = {
             "?", "LSB", "USB", "CW", "FM", "AM", "DiGi", "CW-R", "TUNE", "DiGi-R"
         };
         const char *mode_str = kw_modes[d - '0'];
+        /* A QDX cannot be SET to a mode (MD writes are not on its allowlist)
+         * and carries digital audio as USB, so on the FT8/WSPR screens show
+         * DiGi rather than repainting "USB" over the screen's own label.
+         * Every other screen shows what the radio says. (Mark, 9ff42918.) */
+        if (s_radio_type == CAT_RADIO_QDX && d == '2') {
+            const ui_mode_t um = ui_mode_get();
+            if (um == UI_MODE_FT8 || um == UI_MODE_WSPR) mode_str = "DiGi";
+            /* The CW page pins the Tab5 demodulator to CW (cat_request_mode
+             * on a QDX); a link-up while it is open must not repaint USB. */
+            if (um == UI_MODE_CW) mode_str = "CW";
+        }
         if (d != s_last_mode_digit) {
             const bool was_cw = (s_last_mode_digit == '3' || s_last_mode_digit == '7');
             const bool is_cw  = (d == '3' || d == '7');
@@ -2883,10 +3172,12 @@ static void process_cat_message(const char *msg, size_t len)
          * reporting -1 and only showing the speed on a second load. */
         bool was_ready = s_cat_ready;
         s_cat_ready = true;
-        if (!was_ready) s_keyer_query_pending = true;
+        /* QMX only: the QDX has no keyer, and only the QMX poll_task drains it. */
+        if (!was_ready && s_radio_type != CAT_RADIO_QDX) s_keyer_query_pending = true;
         /* F36: the Tab5 restarted during a send, so the radio is still at the
-         * send speed. The idle path below puts the paddle speed back. */
-        uint8_t ks_restore = was_ready ? 0 : settings_get_cw_ks_restore();
+         * send speed. The idle path below puts the paddle speed back. A QDX has
+         * no radio-side keyer, so nothing to restore. */
+        uint8_t ks_restore = (was_ready || s_radio_type == CAT_RADIO_QDX) ? 0 : settings_get_cw_ks_restore();
         if (ks_restore && !s_cw_speed.over) {
             s_cw_speed = (cw_speed_t){ .over = true, .key_wpm = ks_restore - 1 };
             ESP_LOGI(TAG, "Keyer speed: restoring %d WPM after a restart", ks_restore - 1);
@@ -3061,7 +3352,20 @@ static void process_cat_message(const char *msg, size_t len)
         memcpy(s_qmx_fw, msg + 2, vlen);
         s_qmx_fw[vlen] = '\0';
         s_vn_answers++;
-        ESP_LOGI(TAG, "QMX firmware: %s", s_qmx_fw);
+        /* Identify on the first answer only. A later VN reply (the QMX path
+         * asks again) cannot re-type a radio mid-link. */
+        if (s_radio_type == CAT_RADIO_UNKNOWN) {
+            cat_identity_result_t id = cat_identity_parse_vn(msg, len);
+            if (id == CAT_IDENTITY_QDX)      s_radio_type = CAT_RADIO_QDX;
+            else if (id == CAT_IDENTITY_QMX) s_radio_type = CAT_RADIO_QMX;
+            /* qdx.local for a QDX, qmx.local for a QMX (Mark N8MH). Only an
+             * identified radio renames; an unplug leaves the name alone, so
+             * the QDX re-plug does not flicker it. */
+            if (s_radio_type != CAT_RADIO_UNKNOWN)
+                mdns_svc_set_radio(s_radio_type == CAT_RADIO_QDX);
+        }
+        ESP_LOGI(TAG, "%s firmware: %s", s_radio_type == CAT_RADIO_QDX ? "QDX" : "QMX",
+                 s_qmx_fw);
         // Re-evaluate 1_04+-gated drawer sections (AM mode, Tune button) now
         // that the version is known - the drawer may already have been built
         // (lazy, first-open) before VN; answered.
@@ -3099,6 +3403,14 @@ static void process_cat_message(const char *msg, size_t len)
         s_q9_resp_len = len < sizeof(s_q9_resp) ? len : sizeof(s_q9_resp) - 1;
         memcpy(s_q9_resp, msg, s_q9_resp_len);
         s_q9_resp[s_q9_resp_len] = '\0';
+        return;
+    }
+    /* LC response: "LC" + the 32 characters on the radio's display. */
+    if (len >= 3 && msg[0] == 'L' && msg[1] == 'C') {
+        size_t n = len < sizeof(s_lc_resp) ? len : sizeof(s_lc_resp) - 1;
+        memcpy(s_lc_resp, msg, n);
+        s_lc_resp[n] = '\0';
+        s_lc_resp_len = n;
         return;
     }
     // Q3 response: "Q3n;" — VOX enable state, queried at link-up to confirm
@@ -3282,9 +3594,9 @@ static esp_err_t try_open_qmx(void)
          * interface", and when the radio was finally unplugged or powered off
          * that entry still held the freed USB device handle - the next open
          * walked the list and crashed (Load access fault in usbh_dev_get_info,
-         * cdc_acm_host.c:329, task cat_link). Seen on another radio 2026-12-06: its USB
-         * hung at a WSPR key-down, the reopen got this far, and pulling the
-         * radio's power then rebooted the Tab5. Same code path for a QMX. */
+         * cdc_acm_host.c:329, task cat_link). Mark N8MH, QDX, 2026-12-06: the
+         * QDX's USB hung at a WSPR key-down, the reopen got this far, and
+         * pulling the QDX's power then rebooted the Tab5. */
         ESP_LOGE(TAG, "line_coding_set failed: 0x%x - closing the half-open port", err);
         cdc_acm_dev_hdl_t dev = s_cdc_dev;
         s_cdc_dev = NULL;
@@ -3676,6 +3988,155 @@ static bool qsk_apply_pending(void)
                  mode_rq[0] ? mode_rq : "(unchanged)", delay_rq,
                  s_qsk_mode[0] ? s_qsk_mode : "(unknown)", s_qsk_delay);
     }
+    return true;
+}
+
+/* ---- T254: CW Simulation Mode also uses the RADIO's own Practice mode ------
+ *
+ * GitHub issue 41: RF out of a QMX+ with CW Simulation Mode on. The simulation
+ * stops what the Tab5 sends, but a paddle or key is plugged into the radio and
+ * the radio keys itself. Only its own Practice mode stops that ("never sends
+ * any RF power to the antenna", operation manual, CW Keyer menu).
+ *
+ * Measured on a QMX 1_04_004, 2026-12-29: "MM...Practice mode=ON;" reads back
+ * MMON; at once, but the display shows no P until MU;. OFF is the same: the P
+ * stays until MU;. So the read-back proves the STORED value only, and the P
+ * from LC; is what is checked here.
+ *
+ * On only while the CW page is shown: Practice mode would also silence a
+ * transmission from the other pages, where no red border explains it.
+ *
+ * ⛔ Practice mode is stored in the radio. A radio left in it transmits nothing
+ * and the operator would not know why, so what we switch on is noted in the
+ * settings (saved to NVS moments later) before the radio is touched, tagged with the radio's unique id, and is
+ * switched back at the next link if the Tab5 or the cable went away. A radio
+ * the operator put in Practice mode himself is never switched off. */
+#define MM_PRACTICE "MMCW|CW Keyer|Practice mode"
+#define PRAC_RETRY_US 10000000LL
+
+typedef enum { PRAC_IDLE, PRAC_ON, PRAC_FAILED } prac_state_t;
+static prac_state_t s_prac = PRAC_IDLE;
+static int64_t      s_prac_retry_us = 0;
+static bool         s_prac_release_warned = false;
+
+static uint32_t prac_radio_tag(void)
+{
+    uint32_t h = 2166136261u;                       /* FNV-1a */
+    for (const char *p = s_qmx_uid; *p; p++) h = (h ^ (uint8_t)*p) * 16777619u;
+    return h | 1u;                                  /* never 0 = "none owed" */
+}
+
+/* 1 ON, 0 OFF, -1 no usable answer (another MM reply can arrive first). */
+static int practice_read(void)
+{
+    for (int i = 0; i < 3; i++) {
+        s_mm_resp_len = 0;
+        if (cat_tx(MM_PRACTICE ";", strlen(MM_PRACTICE ";"), 200) == ESP_OK && mm_answer_wait(30)) {
+            if (strncmp(s_mm_resp + 2, "ON", 2) == 0)  return 1;
+            if (strncmp(s_mm_resp + 2, "OFF", 3) == 0) return 0;
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    return -1;
+}
+
+/* What the radio really does: the P right after the frequency on its display.
+ * "LCA14,071,00P   ..." - 1 shown, 0 not shown, -1 no answer or the display
+ * is not showing a frequency (the radio is in its menu, whose text has Ps). */
+static int practice_shown(void)
+{
+    s_lc_resp_len = 0;
+    if (cat_tx("LC;", 3, 200) != ESP_OK) return -1;
+    for (int i = 0; i < 30 && s_lc_resp_len == 0; i++) vTaskDelay(pdMS_TO_TICKS(10));
+    if (s_lc_resp_len < 18 || (s_lc_resp[2] != 'A' && s_lc_resp[2] != 'B')) return -1;
+    int i = 3, digits = 0;
+    while (i < 18 && s_lc_resp[i] == ' ') i++;
+    for (; i < 18 && (isdigit((unsigned char)s_lc_resp[i]) ||
+                      s_lc_resp[i] == ',' || s_lc_resp[i] == '.'); i++)
+        if (isdigit((unsigned char)s_lc_resp[i])) digits++;
+    if (digits < 5) return -1;
+    return s_lc_resp[i] == 'P' ? 1 : 0;
+}
+
+static bool practice_write(bool on)
+{
+    for (int attempt = 1; attempt <= 3; attempt++) {
+        const char *cmd = on ? MM_PRACTICE "=ON;" : MM_PRACTICE "=OFF;";
+        cat_tx(cmd, strlen(cmd), 200);
+        vTaskDelay(pdMS_TO_TICKS(150));
+        cat_tx("MU;", 3, 200);
+        vTaskDelay(pdMS_TO_TICKS(250));
+        int stored = practice_read(), shown = practice_shown();
+        ESP_LOGI(TAG, "Practice mode -> %s: stored %d, shown %d (attempt %d/3)",
+                 on ? "ON" : "OFF", stored, shown, attempt);
+        /* ON needs the P: it is a promise that the paddle is silent. OFF may
+         * go by the stored value when the display shows a menu. */
+        if (stored == (int)on && (shown == (int)on || (!on && shown < 0))) {
+            iq_mode_handshake(4);                   /* MU; can drop IQ mode */
+            return true;
+        }
+    }
+    iq_mode_handshake(4);
+    return false;
+}
+
+/* On the poll task. Returns true if it used the pipe this cycle. */
+static bool practice_service(void)
+{
+    bool want = s_cw_poll_active && settings_get_cw_sim_en();
+    bool owed = settings_get_cw_prac_owed() == prac_radio_tag();
+
+    if (want ? s_prac != PRAC_IDLE : !owed) {
+        if (!want) s_prac = PRAC_IDLE;
+        return false;
+    }
+    /* A message the radio already holds runs to its end; no menu reload into
+     * the middle of it. */
+    portENTER_CRITICAL(&s_cw_send_mux);
+    bool busy = cw_txq_busy(&s_cw_txq);
+    portEXIT_CRITICAL(&s_cw_send_mux);
+    if (busy) return false;
+    if (!want && esp_timer_get_time() < s_prac_retry_us) return false;
+
+    if (want) {
+        /* Already on, and not by us: the operator's own setting. Use it and
+         * leave it as it is afterwards. */
+        int stored = practice_read();
+        if (stored < 0) {
+            /* No such menu item, or no answer. Nothing was changed, so nothing
+             * is owed. */
+            ESP_LOGW(TAG, "Practice mode: the radio did not answer - not set");
+            s_prac = PRAC_FAILED;
+        } else if (stored == 1 && practice_shown() == 1) {
+            s_prac = PRAC_ON;
+            ESP_LOGI(TAG, "Practice mode already on (%s)", owed ? "ours" : "set on the radio");
+        } else {
+            if (stored == 0) settings_set_cw_prac_owed(prac_radio_tag());
+            s_prac = practice_write(true) ? PRAC_ON : PRAC_FAILED;
+        }
+        s_prac_release_warned = false;
+        s_prac_retry_us = 0;
+        /* Red frame and a long dwell (operator, 2026-12-29: the 1.5 s toast was
+         * gone too soon). Any press closes it. */
+        if (s_prac == PRAC_ON)
+            ui_toast_alert_ms("QMX is in Practice mode - its paddle sends no RF", 8000);
+        else
+            ui_toast_alert_ms("QMX Practice mode NOT set - its paddle can still transmit", 15000);
+        return true;
+    }
+
+    if (practice_write(false)) {
+        settings_set_cw_prac_owed(0);
+        if (s_prac_release_warned) ui_toast("QMX Practice mode is off again");
+        s_prac_release_warned = false;
+        s_prac_retry_us = 0;
+    } else {
+        s_prac_retry_us = esp_timer_get_time() + PRAC_RETRY_US;
+        if (!s_prac_release_warned)
+            ui_toast_alert_ms("QMX may still be in Practice mode (P) - see its CW Keyer menu", 15000);
+        s_prac_release_warned = true;
+    }
+    s_prac = PRAC_IDLE;
     return true;
 }
 
@@ -4483,7 +4944,7 @@ static void kx3_cw_service(cdc_acm_dev_hdl_t dev)
     if (!n) return;
 
     taskENTER_CRITICAL(&s_kx3_pending_mux);
-    bool pcm_busy = s_kx3_tx_bench_active;
+    bool pcm_busy = s_kx3_tx_bench_active || s_kx3_update_held;
     bool prepare = !s_kx3_cw_owned;
     if (!pcm_busy) s_kx3_cw_owned = true;
     taskEXIT_CRITICAL(&s_kx3_pending_mux);
@@ -4525,6 +4986,62 @@ static void kx3_cw_service(cdc_acm_dev_hdl_t dev)
     ESP_LOGI(TAG, "KX3 CW packet sent to CAT: %d char(s)", n);
 }
 #endif
+
+/* ⛔ CAT RX WATCHDOG - one copy, called by BOTH link loops (poll_task for a
+ * QMX, qdx_link_run for a QDX). The link is polled every 50-150 ms, so a
+ * healthy radio cannot be silent for seconds; silence that long means the
+ * receive path is gone even though the writes still appear to succeed.
+ *
+ * Observed on the bench 2026-09-07 after a single "CDC-ACM error: 1": ten
+ * minutes of no reply to anything, with the poll heartbeat still announcing
+ * that it was cycling and /api/status still serving a frozen frequency.
+ *
+ * ⚠ Until 2026-12-03 this lived inline in poll_task only, and qdx_link_run
+ * had no copy. Mark N8MH's QDX (build 19, 2026-12-03): "CDC-ACM error: 1"
+ * 12.6 s into a 20 m FT8 burst, then no CAT reply for the rest of the log
+ * (2.5 min) while USB audio kept flowing - every later reply in his QSO was
+ * refused with "radio did not confirm the dial". Moved here so both loops
+ * share it.
+ *
+ * EVT_DEV_GONE is what a real disconnect raises, so this reuses the entire
+ * existing teardown-and-reopen path rather than inventing a second one.
+ * A held link (TX burst, operator pause, terminal) is legitimately silent and
+ * re-arms the timer. Checked once a second. Returns true when it fired; the
+ * caller then waits one poll interval and goes round again. */
+static bool cat_rx_watchdog(int64_t *last_check)
+{
+    int64_t now_wd = esp_timer_get_time();
+    if (s_poll_paused || s_user_paused) {
+        s_last_rx_us = now_wd;              /* a held link: silence is expected */
+        return false;
+    }
+    if (now_wd - *last_check <= 1000000) return false;
+    *last_check = now_wd;
+    if (!s_last_rx_us || (now_wd - s_last_rx_us) <= (int64_t)CAT_RX_DEAD_US) return false;
+    ESP_LOGE(TAG, "CAT RX silent for %lld s while polling - the link is "
+                  "gone even though writes still report success. Tearing "
+                  "it down so the normal reconnect can run.",
+             (long long)((now_wd - s_last_rx_us) / 1000000));
+    cat_dump_history(now_wd, s_last_rx_us);
+    /* Tell the host. On a Tab5 there is nothing below this link to reset
+     * (weak, returns false). A host that owns the serial port itself can close
+     * and reopen it here; tearing down only THIS link would leave that port
+     * open (2026-11-29: reconnect cycles every ~35 s, never answered). Its
+     * loss path then raises the disconnect itself.
+     *
+     * ⛔ THEN DO NOT ALSO TEAR DOWN HERE. Doing both - this EVT_DEV_GONE and
+     * the host's detach at the same moment - froze the host in the first test
+     * (2026-11-29 21:42, last log line at the watchdog's second). If the host
+     * does nothing, the next firing (5 s on) falls back to the teardown. */
+    s_last_rx_us = now_wd;                  /* do not fire again while it reconnects */
+    if (!s_silent_handed_off && cat_link_silent_hook()) {
+        s_silent_handed_off = true;
+        return true;
+    }
+    s_silent_handed_off = false;
+    xEventGroupSetBits(s_evt_group, EVT_DEV_GONE);
+    return true;
+}
 
 static void poll_task(void *arg)
 {
@@ -4641,21 +5158,13 @@ static void poll_task(void *arg)
      * when something is actually owed, which is almost never. */
     wspr_pa_guard_reclaim_on_link();
 
-    /* ⛔ CAT RX WATCHDOG. The link is polled every 50 ms, so a healthy radio
-     * cannot be silent for seconds; silence that long means the receive path is
-     * gone even though the writes still appear to succeed.
-     *
-     * Observed on the bench 2026-09-07 after a single "CDC-ACM error: 1": ten
-     * minutes of no reply to anything, with the poll heartbeat still announcing
-     * that it was cycling and /api/status still serving a frozen frequency. The
-     * frozen values are the dangerous part - a dead link that reads as a live
-     * one is worse than one that reads as dead, and it would explain a "the
-     * radio stopped responding to the browser" report perfectly.
-     *
-     * EVT_DEV_GONE is what a real disconnect raises, so this reuses the entire
-     * existing teardown-and-reopen path rather than inventing a second one. */
+    /* ⛔ CAT RX WATCHDOG - see cat_rx_watchdog(). A frozen frequency served
+     * as live is worse than a link that reads as dead. */
     int64_t last_wd_check = esp_timer_get_time();
     s_silent_handed_off = false;           /* a new link: the host has not been asked yet */
+
+    s_prac = PRAC_IDLE;                    /* T254: a new link may be another radio */
+    s_prac_retry_us = 0;
 
     int phase = 0;
     int poll_fail = 0;   // consecutive poll-TX failures; one transient timeout must not kill the poll
@@ -4665,38 +5174,9 @@ static void poll_task(void *arg)
          * only while we are actually polling: a paused link (FT8 burst, the
          * operator pause, a terminal session) is legitimately silent and the
          * timer is re-armed on each of those paths below. */
-        int64_t now_wd = esp_timer_get_time();
-        if (now_wd - last_wd_check > 1000000) {
-            last_wd_check = now_wd;
-            if (s_last_rx_us && (now_wd - s_last_rx_us) > (int64_t)CAT_RX_DEAD_US) {
-                ESP_LOGE(TAG, "CAT RX silent for %lld s while polling - the link is "
-                              "gone even though writes still report success. Tearing "
-                              "it down so the normal reconnect can run.",
-                         (long long)((now_wd - s_last_rx_us) / 1000000));
-                cat_dump_history(now_wd, s_last_rx_us);
-                /* Tell the host. On a Tab5 there is nothing below this link to
-                 * reset (weak, returns false). A host that owns the serial port
-                 * itself can close and reopen it here; tearing down only THIS
-                 * link would leave that port open (2026-11-29: reconnect cycles
-                 * every ~35 s, never answered). Its loss path then raises the
-                 * disconnect itself.
-                 *
-                 * ⛔ THEN DO NOT ALSO TEAR DOWN HERE. Doing both - this
-                 * EVT_DEV_GONE and the host's detach at the same moment - froze
-                 * the host in the first test (2026-11-29 21:42, last log line
-                 * at the watchdog's second). If the host does nothing, the
-                 * next firing (5 s on) falls back to the teardown. */
-                s_last_rx_us = now_wd;          /* do not fire again while it reconnects */
-                if (!s_silent_handed_off && cat_link_silent_hook()) {
-                    s_silent_handed_off = true;
-                    vTaskDelay(pdMS_TO_TICKS(CAT_POLL_INTERVAL_MS));
-                    continue;
-                }
-                s_silent_handed_off = false;
-                xEventGroupSetBits(s_evt_group, EVT_DEV_GONE);
-                vTaskDelay(pdMS_TO_TICKS(CAT_POLL_INTERVAL_MS));
-                continue;
-            }
+        if (cat_rx_watchdog(&last_wd_check)) {
+            vTaskDelay(pdMS_TO_TICKS(CAT_POLL_INTERVAL_MS));
+            continue;
         }
         // v0.12.0: an FT8 TX burst owns the CDC-ACM link exclusively for its
         // ~12.7s duration (precise 160ms-cadence TA<freq>; sequence) - an
@@ -5048,6 +5528,10 @@ static void poll_task(void *arg)
         if (s_qsk_query_pending) {
             s_qsk_query_pending = false;
             qsk_read();
+            vTaskDelay(pdMS_TO_TICKS(CAT_POLL_INTERVAL_MS));
+            continue;
+        }
+        if (practice_service()) {
             vTaskDelay(pdMS_TO_TICKS(CAT_POLL_INTERVAL_MS));
             continue;
         }
@@ -5498,6 +5982,359 @@ void cat_band_scan_restore_test(uint32_t pre_freq, char pre_mode_digit)
     band_scan_restore(pre_freq, pre_mode_digit);
 }
 
+/* ── QDX link ───────────────────────────────────────────────────────────
+ * Ported from Mark Hammond N8MH's QDX port (cat_qdx.inc: qdx_link_init,
+ * qdx_link_reset_state, qdx_link_run), receive part only. Runs on link_task
+ * for an identified QDX in place of the whole QMX start-up and poll_task.
+ * Every command it sends is on the QDX allowlist (cat_transport_policy.c);
+ * cat_tx() would refuse anything else. */
+
+/* Writes the UI queues for the QMX poll_task. That task never runs for a QDX,
+ * so anything queued while a QDX is attached would go to the NEXT QMX link.
+ * Dropped when a QDX link starts and when it ends. s_pending_freq_hz and
+ * s_pending_iq_reassert are NOT here: the QDX loop drains both. */
+static void qdx_drop_qmx_queue(void)
+{
+    s_pending_mode_digit      = 0;
+    s_pending_ssb_bw          = 0;
+    s_pending_pa_mv10         = 0;
+    s_pa_query_pending        = false;
+    s_split_query_pending     = false;
+    s_pending_af_gain_p1      = 0;
+    s_af_gain_query_pending   = false;
+    s_pending_sidetone_vol_p1 = 0;
+    s_pending_sidetone_abs    = -1;
+    s_sidetone_query_pending  = false;
+    s_pending_qsk_delay       = -1;
+    s_qsk_query_pending       = false;
+    s_pending_keyer_p1        = 0;
+    s_keyer_query_pending     = false;
+    s_pending_prof_centre     = 0;
+    s_pending_prof_mask       = 0;
+    s_pending_cw_passband     = 0;
+    s_pending_rf_gain_p1      = 0;
+    s_rf_gain_query_pending   = false;
+    s_pending_rit_hz          = 0;
+    s_rit_pending             = false;
+}
+
+/* The QMX band list comes from its MM menu scan. A QDX has no menu over CAT,
+ * so the list is the bands of the QDX model the operator chose (Settings ->
+ * QDX model), at their FT8 frequencies.
+ *
+ * Until 2026-12-01 it offered all nine HF bands and let the FA readback refuse
+ * a band the radio could not tune (Mark's "ask the radio"). That was harmless
+ * while only the band buttons read it. The merge of main brought FT8/FT4 and
+ * WSPR band hopping, whose pickers offer exactly this list: a low-band QDX
+ * was offered 17-10 m, and a hop there wastes the slot on a band its filters
+ * cannot hear. TX was never at risk - cat_qdx_key_down() checks the model.
+ *
+ * 11 m is in the high-band QDX filters but is not an amateur band, so it is
+ * never offered (the region guard would refuse TX there anyway).
+ *
+ * The list is read without a lock, as on the QMX path. The count goes to 0
+ * first, so a reader in between sees "not known yet" (= allow all), never a
+ * half-written entry counted as valid. */
+static uint8_t s_qdx_band_model = 0xFF;    /* model the list was built for */
+
+static void qdx_fill_band_list(uint8_t model)
+{
+    static const struct { const char *name; uint32_t hz; } k_ft8[] = {
+        { "80",  3573000 }, { "60",  5357000 }, { "40",  7074000 },
+        { "30", 10136000 }, { "20", 14074000 }, { "17", 18100000 },
+        { "15", 21074000 }, { "12", 24915000 }, { "10", 28074000 },
+    };
+    s_band_count = 0;
+    int n = 0;
+    for (size_t b = 0; b < QDX_BAND_COUNT && n < CAT_MAX_BANDS; b++) {
+        if (!qdx_model_has_band(model, b)) continue;
+        for (size_t k = 0; k < sizeof k_ft8 / sizeof k_ft8[0]; k++) {
+            if (strcmp(k_ft8[k].name, qdx_bands()[b].name) != 0) continue;
+            snprintf(s_band_list[n].name, sizeof s_band_list[n].name, "%s", k_ft8[k].name);
+            s_band_list[n].center_hz = k_ft8[k].hz;
+            n++;
+            break;
+        }
+    }
+    s_band_count = n;
+    s_qdx_band_model = model;
+    ESP_LOGI(TAG, "QDX band list: %d band(s) for model %s", n, qdx_model_label(model));
+}
+
+static void qdx_link_run(void)
+{
+    /* Said "receive only, transmit refused" until build 7 (2026-11-25), when
+     * QDX transmit arrived; Mark's build-7 log still carried it next to his
+     * first QSOs, and a stale line in a log misleads whoever reads it. */
+    ESP_LOGI(TAG, "QDX identified (VN %s): transmit through cat_qdx_key_down() only, "
+             "no QMX start-up", s_qmx_fw);
+    qdx_drop_qmx_queue();
+    qdx_fill_band_list(settings_get_qdx_model());
+    /* The CW page may already be open: its decoder (cw_rx.c) only becomes
+     * wanted now that the radio is a QDX, and rx_audio's chain may be asleep. */
+    rx_audio_wake();
+    s_qdx_tune_target_hz = 0;
+    s_qdx_align_dial_hz  = 0;
+    s_qdx_restore_hz = settings_get_last_vfo();   /* before the first FA saves the power-up one */
+    s_qdx_native     = false;   /* a new link starts in the receive state */
+    s_qdx_tx_dial_ok = 0;
+    s_qdx_key_permit = false;
+    s_qdx_keyed      = false;
+
+    /* AGC ceiling. A QDX's I/Q is weak (peaks ~30-150 of 32767), so at the QMX
+     * default of 200x the AGC sits at its cap and the speaker is quiet. Only
+     * when the saved ceiling is the factory 20 (= 200x); live only, nothing is
+     * saved, and restored when the link ends.
+     *
+     * 20000x, not 1000x: rx_audio.c sets a QDX's WORKING ceiling from the band
+     * noise (QDX_AGC_NOISE_REL); this figure is only the upper bound on it. At
+     * 1000x the bound won, the gain was pinned, and Fast/Slow/Off sounded the
+     * same - QDX test build 1, Mark 2026-11-23, as his own fork found first. */
+    if (settings_get_rxaud_gain_d10() == 20) {
+        rx_audio_apply_agc_ceiling();   /* 20000x: cat_is_qdx() is true here */
+        ESP_LOGI(TAG, "QDX: AGC bound 20000x for this link; the working ceiling "
+                      "follows the band noise (saved ceiling is the default)");
+    }
+
+    /* Was the QDX ALREADY in IQ mode? IQ mode clears at power-up, so "yes"
+     * means a USB re-plug inside one power-up: its VFO is still 12 kHz below
+     * the dial and must not be aligned again. "No", or no answer, means a
+     * fresh power-up: its VFO is the true dial, so align on the first FA. */
+    bool was_iq = false;
+    s_q9_resp_len = 0;
+    if (cat_tx("Q9;", 3, 200) == ESP_OK) {
+        for (int w = 0; w < 20 && s_q9_resp_len == 0; w++) vTaskDelay(pdMS_TO_TICKS(20));
+        was_iq = (s_q9_resp_len >= 3 && s_q9_resp[2] == '1');
+    }
+    s_qdx_align_pending = !was_iq;
+    ESP_LOGI(TAG, "QDX was %s IQ mode -> %s", was_iq ? "already in" : "not in",
+             was_iq ? "VFO already offset, keep the dial" : "align the dial on the first FA");
+
+    bool iq = iq_mode_handshake(4);
+
+    /* VOX off, the same reasoning as the QMX start-up: it can only lower TX risk. */
+    s_vox_disabled = false;
+    for (int a = 1; a <= 3 && !s_vox_disabled; a++) {
+        (void)cat_tx("Q3 0;", 5, 200);
+        vTaskDelay(pdMS_TO_TICKS(150));        /* let the write echo clear */
+        s_q3_resp_len = 0;
+        if (cat_tx("Q3;", 3, 200) == ESP_OK) {
+            for (int w = 0; w < 20 && s_q3_resp_len == 0; w++) vTaskDelay(pdMS_TO_TICKS(20));
+            s_vox_disabled = (s_q3_resp_len >= 3 && s_q3_resp[2] == '0');
+        }
+    }
+    ESP_LOGI(TAG, "QDX start-up done: IQ mode %s, VOX %s; starting FA/MD/FW poll",
+             iq ? "confirmed ON" : "NOT confirmed",
+             s_vox_disabled ? "confirmed OFF" : "not confirmed");
+
+    /* Poll, one command every 150 ms: FA; MD; FA; FW; -> dial every ~300 ms,
+     * mode and filter width every ~600 ms. The first FW reply sets
+     * s_cat_ready, which clears the "turn on your radio" prompt. The wait is
+     * also the step timer, so a USB removal ends the loop within one step. */
+    static const char *const k_poll[] = { "FA;", "MD;", "FA;", "FW;" };
+    unsigned i = 0;
+    int64_t last_wd_check = esp_timer_get_time();
+    s_silent_handed_off = false;           /* a new link: the host has not been asked yet */
+    s_last_rx_us = esp_timer_get_time();   /* start-up answered; time the poll from here */
+    for (;;) {
+        EventBits_t gone = xEventGroupWaitBits(s_evt_group, EVT_DEV_GONE,
+                                               pdTRUE, pdFALSE, pdMS_TO_TICKS(150));
+        if ((gone & EVT_DEV_GONE) || s_cdc_dev == NULL) break;
+        /* The same CAT RX watchdog as a QMX link - see cat_rx_watchdog().
+         * It raises EVT_DEV_GONE, which the wait above sees next round. */
+        (void)cat_rx_watchdog(&last_wd_check);
+        /* The operator changed the QDX model: rebuild the offered bands. */
+        uint8_t model = settings_get_qdx_model();
+        if (model != s_qdx_band_model) qdx_fill_band_list(model);
+        /* ⛔ Not while a QDX transmit holds the link: Q9 1; there would put
+         * the radio back in IQ mode in the middle of a burst. The request
+         * stays set and is served when the burst releases the link. */
+        if (s_pending_iq_reassert && !s_poll_paused && !s_qdx_native) {
+            s_pending_iq_reassert = false;
+            ESP_LOGI(TAG, "re-asserting QDX IQ mode");
+            iq_mode_handshake(2);
+        } else if (s_pending_freq_hz != 0 && !s_poll_paused) {
+            /* The align re-tune, or a dial write parked while the pipe was
+             * held. poll_task drains this slot on a QMX; here this loop must. */
+            uint32_t pf = s_pending_freq_hz;
+            s_pending_freq_hz = 0;
+            s_last_tx_us = 0;            /* it already waited */
+            ESP_LOGI(TAG, "sending deferred QDX freq %lu Hz", (unsigned long)pf);
+            cat_set_frequency(pf);
+        } else if (!s_poll_paused && !s_user_paused) {
+            const char *c = k_poll[i++ % (sizeof k_poll / sizeof k_poll[0])];
+            (void)cat_tx(c, strlen(c), 200);
+        }
+    }
+}
+
+/* ── QDX transmit switch-over ────────────────────────────────────────────
+ * Ported from Mark Hammond N8MH's QDX TX (cat_qdx.inc, 2026-11-18), on the
+ * Mini-FT8 recipe (AG6AQ, N6HAN) plus our IQ receive. Called only by a TX
+ * task (ft8_tx.c, wspr_tx.c, rtty_tx.c, the QDX Tune) while it holds
+ * CAT_HOLD_TX_BURST, so the QDX poll loop above is not writing. Every write is
+ * on the QDX allowlist except the one "TX;", which cat_qdx_key_down() lets
+ * through cat_tx()'s key window after its own band checks. Order:
+ *   enter:  Q9 0; (verify Q90)  FR0; FT0;  FA<true dial>; (verify FA readback)
+ *   key:    QDX model bands, band guard, TX;
+ *   unkey:  RX; (three tries)
+ *   exit:   Q9 1; (verify Q91)  FA<dial - vfo offset>;
+ * exit must run after every enter, whatever happened in between. */
+static bool qdx_wait_q9(char want, int ms)
+{
+    vTaskDelay(pdMS_TO_TICKS(150));        /* let any write echo clear */
+    s_q9_resp_len = 0;
+    if (cat_tx("Q9;", 3, 200) != ESP_OK) return false;
+    for (int w = 0; w < ms / 20 && s_q9_resp_len == 0; w++) vTaskDelay(pdMS_TO_TICKS(20));
+    return s_q9_resp_len >= 3 && s_q9_resp[2] == want;
+}
+
+esp_err_t cat_qdx_tx_enter(uint32_t dial_hz)
+{
+    s_qdx_tx_dial_ok = 0;
+    if (!cat_is_qdx() || dial_hz < 1000000u || dial_hz > 60000000u)
+        return ESP_ERR_INVALID_STATE;
+    s_qdx_native = true;
+
+    bool off = false;
+    for (int a = 1; a <= 3 && !off; a++) {
+        (void)cat_tx("Q9 0;", 5, 200);
+        off = qdx_wait_q9('0', 400);
+        if (!off) ESP_LOGW(TAG, "QDX TX: Q9 0 not confirmed (attempt %d/3, '%s')",
+                           a, s_q9_resp_len ? s_q9_resp : "no reply");
+    }
+    if (!off) return ESP_FAIL;
+
+    /* VFO A for receive and transmit, no split: the transmit frequency must
+     * be the FA dial below, never a VFO B the radio was left on. */
+    (void)cat_tx("FR0;", 4, 200);
+    vTaskDelay(pdMS_TO_TICKS(30));
+    (void)cat_tx("FT0;", 4, 200);
+    vTaskDelay(pdMS_TO_TICKS(30));
+
+    char cmd[16];
+    snprintf(cmd, sizeof cmd, "FA%011lu;", (unsigned long)dial_hz);
+    for (int a = 1; a <= 3; a++) {
+        (void)cat_tx(cmd, 14, 200);
+        vTaskDelay(pdMS_TO_TICKS(120));    /* let any write echo clear */
+        s_qdx_native_fa = 0;
+        if (cat_tx("FA;", 3, 200) == ESP_OK) {
+            for (int w = 0; w < 20 && s_qdx_native_fa == 0; w++) vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        if (s_qdx_native_fa == dial_hz) {
+            s_qdx_tx_dial_ok = dial_hz;
+            ESP_LOGI(TAG, "QDX TX: native audio mode, dial %lu Hz confirmed",
+                     (unsigned long)dial_hz);
+            return ESP_OK;
+        }
+        ESP_LOGW(TAG, "QDX TX: dial readback %lu Hz, wanted %lu (attempt %d/3)",
+                 (unsigned long)s_qdx_native_fa, (unsigned long)dial_hz, a);
+    }
+    return ESP_FAIL;
+}
+
+/* QDX model bands. VN; cannot tell a low-band QDX (80-20 m) from a
+ * high-band one (20-10 m) or a QDX-M, and a QDX will accept and key a dial
+ * outside its own output filters (Mark's bench, 2026-11-18: 18.100 MHz on a
+ * low-band QDX). So the operator sets the model (default low band), and
+ * transmit is allowed only inside that model's bands (cat/qdx_model.h).
+ * Receive is never restricted. */
+bool cat_qdx_tx_band_ok(uint32_t lo_hz, uint32_t hi_hz)
+{
+    return qdx_model_tx_band_ok(settings_get_qdx_model(), lo_hz, hi_hz);
+}
+
+const char *cat_qdx_model_label(void)
+{
+    return qdx_model_label(settings_get_qdx_model());
+}
+
+esp_err_t cat_qdx_key_down(uint32_t dial_hz, uint32_t rf_lo_hz, uint32_t rf_hi_hz,
+                           const char *what, char *err, size_t err_len)
+{
+    if (err && err_len) err[0] = '\0';
+    if (!what) what = "QDX TX";
+    /* Key only on the dial the radio itself confirmed, out of IQ mode. In IQ
+     * mode the VFO sits QDX_VFO_OFFSET_HZ below the dial, so a TX; there
+     * would land 12 kHz away from what the guard approved. */
+    if (!cat_is_qdx() || !s_qdx_native || s_qdx_tx_dial_ok == 0 ||
+        s_qdx_tx_dial_ok != dial_hz) {
+        if (err && err_len) snprintf(err, err_len, "%s: QDX not confirmed on the TX dial", what);
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!cat_qdx_tx_band_ok(rf_lo_hz, rf_hi_hz)) {
+        if (err && err_len)
+            snprintf(err, err_len, "%s refused: %lu kHz is outside the bands of a %s "
+                     "(set QDX model)", what, (unsigned long)(rf_lo_hz / 1000),
+                     cat_qdx_model_label());
+        return ESP_ERR_NOT_ALLOWED;
+    }
+    /* ⛔ BAND GUARD at the keying site itself, on the RF this emits. */
+    if (!tx_band_guard_allows(rf_lo_hz, rf_hi_hz, what, err, err_len))
+        return ESP_ERR_NOT_ALLOWED;
+    s_qdx_key_permit = true;
+    esp_err_t e = cat_tx("TX;", 3, 200);
+    s_qdx_key_permit = false;
+    if (e == ESP_OK) {
+        s_qdx_keyed = true;          /* render pauses the panadapter */
+        audio_tx_monitor_start();    /* zero-% line at key-up */
+    }
+    return e;
+}
+
+esp_err_t cat_qdx_key_up(void)
+{
+    audio_tx_monitor_stop_log("key-down");   /* before RX; - un-muting is not TX */
+    s_qdx_keyed = false;
+    esp_err_t e = ESP_FAIL;
+    for (int a = 1; a <= 3; a++) {
+        e = cat_tx("RX;", 3, 300);
+        if (e == ESP_OK) break;
+        ESP_LOGE(TAG, "QDX TX: RX; failed (0x%x), attempt %d/3", e, a);
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    /* The QDX is keyed by CAT "TX;" and stays keyed until it receives "RX;".
+     * If its USB has died, nothing the Tab5 sends can reach it. Mark N8MH,
+     * 2026-12-06, twice: the QDX's USB failed at a WSPR key-down, RX; could
+     * not be written, and the QDX sat with its PTT LED on (two quick flashes:
+     * "PTT active, audio too low") for half an hour until he came back. The
+     * Tab5 only showed "turn on or reboot QMX or QDX". Every caller of this
+     * function logs the failure; this is the one place that tells the
+     * operator, so all TX modes (WSPR, FT8, CW, RTTY, Tune) get it. */
+    if (e != ESP_OK) {
+        ui_notice("QDX may still be keyed",
+                  "The Tab5 could not send the QDX its end-of-transmit command - "
+                  "the USB link to the QDX failed while it was transmitting.\n\n"
+                  "Check the QDX's LED. If it shows transmit, remove the QDX's "
+                  "power, then reconnect it.");
+    }
+    return e;
+}
+
+void cat_qdx_tx_exit(uint32_t dial_hz)
+{
+    s_qdx_keyed = false;   /* never leave the panadapter paused */
+    if (!cat_is_qdx()) { s_qdx_native = false; return; }
+    s_qdx_tx_dial_ok = 0;
+    bool iq = iq_mode_handshake(3);
+    const uint32_t vfo_off = radio_vfo_offset_hz();
+    if (dial_hz > vfo_off) {
+        char cmd[16];
+        snprintf(cmd, sizeof cmd, "FA%011lu;", (unsigned long)(dial_hz - vfo_off));
+        (void)cat_tx(cmd, 14, 200);
+        vTaskDelay(pdMS_TO_TICKS(150));    /* the echo is a raw VFO; skip it */
+    }
+    s_qdx_native = false;
+    /* Re-seed the flat-spectrum and waterfall floors from the first IQ that
+     * follows: what the QDX sends while it transmits drags the floor down at
+     * the fast rate, and it then climbs back slowly - minutes of an all-green
+     * spectrum (Mark's bench, 2026-11-19). */
+    audio_request_reset();
+    ESP_LOGI(TAG, "QDX TX: back to IQ receive (%s), VFO %lu Hz under dial %lu Hz",
+             iq ? "Q91 confirmed" : "IQ mode NOT confirmed",
+             (unsigned long)(dial_hz - vfo_off), (unsigned long)dial_hz);
+}
+
 static void link_task(void *arg)
 {
     while (1) {
@@ -5582,6 +6419,31 @@ static void link_task(void *arg)
              * does not already decide correctly a few lines of execution
              * later. */
             s_pa_voltage_x10 = -1;          /* re-read; do not trust the old one */
+
+            /* ── WHICH RADIO? Asked before any QMX command (QDX support).
+             * RX; first: it is the one command that is safe on both radios and
+             * keeps the "receive before anything else" rule below. Then VN;,
+             * up to 1 s for the answer. A QMX that does not answer in time
+             * stays UNKNOWN and takes the QMX path exactly as before - the
+             * later VN; query below identifies it then. Only a VN; that
+             * parses as a QDX leaves the QMX path. */
+            s_radio_type = CAT_RADIO_UNKNOWN;
+            s_qmx_fw[0]  = '\0';
+            s_identifying = true;   /* see process_cat_message */
+            (void)cat_tx("RX;", 3, 200);
+            vTaskDelay(pdMS_TO_TICKS(50));
+            if (cat_tx("VN;", 3, 200) == ESP_OK) {
+                for (int w = 0; w < 50 && s_qmx_fw[0] == '\0'; w++)
+                    vTaskDelay(pdMS_TO_TICKS(20));
+            }
+            s_identifying = false;
+            ESP_LOGI(TAG, "link-up: VN '%s' -> %s", s_qmx_fw[0] ? s_qmx_fw : "(no answer)",
+                     s_radio_type == CAT_RADIO_QDX ? "QDX" :
+                     s_radio_type == CAT_RADIO_QMX ? "QMX" : "unknown, QMX path");
+            if (s_radio_type == CAT_RADIO_QDX) {
+                qdx_link_run();
+                goto link_gone;
+            }
 
             /* ⛔ PUT THE RADIO IN RECEIVE BEFORE ANYTHING ELSE.
              *
@@ -6118,7 +6980,9 @@ static void link_task(void *arg)
 
             xEventGroupWaitBits(s_evt_group, EVT_DEV_GONE,
                                 pdTRUE, pdFALSE, portMAX_DELAY);
-            ESP_LOGW(TAG, "QMX gone, cleaning up");
+link_gone:
+            s_link_gen++;
+            ESP_LOGW(TAG, "%s gone, cleaning up", s_radio_type == CAT_RADIO_QDX ? "QDX" : "QMX");
             if (s_cdc_dev) {
                 cdc_acm_dev_hdl_t dev = s_cdc_dev;
                 // Clear the handle FIRST so poll_task's "while (s_cdc_dev !=
@@ -6145,6 +7009,19 @@ static void link_task(void *arg)
                 }
                 cdc_acm_host_close(dev);
             }
+            if (s_radio_type == CAT_RADIO_QDX) {
+                /* Leave nothing of the QDX link for the next radio. */
+                qdx_drop_qmx_queue();
+                s_qdx_align_pending  = false;
+                s_qdx_align_dial_hz  = 0;
+                s_qdx_tune_target_hz = 0;
+                s_qdx_native         = false;
+                s_qdx_tx_dial_ok     = 0;
+                s_qdx_key_permit     = false;
+                s_qdx_keyed          = false;   /* never leave render paused */
+                rx_audio_set_agc_gain_max((float)settings_get_rxaud_gain_d10() * 10.0f);
+            }
+            s_radio_type = CAT_RADIO_UNKNOWN;
         } else {
             vTaskDelay(pdMS_TO_TICKS(2000));
         }
@@ -6283,9 +7160,14 @@ static esp_err_t set_frequency_from(uint32_t freq_hz, const void *caller)
     }
     s_last_tx_us = now;
 
+    /* QDX: the VFO goes QDX_VFO_OFFSET_HZ below the dial. A QMX gets 0, so
+     * its command is byte-for-byte unchanged. */
+    const uint32_t vfo_off = radio_vfo_offset_hz();
+    if (freq_hz <= vfo_off) return ESP_ERR_INVALID_ARG;
+    const uint32_t vfo_hz = freq_hz - vfo_off;
     // Format: "FA" + 11 digits zero-padded + ";"
     char cmd[16];
-    int n = snprintf(cmd, sizeof(cmd), "FA%011lu;", (unsigned long)freq_hz);
+    int n = snprintf(cmd, sizeof(cmd), "FA%011lu;", (unsigned long)vfo_hz);
     if (n != 14) {
         ESP_LOGW(TAG, "cat_set_frequency: snprintf produced %d chars (expected 14)", n);
         return ESP_FAIL;
@@ -6296,6 +7178,20 @@ static esp_err_t set_frequency_from(uint32_t freq_hz, const void *caller)
         return err;
     }
     ESP_LOGI(TAG, "Sent: %s (target %lu Hz) from %p", cmd, (unsigned long)freq_hz, caller);
+    if (s_radio_type == CAT_RADIO_QDX) {
+        /* The FA parser checks that the QDX really moved here. */
+        s_qdx_tune_deadline_us = esp_timer_get_time() + (int64_t)QDX_TUNE_VERIFY_MS * 1000;
+        s_qdx_tune_dial_hz     = freq_hz;
+        s_qdx_tune_target_hz   = vfo_hz;   /* raw VFO, as FA reports it */
+        /* ⛔ Any dial write ends the link-up align. A tune that arrives before
+         * the first FA reply would otherwise have its own VFO read back as the
+         * power-up dial and aligned 12 kHz low; a tune that replaces the parked
+         * align write would leave the display held on the old dial for the
+         * whole session (Mark's bench, 2026-11-20: 7.074 shown, radio on 14). */
+        s_qdx_align_pending = false;
+        if (s_qdx_align_dial_hz && s_qdx_align_dial_hz != freq_hz)
+            s_qdx_align_dial_hz = 0;
+    }
 
     // RETUNING CLEARS RIT. It is per-caller by nature (Roy KI0ER engages it for
     // one station and drops it for the next), and RIT left set across a retune is
@@ -7123,7 +8019,8 @@ void cat_usb_shutdown(void)
     const char *rx = "RX;";
     cat_usb_tx_unfiltered(dev, (const uint8_t *)rx, strlen(rx), 200);
 #else
-    const char *rx = "TA0;RX;";
+    /* A QDX has no TA; and takes one command per write: RX; alone. */
+    const char *rx = (s_radio_type == CAT_RADIO_QDX) ? "RX;" : "TA0;RX;";
     /* ⛔ NOT cat_tx(). `dev` is this function's own copy, and the ordering
      * below - write, THEN clear s_cdc_dev, THEN wait for poll_task - is the
      * discipline the comment above describes. cat_tx() reads the global, so

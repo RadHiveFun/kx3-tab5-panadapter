@@ -1,29 +1,8 @@
-// ota_update — install a firmware release from the device itself (#218).
-//
-// This is the "one tap" half. update_check.c already finds that a newer release
-// exists; this downloads and applies it. It sits ALONGSIDE the USB flasher and
-// replaces nothing: the flasher stays the recovery path, the way to move
-// between arbitrary versions, and the only route on a unit with no WiFi.
-//
-// ⛔ IT IS NOT AUTOMATIC, AND MUST NOT BECOME AUTOMATIC.
-// Applying an update reboots the Tab5, and a Tab5 warm reset with the radio
-// attached is the documented #74 trigger - the QMX then fails to re-enumerate
-// and needs a power cycle. An unattended update would therefore kill the radio
-// of an operator who was not watching, and it would be reported as a QMX fault
-// (that inversion has already happened twice). This device also keys a
-// transmitter. So the operator asks for it, every time.
-//
-// Safety, in the order it matters:
-//   1. Refused outright while transmitting or mid-QSO - see ota_update_start().
-//   2. Written to the inactive OTA slot; the running image is never touched.
-//   3. esp_https_ota verifies the image header before the boot slot is switched.
-//   4. CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE: the new image boots PENDING_VERIFY
-//      and this firmware marks it valid only once it is properly up. A crash or
-//      hang before that reverts to the previous image by itself.
-//   5. `factory` still holds whatever was last flashed by cable, so erasing
-//      otadata is a final escape hatch even if both OTA slots are bad.
-
+// Shared firmware status and boot confirmation. KX3 downloads and activation
+// are separate local actions (kx3_ota.h). Upstream owns the other backend.
+// With this two-slot partition table, use USB for recovery.
 #pragma once
+#include "kx3_port.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -40,16 +19,20 @@ typedef enum {
 // boot is PENDING_VERIFY, so it is harmless on a cable-flashed image.
 void ota_update_mark_valid(void);
 
+#if !KX3_PORT_RECEIVE_ONLY
 // Begin an update to `url` (a raw .bin). Returns false and fills `err` if the
 // device is in no state to be interrupted - transmitting, mid-QSO, no WiFi, or
-// an update already running. Spawns one PSRAM-stack task; progress via
+// an update already running. Spawns one internal-stack task; progress via
 // ota_update_get_state().
 bool ota_update_start(const char *url, char *err, size_t err_len);
+
+#endif
 
 // Snapshot for /api/status. `pct` is 0-100 while RUNNING, `msg` carries the
 // failure reason when FAILED.
 ota_state_t ota_update_get_state(int *pct, char *msg, size_t msg_len);
 
+#if !KX3_PORT_RECEIVE_ONLY
 // DEV ONLY (POST /api/cmd {"action":"verify_test","quiet":true|false}). Runs
 // only the image verify that esp_https_ota_finish() performs, on the partition
 // already written, so a 2-second operation can be tested without a 6-minute
@@ -66,6 +49,8 @@ void ota_update_set_test_params(int yield_ms, bool pause_feeds);
 // is a warm reset with the radio attached, which is the #74 trigger. Does not
 // touch the written image or the boot partition.
 void ota_update_reset_state(void);
+
+#endif
 
 // The version being installed, from the incoming image's own descriptor, or ""
 // before the header has been read. Both screens name it while the download runs.

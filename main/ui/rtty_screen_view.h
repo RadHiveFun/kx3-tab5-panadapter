@@ -14,6 +14,9 @@
 #include "lvgl.h"
 
 void      rtty_screen_view_init(lv_obj_t *parent);
+/* The dial the panadapter gets back after SSTV, WeFax or NAVTEX. Call before
+ * _show(); 0 = the radio's last answer. */
+void      rtty_screen_view_set_return_dial(uint32_t hz);
 void      rtty_screen_view_show(void);
 void      rtty_screen_view_hide(void);
 /* F06: after psk31_mode_select(). LVGL thread. */

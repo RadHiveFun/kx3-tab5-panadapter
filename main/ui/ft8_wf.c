@@ -15,6 +15,7 @@
 #include <string.h>
 #include <sys/time.h>
 
+#include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 
@@ -24,6 +25,7 @@
 #include "ft8_qso.h"
 #include "ft8_test.h"      // ft8_op_mode_slot_ms
 #include "ui/ft8_tone_modal.h"
+#include "ui/spot_map_view.h"
 #include "ui/ui_theme.h"
 
 #define WF_W      288
@@ -104,7 +106,7 @@ static void accumulate(void)
 /* Noise floor of the row: the 30th percentile, so stations do not raise it. */
 static float row_floor(void)
 {
-    static float tmp[WF_CELLS];
+    static EXT_RAM_BSS_ATTR float tmp[WF_CELLS];
     int n = 0;
     for (int x = 0; x < WF_CELLS; x += 3) {
         float v = s_hold[x];
@@ -141,7 +143,10 @@ static void emit_row(int parity)
     // The web page draws its own from the row flags.
     for (int x = 0; x < WF_W; x++)
         s_px[x] = (edge && (x & 7) < 3) ? line : ft8_wf_colour(row[1 + x * WF_CELLS / WF_W]);
-    lv_obj_invalidate(s_cv);
+    // lv_obj_is_visible() does not see an overlay on top. Invalidating under the
+    // SelfSpotter repaints its whole map layer four times a second and starved
+    // the screen (2026-12-23). Closing the overlay repaints this area anyway.
+    if (!spot_map_view_is_active()) lv_obj_invalidate(s_cv);
 }
 
 uint32_t ft8_wf_seq(void) { return s_seq; }

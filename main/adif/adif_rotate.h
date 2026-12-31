@@ -42,7 +42,7 @@ typedef struct {
     bool  (*seek)(void *ctx, void *h, long off);
     // True only when every byte written through h is durable (fsync checked).
     bool  (*close)(void *ctx, void *h);
-    long  (*size)(void *ctx, int which);          // -1 = missing
+    long  (*size)(void *ctx, int which);          // -1 = missing, -2 = I/O error
     bool  (*remove)(void *ctx, int which);
     bool  (*rename_tmp)(void *ctx);               // ROT_TMP -> ROT_DEV
     bool  (*truncate)(void *ctx, int which, long len);   // ROT_ARC only (FAT)
@@ -64,6 +64,9 @@ typedef struct {
 // by the device log's records, so it is a valid ADIF file by itself.
 extern const char ROT_ARC_HEADER[];
 
+// Refresh the program name in a NUL-terminated copy of a device header.
+void rot_export_header(char *line, size_t cap);
+
 // Parse the two fields out of a header line. Absent fields read as 0.
 void rot_hdr_parse(const char *line, size_t len, rot_hdr_t *h);
 // Format the device log's header line, '\n' included. Returns its length.
@@ -74,7 +77,7 @@ typedef enum {
     ROT_DONE,          // records moved; see rotated
     ROT_MISMATCH,      // the card's archive is not this log's; nothing done
     ROT_FULL,          // SPIFFS refused the rewrite; records are on the card, move finishes next run
-    ROT_IO,            // a read or write failed; nothing lost, see why
+    ROT_IO,            // could not verify or commit, see why
 } rot_status_t;
 
 typedef struct {

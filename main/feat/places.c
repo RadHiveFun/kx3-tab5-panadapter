@@ -78,7 +78,9 @@ static void cats_add(cats_t *c, const place_t *p)
 // F12: a list is kept per grid square so an area can be fetched at home and
 // read in the field with no internet. The file name is the grid, upper case,
 // at most 6 characters. km and bearing in it are measured from the centre of
-// that grid, which is the point the list was fetched around.
+// that grid, which is the point the list was fetched around. The bearing has two
+// decimals since 2026-12-29: measure_from_me() needs the position, and a whole
+// degree is 0.8 km wrong at 87 km. Older files have whole degrees.
 static bool area_path(const char *grid, char *out, size_t sz)
 {
     char g[8];
@@ -96,7 +98,7 @@ static bool write_file(const char *path, const char *grid, const cats_t *c)
     for (int k = 0; k < CAT_COUNT; k++)
         for (int i = 0; i < c->n[k]; i++) {
             const place_t *p = &c->p[k][i];
-            fprintf(f, "%s\t%s\t%.2f\t%.0f\t%s\n", p->sig, p->ref, p->km, p->deg, p->name);
+            fprintf(f, "%s\t%s\t%.2f\t%.2f\t%s\n", p->sig, p->ref, p->km, p->deg, p->name);
         }
     bool bad = ferror(f) != 0;
     int errn = errno;
@@ -181,15 +183,30 @@ static void cache_load(void)
     sd_archive_unlock();
 }
 
+// The list on show is for the operator's own 4-character square but was measured
+// from another point in it: measure it from the operator's grid.
+// HA3HZ 2026-12-29: a list fetched for JN96 was kept when the 5th and 6th
+// character were entered, so a park 3 km away was shown 87 km away.
+// The list still holds the places nearest to the old point; Update fetches the
+// ones nearest to the new point.
+static void measure_from_me(const char *mine)
+{
+    double la0, lo0, la1, lo1;
+    if (strlen(mine) < 6 || !strcasecmp(mine, s_grid) || strncasecmp(mine, s_grid, 4)) return;
+    if (!maidenhead_to_latlon(s_grid, &la0, &lo0) || !maidenhead_to_latlon(mine, &la1, &lo1)) return;
+    for (int c = 0; c < CAT_COUNT; c++) places_remeasure(s_cats->p[c], s_cats->n[c], la0, lo0, la1, lo1);
+    ESP_LOGI(TAG, "list for %s measured again from %s", s_grid, mine);
+    snprintf(s_grid, sizeof s_grid, "%s", mine);
+}
+
 // The operator moved (grid changed by hand or by GPS): show the list that was
 // loaded in advance for the new grid, if the card has one. Called with s_lock.
 static void follow_my_grid(void)
 {
     char mine[10];
     settings_get_my_grid(mine, sizeof mine);
-    size_t l = strlen(s_grid) < 6 ? strlen(s_grid) : 6;       // a stored 4-character square covers all of it
-    if (strlen(mine) < 4 || (l >= 4 && !strncasecmp(mine, s_grid, l))) return;
-    if (!sd_archive_is_mounted() || !sd_archive_lock(2000)) return;
+    if (strlen(mine) < 4 || !strcasecmp(mine, s_grid)) return;
+    if (!sd_archive_is_mounted() || !sd_archive_lock(2000)) { measure_from_me(mine); return; }
     char path[64];
     char try4[5];
     snprintf(try4, sizeof try4, "%.4s", mine);
@@ -205,6 +222,7 @@ static void follow_my_grid(void)
         free(tmp);
     }
     sd_archive_unlock();
+    measure_from_me(mine);
 }
 
 int places_get(place_t *out, int max, int cat, char *grid, size_t grid_sz)

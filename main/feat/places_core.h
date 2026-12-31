@@ -36,6 +36,10 @@ bool places_area_name(const char *grid, char *out, size_t sz);
 const char *places_compass(float deg);
 // Keep the list sorted by distance: insert p into list[0..*n), cap entries.
 void places_insert(place_t *list, int *n, int cap, const place_t *p);
+// The list holds distance and bearing only, measured from one point. Work out
+// each place's position from that and measure it again from a second point.
+// Sorts the list again.
+void places_remeasure(place_t *list, int n, double lat0, double lon0, double lat1, double lon1);
 // Keep what the Latin-1 font can draw (æøå ...), repair names that were encoded
 // twice, drop accents it lacks, '?' for other scripts. Safe to apply again.
 void places_fold(char *dst, size_t sz, const char *utf8);

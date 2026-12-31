@@ -185,6 +185,25 @@ bool bandplan_region_is_known(bandplan_region_t setting, const char *grid)
     return grid && maidenhead_to_latlon(grid, &lat, &lon);
 }
 
+int bandplan_band_count(bandplan_region_t region)
+{
+    const bp_band_t *tbl;
+    int n;
+    region_table(region, &tbl, &n);
+    return n;
+}
+
+bool bandplan_band_at(bandplan_region_t region, int i, uint32_t *lo_hz, uint32_t *hi_hz)
+{
+    const bp_band_t *tbl;
+    int n;
+    region_table(region, &tbl, &n);
+    if (i < 0 || i >= n) return false;
+    *lo_hz = tbl[i].lo_hz;
+    *hi_hz = tbl[i].hi_hz;
+    return true;
+}
+
 bool bandplan_tx_in_band(uint32_t rf_lo_hz, uint32_t rf_hi_hz,
                          bandplan_region_t region)
 {

@@ -41,7 +41,7 @@ static uint16_t *s_fb;                  // RGB565, PIC_W x PIC_H
 static uint16_t *s_load;                // a saved picture being shown
 static lv_obj_t *s_list;                // the frequency list, over the picture
 static int s_drawn;
-static uint32_t s_gen, s_dial_before;
+static uint32_t s_gen;
 static EXT_RAM_BSS_ATTR char s_names[SAVED][40];
 
 static void tune(uint32_t hz)
@@ -54,7 +54,7 @@ static void tune(uint32_t hz)
 
 static void draw_row(int y, const uint16_t *g)
 {
-    if (y >= SSTV_H || !g) return;
+    if (y >= SSTV_H || !g || !s_fb) return;
     uint16_t *p = s_fb + (size_t)y * 2 * PIC_W;
     for (int x = 0; x < SSTV_W; x++) p[2 * x] = p[2 * x + 1] = g[x];
     memcpy(p + PIC_W, p, PIC_W * 2);
@@ -62,6 +62,7 @@ static void draw_row(int y, const uint16_t *g)
 
 static void redraw(void)
 {
+    if (!s_fb) return;
     memset(s_fb, 0, (size_t)PIC_W * PIC_H * 2);
     s_drawn = 0;
     lv_obj_invalidate(s_canvas);
@@ -77,8 +78,21 @@ static void save_now(void)
 
 static void show(int what);
 
+/* The two buttons that lead to sending. A QDX cannot send a picture
+ * (sstv_tx.c): they are greyed and a tap says so. */
+static lv_obj_t *s_tx_lbl[2];
+static bool no_send(void)
+{
+    if (!cat_is_qdx()) return false;
+    ui_toast("Sending pictures is not available on a QDX");
+    return true;
+}
+
 static void labels(void)
 {
+    for (int i = 0; i < 2; i++)
+        if (s_tx_lbl[i]) lv_obj_set_style_opa(lv_obj_get_parent(s_tx_lbl[i]),
+                                              cat_is_qdx() ? LV_OPA_40 : LV_OPA_COVER, 0);
     uint32_t hz = cat_get_frequency();
     if (!hz) hz = sstv_mode_dial_hz();
     char b[48];
@@ -237,7 +251,7 @@ static void saved_cb(lv_event_t *e)
 static void pick_send_cb(lv_event_t *e)
 {
     (void)e;
-    if (sstv_tx_keyed()) return;
+    if (sstv_tx_keyed() || no_send()) return;
     const int n = sstv_rx_list_tx(s_names, SAVED);
     pic_gallery_open(s_root, s_w, s_h, "Choose picture to send", s_names, n, thumb, picked_send, live);
 }
@@ -245,6 +259,7 @@ static void pick_send_cb(lv_event_t *e)
 static void send_this_cb(lv_event_t *e)
 {
     (void)e;
+    if (no_send()) return;
     s_txm = -1;
     show(SEND);
     labels();
@@ -389,11 +404,30 @@ static void list_build(int w, int h)
     }
 }
 
-static bool build(lv_obj_t *parent, int w, int h)
+// The picture buffers (1 MB) live only while the page is shown: kept, they
+// starved WSPR. See bufs_free() in wefax_view.c.
+static void bufs_free(void)
+{
+    heap_caps_free(s_fb);
+    heap_caps_free(s_load);
+    heap_caps_free(s_rgb);
+    s_fb = NULL;
+    s_load = NULL;
+    s_rgb = NULL;
+}
+
+static bool bufs_get(void)
 {
     s_fb = heap_caps_calloc((size_t)PIC_W * PIC_H, 2, MALLOC_CAP_SPIRAM);
     if (!s_fb) return false;
+    s_load = heap_caps_malloc(SSTV_W * SSTV_H * 2, MALLOC_CAP_SPIRAM);
+    s_rgb = heap_caps_malloc(SSTV_W * SSTV_H * 3, MALLOC_CAP_SPIRAM);
+    if (s_canvas) lv_canvas_set_buffer(s_canvas, s_fb, PIC_W, PIC_H, LV_COLOR_FORMAT_RGB565);
+    return true;
+}
 
+static void build(lv_obj_t *parent, int w, int h)
+{
     s_root = box(parent, 0, 0, w, h, 0x0a0e12);
     lv_obj_add_flag(s_root, LV_OBJ_FLAG_CLICKABLE);      // eats taps: no tune underneath
     lv_obj_clear_flag(s_root, LV_OBJ_FLAG_SCROLLABLE);
@@ -409,15 +443,13 @@ static bool build(lv_obj_t *parent, int w, int h)
     button(160, 258, 140, "Save", 0x235a37, save_cb, 0);
     button(10, 322, 290, "Saved pictures", 0x282c32, saved_cb, 0);
     label(10, 394, &lv_font_montserrat_24, 0x8090a0, "A picture starts\nby itself.");
-    button(10, 490, 290, "Choose picture to send", 0x6a2a2a, pick_send_cb, 0);
+    s_tx_lbl[0] = button(10, 490, 290, "Choose picture to send", 0x6a2a2a, pick_send_cb, 0);
 
     s_canvas = lv_canvas_create(s_root);
     lv_canvas_set_buffer(s_canvas, s_fb, PIC_W, PIC_H, LV_COLOR_FORMAT_RGB565);
     // Centred between the panel's buttons (they end at PANE_END) and MAN_X.
     lv_obj_set_pos(s_canvas, (PANE_END + MAN_X(w) - PIC_W) / 2, (h - PIC_H) / 2);
     list_build(w, h);
-    s_load = heap_caps_malloc(SSTV_W * SSTV_H * 2, MALLOC_CAP_SPIRAM);
-    s_rgb = heap_caps_malloc(SSTV_W * SSTV_H * 3, MALLOC_CAP_SPIRAM);
     s_w = w;
     s_h = h;
     // Manual start sits apart from the automatic side, under its own heading.
@@ -426,7 +458,7 @@ static bool build(lv_obj_t *parent, int w, int h)
     for (int i = 0; i < 3; i++)
         button_in(s_col_man, 0, 140 + i * 76, MAN_W, 60, MAN[i], 0x282c32, manual_cb, TX_MODE[i]);
     s_col_view = column(MAN_X(w), h, "Saved\npicture");
-    button_in(s_col_view, 0, 140, MAN_W, 72, "Send\nthis one", 0x6a2a2a, send_this_cb, 0);
+    s_tx_lbl[1] = button_in(s_col_view, 0, 140, MAN_W, 72, "Send\nthis one", 0x6a2a2a, send_this_cb, 0);
     button_in(s_col_view, 0, 232, MAN_W, 72, "Back to\nreceive", 0x282c32, back_cb, 0);
     s_col_send = column(MAN_X(w), h, "");
     s_step = lv_label_create(s_col_send);
@@ -448,7 +480,6 @@ static bool build(lv_obj_t *parent, int w, int h)
     col(s_col_view, false);
     col(s_col_send, false);
     s_timer = lv_timer_create(timer_cb, 500, NULL);
-    return true;
 }
 
 void sstv_view_set(lv_obj_t *parent, int w, int h, bool on)
@@ -456,12 +487,12 @@ void sstv_view_set(lv_obj_t *parent, int w, int h, bool on)
     bool shown = s_root && !lv_obj_has_flag(s_root, LV_OBJ_FLAG_HIDDEN);
     if (on == shown) return;
     if (on) {
-        if (!s_root && !build(parent, w, h)) { ui_toast("No memory for SSTV"); return; }
+        if (!bufs_get()) { ui_toast("No memory for SSTV"); return; }
+        if (!s_root) build(parent, w, h);
         lv_obj_clear_flag(s_root, LV_OBJ_FLAG_HIDDEN);
         lv_timer_resume(s_timer);
         show(LIVE);
         s_gen = sstv_rx_gen() - 1;           // redraw what is there
-        s_dial_before = cat_get_frequency();
         tune(sstv_mode_dial_hz());
         labels();
     } else {
@@ -469,6 +500,6 @@ void sstv_view_set(lv_obj_t *parent, int w, int h, bool on)
         lv_obj_add_flag(s_list, LV_OBJ_FLAG_HIDDEN);
         pic_gallery_close(); pulse(false);
         lv_timer_pause(s_timer);
-        tune(s_dial_before);
+        bufs_free();
     }
 }

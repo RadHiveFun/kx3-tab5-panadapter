@@ -21,7 +21,7 @@ static uint16_t *s_fb;                  // RGB565, WEFAX_W x s_h
 static uint8_t *s_load;                 // a saved picture being shown
 static lv_obj_t *s_list;                 // the station list, over the picture
 static int s_h, s_drawn, s_browse = -1;
-static uint32_t s_gen, s_dial_before;
+static uint32_t s_gen;
 static int s_w, s_h_root;
 static EXT_RAM_BSS_ATTR char s_names[SAVED][40];
 
@@ -35,7 +35,7 @@ static void tune(uint32_t hz)
 
 static void draw_row(int y, const uint8_t *g)
 {
-    if (y >= s_h) return;
+    if (y >= s_h || !s_fb) return;
     uint16_t *p = s_fb + (size_t)y * WEFAX_W;
     for (int x = 0; x < WEFAX_W; x++) {
         unsigned v = g ? g[x] : 0;
@@ -55,6 +55,7 @@ static void invalidate_rows(int from, int to)
 
 static void redraw(void)
 {
+    if (!s_fb) return;
     memset(s_fb, 0, (size_t)WEFAX_W * s_h * 2);
     s_drawn = 0;
     lv_obj_invalidate(s_canvas);
@@ -275,11 +276,28 @@ static void list_build(int w, int h)
     }
 }
 
-static bool build(lv_obj_t *parent, int w, int h)
+/* The picture buffers (up to 1.6 MB) live only while the page is shown. They
+ * were kept for good, and with SSTV's 1 MB that left WSPR 22 KB short of the
+ * 11.5 MB it needs: "out of memory" until a reboot (bench1, 2026-12-27). */
+static void bufs_free(void)
+{
+    heap_caps_free(s_fb);
+    heap_caps_free(s_load);
+    s_fb = NULL;
+    s_load = NULL;
+}
+
+static bool bufs_get(int h)
 {
     s_h = h - 4 < WEFAX_ROWS ? h - 4 : WEFAX_ROWS;
     s_fb = heap_caps_calloc((size_t)WEFAX_W * s_h, 2, MALLOC_CAP_SPIRAM);
     if (!s_fb) return false;
+    if (s_canvas) lv_canvas_set_buffer(s_canvas, s_fb, WEFAX_W, s_h, LV_COLOR_FORMAT_RGB565);
+    return true;
+}
+
+static void build(lv_obj_t *parent, int w, int h)
+{
     s_w = w;
     s_h_root = h;
 
@@ -314,7 +332,6 @@ static bool build(lv_obj_t *parent, int w, int h)
     lv_obj_set_pos(s_canvas, PIC_X, 2);
     list_build(w, h);
     s_timer = lv_timer_create(timer_cb, 500, NULL);
-    return true;
 }
 
 void wefax_view_set(lv_obj_t *parent, int w, int h, bool on)
@@ -322,12 +339,12 @@ void wefax_view_set(lv_obj_t *parent, int w, int h, bool on)
     bool shown = s_root && !lv_obj_has_flag(s_root, LV_OBJ_FLAG_HIDDEN);
     if (on == shown) return;
     if (on) {
-        if (!s_root && !build(parent, w, h)) { ui_toast("No memory for WeFax"); return; }
+        if (!bufs_get(h)) { ui_toast("No memory for WeFax"); return; }
+        if (!s_root) build(parent, w, h);
         lv_obj_clear_flag(s_root, LV_OBJ_FLAG_HIDDEN);
         lv_timer_resume(s_timer);
         s_browse = -1;
         s_gen = wefax_rx_gen() - 1;          // redraw what is there
-        s_dial_before = cat_get_frequency();
         tune(wefax_mode_dial_hz());
         labels();
     } else {
@@ -335,6 +352,6 @@ void wefax_view_set(lv_obj_t *parent, int w, int h, bool on)
         lv_obj_add_flag(s_list, LV_OBJ_FLAG_HIDDEN);
         pic_gallery_close();
         lv_timer_pause(s_timer);
-        tune(s_dial_before);
+        bufs_free();
     }
 }

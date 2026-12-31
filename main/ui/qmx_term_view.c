@@ -399,7 +399,8 @@ static const char *help_text(void)
     return
         "This needs the radio's SECOND USB serial port, which is off by default.\n\n"
         "On the QMX, set:\n\n"
-        "    System config -> GPS & Ser. ports -> USB serial ports -> 2\n\n"
+        "    Configuration -> System config -> GPS & Ser. ports\n"
+        "        -> USB serial ports -> 2\n\n"
         "Then POWER-CYCLE the QMX - the radio only offers the new port after a\n"
         "restart. Then reopen this screen. You only do this once.\n\n"
         "Already set it to 2? Check the radio is on and connected. Just after\n"
@@ -816,6 +817,9 @@ static void build(void)
 
 void qmx_term_view_open(void)
 {
+    /* A QDX has no menus and no second serial port. Here, so that the keyboard
+     * shortcut and /api/cmd are covered as well as the drawer. */
+    if (cat_is_qdx()) { ui_toast("Radio menus are not available on a QDX"); return; }
     build();
     /* Back to the generic title. qmx_term_view_open_gps() calls this first and
      * then overrides it, so a later plain open cannot inherit "GPS". */
@@ -864,6 +868,7 @@ void qmx_term_view_open(void)
 void qmx_term_view_open_gps(void)
 {
     qmx_term_view_open();
+    if (!s_open) return;                    /* refused */
     if (s_title_lbl) lv_label_set_text(s_title_lbl, "GPS  -  QMX internal receiver");
     set_state("opening the radio's GPS viewer...", 0x888888);
     post(CMD_GOTO_GPS, NULL);

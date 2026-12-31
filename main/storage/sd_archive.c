@@ -1,3 +1,4 @@
+#include "../kx3_identity.h"
 #include "sd_archive.h"
 #include "util/kx3_tx_quiet.h"
 #include "sd_io_buf.h"   // SD_IO_ALIGNED / sd_io_buf_alloc - DMA-clean transfer buffers
@@ -236,9 +237,9 @@ static void write_readme(void)
     const esp_app_desc_t *app = esp_app_get_description();
     if (app) fw = app->version;
     fprintf(f,
-        "QMX Panadapter - station backup\r\n"
+        KX3_PROGRAM_NAME " - station backup\r\n"
         "===============================\r\n"
-        "Automatic mirror of your QMX Panadapter's data, written by the Tab5\r\n"
+        "Automatic mirror of your " KX3_PROGRAM_NAME " data, written by the Tab5\r\n"
         "whenever this card is inserted. Grab the card to back up or move your\r\n"
         "whole station to another device - no PC required.\r\n"
         "\r\n"
@@ -285,7 +286,7 @@ static void write_readme(void)
         "  Insert the card BEFORE switching on - a card pushed in later is not\r\n"
         "  picked up until the next start-up.\r\n"
         "\r\n"
-        "Written by QMX Panadapter %s.\r\n",
+        "Written by " KX3_PROGRAM_NAME " %s.\r\n",
         fw);
     fclose(f);
     ESP_LOGI(TAG, "wrote %s", SD_README_PATH);
@@ -519,15 +520,11 @@ static void mirror_cw(void)
             // Written once, on the file's first creation. States the limitation
             // up front so nobody reads a gap as a decoder fault or as proof of
             // silence.
-            fprintf(f, "QMX Panadapter - decoded CW transcript\r\n"
+            fprintf(f, KX3_PROGRAM_NAME " - decoded CW transcript\r\n"
                        "Times are UTC, stamped at the first character of each line.\r\n"
                        "\r\n"
-                       "This is what the QMX's OWN decoder resolved and what the screen\r\n"
-                       "showed - not a verbatim record of everything sent. The radio's\r\n"
-                       "decode buffer holds 40 characters and is not circular, so fast or\r\n"
-                       "sustained sending overflows it and the excess is discarded before\r\n"
-                       "it ever reaches the Tab5. Unresolved characters are dropped too.\r\n"
-                       "Expect gaps; they do not mean the band was quiet.\r\n"
+                       "This file contains the CW text displayed by the Tab5. Fast or\r\n"
+                       "sustained sending may leave gaps. Undecoded characters are omitted.\r\n"
                        "\r\n");
         }
         if (fwrite(buf, 1, got, f) == got) {

@@ -12,6 +12,7 @@
 // adif_log.c only ever appends: anything before that offset was uploaded by
 // an earlier run, anything at/after it wasn't.
 
+#include "esp_attr.h"   // EXT_RAM_BSS_ATTR
 #include "qrz_upload.h"
 #include "adif_log.h"
 #include "settings.h"
@@ -71,11 +72,14 @@ static bool qrz_post_one(const char *api_key, const char *adif_line,
     *ok = false;
     reason[0] = '\0';
 
-    char enc_key[96], enc_adif[768];
+    char enc_key[96];
+    // A whole 1024-byte record with every byte escaped. At 768 a long record was
+    // cut without a word (T259). Upload task only.
+    static EXT_RAM_BSS_ATTR char enc_adif[1024 * 3 + 16];
     url_encode(api_key, enc_key, sizeof(enc_key));
     url_encode(adif_line, enc_adif, sizeof(enc_adif));
 
-    char body[900];
+    static EXT_RAM_BSS_ATTR char body[sizeof(enc_adif) + 160];
     int body_len = snprintf(body, sizeof(body), "KEY=%s&ACTION=INSERT&ADIF=%s", enc_key, enc_adif);
     if (body_len < 0 || (size_t)body_len >= sizeof(body)) {
         snprintf(reason, reason_sz, "ADIF record too long to upload");
@@ -168,7 +172,7 @@ bool qrz_upload_pending(qrz_upload_result_t *result)
     uint32_t n = start;
     int skipped = 0;
     for (; (int)n < total; n++) {
-        char record[512];
+        static EXT_RAM_BSS_ATTR char record[1024];   // a whole record (T259)
         if (!adif_log_get_record((int)n, record, sizeof(record))) {
             ESP_LOGW(TAG, "couldn't read record %u from log", (unsigned)n);
             break;

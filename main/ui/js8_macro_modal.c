@@ -16,7 +16,7 @@
 //
 // ⛔ WHAT IS NOT HERE, and why:
 //   - HB and CQ are @ALLCALL. They are not addressed to the selected station,
-//     so they belong on the global bar, not on a sheet titled with somebody's
+//     so they are elsewhere (Call CQ, and Send HB on the TX bar), not on a sheet titled with somebody's
 //     callsign.
 //   - MSG, MSG TO:, QUERY and QUERY CALL need an argument a Directed frame
 //     has no field for. The free-text box already carries 160 characters and

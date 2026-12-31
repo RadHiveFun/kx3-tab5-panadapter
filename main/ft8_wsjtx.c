@@ -41,7 +41,7 @@ typedef float complex cf;
 
 /* Every sizeable static goes to PSRAM on the Tab5 (internal RAM has no room:
  * see the internal RAM audit); host builds ignore the attribute.
- * Allocations over CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL (16 KB) - the kiss
+ * Plain malloc() (all of it since 2026-12-28, over 16 KB before) - the kiss
  * FFT plans - land in PSRAM by themselves. */
 #if defined(ESP_PLATFORM)
 #include "esp_attr.h"

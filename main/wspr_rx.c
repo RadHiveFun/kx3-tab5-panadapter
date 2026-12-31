@@ -38,6 +38,7 @@
 /* A burst closer than this owns the cycle, so do not open a 120 s capture in
  * front of it. Anything further away is a whole cycle we can still listen in. */
 #define WSPR_RX_TX_IMMINENT_S  10
+#include "tune_carrier.h"
 #include "cat/cat.h"   /* #290 PA-voltage guard */
 #include "wspr_spots.h"
 #include "net/pskreporter.h"
@@ -59,6 +60,14 @@ static const char *TAG = "wspr_rx";
 
 #define WSPR_CYCLE_MS     120000
 #define CAP_SAMPLES       ((uint32_t)(120 * (uint32_t)WSPR_SAMPLE_RATE_HZ))  /* 1,440,000 */
+/* The float capture is 5.76 MB. It is held in 256 KB segments, because as one
+ * block it took the only large hole in PSRAM and the 2.88 MB decoder window
+ * then found none: 2026-12-28 on bench1, 7897 KB free, largest block 2624 KB,
+ * and the receiver did not start. docs/wspr-memory.md. */
+#define CAP_SEG_SHIFT     16u
+#define CAP_SEG_LEN       (1u << CAP_SEG_SHIFT)
+#define CAP_SEGS          ((CAP_SAMPLES + CAP_SEG_LEN - 1u) / CAP_SEG_LEN)   /* 22 */
+#define CAP_AT(seg, i)    ((seg)[(uint32_t)(i) >> CAP_SEG_SHIFT][(uint32_t)(i) & (CAP_SEG_LEN - 1u)])
 /* ⛔ THIS WAS 8, AND IT WAS THE REAL SENSITIVITY LIMIT.
  *
  * Every one of the first 127 cycles ever run reported exactly 8 candidates -
@@ -984,6 +993,10 @@ static void file_spot(const wspr_decode_result_t *r, int64_t cycle_utc,
      * The call is checked too: a window captured in simulation can be decoded
      * after it was switched off. */
     if (qs->sim_mode_en || wspr_sim_is_phantom(sp.call)) sp.sent = 1;
+    /* A type 3 message whose hash we cannot name is shown, never reported:
+     * there is no call to report. */
+    const bool unnamed = strcmp(sp.call, WSPR_CALL_UNKNOWN) == 0;
+    if (unnamed) sp.sent = 1;
     wspr_spots_add(&sp);
 
     /* PSK Reporter, as WSJT-X does for WSPR. Until 2026-12-13 only FT8/FT4
@@ -993,7 +1006,7 @@ static void file_spot(const wspr_decode_result_t *r, int64_t cycle_utc,
      * transmitter's (the dial the spot was HEARD on + audio centre), not
      * whatever the hopper has tuned since. pskreporter_spot() applies the
      * on/off setting, the test-mode block and the callsign check. */
-    if (sp.dial_hz != 0 && snr_db != WSPR_SNR_UNKNOWN &&
+    if (!unnamed && sp.dial_hz != 0 && snr_db != WSPR_SNR_UNKNOWN &&
         strcasecmp(sp.call, qs->my_callsign) != 0) {
         const uint32_t tx_hz = sp.dial_hz +
             (uint32_t)lround((double)sp.freq_hz + 1.5 * 12000.0 / 8192.0);
@@ -1182,7 +1195,7 @@ static bool wf_begin(void)
  * hands back floats, the simulator synthesizes int16. Both are only ever read
  * relative to this capture's own median, so their differing absolute scales
  * cancel and no normalisation is needed here. */
-static void wf_row(const float *fsrc, const int16_t *isrc, long navail, int row)
+static void wf_row(float *const *fsrc, const int16_t *isrc, long navail, int row)
 {
     if (!s_wf_mag || row < 0 || row >= WSPR_WF_ROWS) return;
     const double bin_hz = WSPR_SAMPLE_RATE_HZ / WF_NFFT;
@@ -1195,7 +1208,7 @@ static void wf_row(const float *fsrc, const int16_t *isrc, long navail, int row)
         for (int i = 0; i < WF_NFFT; i++) {
             long s = off + i;
             if (s >= navail)  s_wf_in[i] = 0;
-            else if (fsrc)    s_wf_in[i] = (kiss_fft_scalar)fsrc[s];
+            else if (fsrc)    s_wf_in[i] = (kiss_fft_scalar)CAP_AT(fsrc, s);
             else              s_wf_in[i] = (kiss_fft_scalar)(isrc[s] / 32768.0);
         }
         kiss_fftr(s_wf_cfg, s_wf_in, s_wf_sp);
@@ -1446,9 +1459,53 @@ uint32_t wspr_rx_waterfall_seq(void) { return s_wf_seq; }
 
 static int16_t      *s_pcm[WSPR_PCM_SLOTS];
 static volatile bool s_pcm_busy[WSPR_PCM_SLOTS];
+static float        *s_cap[CAP_SEGS];
+
+/* The big blocks first, while the largest hole is whole; the 256 KB capture
+ * segments fill what is left. True when everything is held. Safe to call again:
+ * it takes only what is missing. */
+static bool rx_buffers_alloc(void)
+{
+    for (int i = 0; i < WSPR_PCM_SLOTS; i++) {
+        if (!s_pcm[i])
+            s_pcm[i] = heap_caps_malloc((size_t)CAP_SAMPLES * sizeof(int16_t),
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        s_pcm_busy[i] = false;
+        if (!s_pcm[i]) return false;
+    }
+    if (!wspr_decode_scratch_init(CAP_SAMPLES)) return false;
+    for (uint32_t k = 0; k < CAP_SEGS; k++) {
+        const uint32_t left = CAP_SAMPLES - k * CAP_SEG_LEN;
+        const uint32_t len  = left < CAP_SEG_LEN ? left : CAP_SEG_LEN;
+        if (!s_cap[k])
+            s_cap[k] = heap_caps_malloc((size_t)len * sizeof(float),
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!s_cap[k]) return false;
+    }
+    return true;
+}
+
+static void cap_free(void)
+{
+    for (uint32_t k = 0; k < CAP_SEGS; k++) { free(s_cap[k]); s_cap[k] = NULL; }
+}
 static QueueHandle_t s_dec_q;
 static TaskHandle_t  s_dec_task;
-static volatile bool s_dec_exited;
+static volatile bool s_dec_exited = true;
+/* The other two tasks of a visit. Set by wspr_rx_start() before the task is
+ * created and cleared by the task on its way out. */
+static volatile bool s_rx_alive;
+static volatile bool s_txsch_alive;
+
+/* The last visit's tasks are still closing: up to one candidate's decode, or an
+ * FT8 slot. They share s_pcm, s_cap, the decoder arena and s_dec_q with the next
+ * visit, so a new one must not start before they are gone: the old slot loop
+ * would see s_run true again, and free the memory and the queue in use. */
+static bool rx_still_closing(void)
+{
+    return s_rx_alive || s_txsch_alive || !s_dec_exited;
+}
+static bool s_start_when_closed;   /* the page asked while the last one closed */
 
 typedef struct {
     int     slot;
@@ -1627,7 +1684,7 @@ static void decode_one_window(int16_t *pcm, int64_t cycle_utc, int64_t window_st
     int    tried_this_pass = 0;
     /* Callsigns already reported this cycle. A station re-decoded after its own
      * subtraction is the same reception report, not a second one. */
-    char seen[WSPR_MAX_CANDS][7];
+    char seen[WSPR_MAX_CANDS][WSPR_CALL_LEN];
     int nseen = 0;
     /* #360: one mark per candidate the search found, whether it decoded or not.
      * Seeded from the FIRST pass only - a later pass re-runs the finder over
@@ -1792,11 +1849,14 @@ static void decode_one_window(int16_t *pcm, int64_t cycle_utc, int64_t window_st
             continue;
         }
 
+        /* Two stations we cannot name are still two stations: those are told
+         * apart by their 6-character grid. */
+        const char *who = strcmp(r.callsign, WSPR_CALL_UNKNOWN) ? r.callsign : r.grid;
         int dup = 0;
         for (int k = 0; k < nseen; k++)
-            if (!strcmp(seen[k], r.callsign)) { dup = 1; break; }
+            if (!strcmp(seen[k], who)) { dup = 1; break; }
         if (dup) continue;
-        if (nseen < WSPR_MAX_CANDS) snprintf(seen[nseen++], 7, "%s", r.callsign);
+        if (nseen < WSPR_MAX_CANDS) snprintf(seen[nseen++], sizeof(seen[0]), "%s", who);
 
         /* Take it out of the audio so the next pass can see underneath it.
          * Done for EVERY accepted decode including the last pass's - the cost
@@ -1804,8 +1864,8 @@ static void decode_one_window(int16_t *pcm, int64_t cycle_utc, int64_t window_st
          * which signals are still present. */
         if (pass + 1 < WSPR_PASSES) {
             uint8_t tones[WSPR_NSYM];
-            if (wspr_tones_from_message(r.callsign, r.grid, r.power_dbm, tones) &&
-                wspr_subtract(pcm, CAP_SAMPLES, r.freq_hz,
+            wspr_tones_from_bits(&r.msg, tones);
+            if (wspr_subtract(pcm, CAP_SAMPLES, r.freq_hz,
                               r.best_dt_samples, tones) > 0) {
                 subtracted++;
                 if (nsubbed < WSPR_MAX_CANDS) subbed_hz[nsubbed++] = r.freq_hz;
@@ -2434,13 +2494,74 @@ static void wspr_tx_sched_task(void *arg)
     }
     ESP_LOGI(TAG, "TX schedule task exiting");
     s_tx_sched_task = NULL;
+    s_txsch_alive = false;
     /* ⛔ PARK, NOT vTaskDelete. This task is created reapable, so its 16 KB
      * PSRAM stack is ours: vTaskDelete() leaked it on EVERY WSPR visit.
      * Measured on bench1 2026-11-11: PSRAM left after page entry fell
      * 1186 -> 1171 -> 1155 KB over three visits, and each start logged
      * "reaped 2 parked task(s)" for the three it creates.
      * tools/check_psram_tasks.py now refuses the build on this. */
+    /* `ws` is freed when its scope ends, and a parked task never gets there:
+     * 4.4 KB of PSRAM lost on every WSPR visit (bench1 2026-12-28). */
+    settings_buf_free(&ws);
+    ws = NULL;
     psram_task_park();
+}
+
+/* ---- LIVE CARPET WHILE WAITING FOR THE FIRST BOUNDARY (operator, 2026-12-21) ----
+ *
+ * Page entry used to leave the carpet empty until the next UTC cycle boundary,
+ * up to 120 s: rows were only drawn inside a boundary-aligned capture. The
+ * operator wants the stream from the moment the page opens, on the Tab5 and in
+ * the browser (both read this ring).
+ *
+ * The audio is there: the pre-ring fills from mode entry. This opens a throw-away
+ * capture with no backfill, paints rows as the samples land, and closes it at the
+ * boundary. It is NOT decoded - it is a partial cycle with no known start - and
+ * the real capture that follows is unchanged (it backfills from the pre-ring, as
+ * before). The partial cycle is closed with a boundary line like any other, so
+ * the line placement rule (k-th line closes boundary_cycle - k*120) still holds;
+ * it has no marks, so it carries no letters.
+ *
+ * Stops at once if the radio is armed or keying: our own burst must not paint
+ * the carpet. */
+static void wf_preview_until_boundary(float *const *cap)
+{
+    char txtext[64];
+    if (!cap || wspr_tx_get_status(txtext, sizeof(txtext), NULL) != WSPR_TX_IDLE) return;
+    const int64_t cyc0 = now_ms() / WSPR_CYCLE_MS;
+    const int64_t cycle_utc = cyc0 * (WSPR_CYCLE_MS / 1000);
+    if (!wf_begin()) return;
+    if (dsp_ft8_capture_begin_seg(cap, CAP_SEG_SHIFT, CAP_SAMPLES, 0) != ESP_OK) return;
+    /* The outer loop set s_wait_secs just before calling us, and the Tab5 dims the
+     * carpet and prints "waiting for the next cycle" for any value >= 0. Clear it:
+     * rows are arriving. (First attempt only skipped the update inside the loop and
+     * missed this earlier set - found on glass, 2026-12-21.) */
+    s_wait_secs = -1;
+    ESP_LOGI(TAG, "carpet preview: painting live until the next boundary");
+    while (s_run && now_ms() / WSPR_CYCLE_MS == cyc0) {
+        if (wspr_tx_get_status(NULL, 0, NULL) != WSPR_TX_IDLE) break;
+        const int got = dsp_ft8_capture_progress();
+        while (s_wf_rows_done < WSPR_WF_ROWS &&
+               (long)got >= wf_samples_for_row(s_wf_rows_done)) {
+            wf_row(cap, NULL, (long)got, s_wf_rows_done);
+            if (!s_run) break;
+        }
+#if !KX3_PORT_RECEIVE_ONLY
+        wspr_pa_guard_engage_if_pending();
+        wspr_pa_guard_restore_if_pending();
+#endif
+        /* s_wait_secs is NOT set: it dims the carpet and prints "waiting for
+         * the next cycle", which is wrong while rows are arriving (operator,
+         * 2026-12-21). */
+        set_status("capturing");
+        vTaskDelay(pdMS_TO_TICKS(250));
+    }
+    dsp_ft8_capture_finish(2000);
+    if (s_wf_rows_done > 0) {
+        wf_finalise();
+        wf_mark_boundary(cycle_utc);
+    }
 }
 
 static void wspr_rx_task(void *arg)
@@ -2496,38 +2617,23 @@ static void wspr_rx_task(void *arg)
         ESP_LOGW(TAG, "FT8 is still alive on entry - waiting for its teardown "
                       "before claiming memory, so WSPR's buffers don't end up "
                       "carved out next to FT8's still-live pool");
-        set_status("waiting for FT8 to release memory");
+        set_status("waiting for the decoder to free memory");
         for (int w = 0; w < WSPR_ALLOC_MAX_WAIT_TRIES && ft8_task_is_alive(); w++)
             vTaskDelay(pdMS_TO_TICKS(WSPR_ALLOC_WAIT_MS));
     }
-    float *cap = NULL;
-    bool   pcm_ok = false;
-    bool   arena_ok = false;  /* the decoder's scratch - docs/wspr-memory.md */
+    float *const *cap = s_cap;
+    bool   mem_ok = false;
     int    charged = 0;      /* iterations with nothing visibly holding it */
     bool   held_logged = false;
     for (int waited = 0;
-         charged < WSPR_ALLOC_TRIES && waited < WSPR_ALLOC_MAX_WAIT_TRIES;
+         s_run && charged < WSPR_ALLOC_TRIES && waited < WSPR_ALLOC_MAX_WAIT_TRIES;
          waited++) {
-        if (!cap) cap = heap_caps_malloc((size_t)CAP_SAMPLES * sizeof(float),
-                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        /* TWO int16 windows - the ping-pong. Only the int16 side is doubled:
-         * the float buffer is fully consumed by the conversion before the next
-         * capture opens, so a second would be 5.6 MB bought for nothing. */
-        pcm_ok = true;
-        for (int i = 0; i < WSPR_PCM_SLOTS; i++) {
-            if (!s_pcm[i])
-                s_pcm[i] = heap_caps_malloc((size_t)CAP_SAMPLES * sizeof(int16_t),
-                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            s_pcm_busy[i] = false;
-            if (!s_pcm[i]) pcm_ok = false;
-        }
         /* ⛔ THE DECODER'S WHOLE WORKING SET, ONCE, HERE - docs/wspr-memory.md.
          * It used to be allocated and freed inside every cycle, and every
          * cycle then depended on PSRAM fragmentation: 2026-11-11 on v1.26.0
-         * every cycle after the first decoded nothing. Taken last, after the
-         * two big buffers, while the heap is as clean as it will ever be. */
-        if (cap && pcm_ok && !arena_ok) arena_ok = wspr_decode_scratch_init(CAP_SAMPLES);
-        if (cap && pcm_ok && arena_ok) break;
+         * every cycle after the first decoded nothing. */
+        mem_ok = rx_buffers_alloc();
+        if (mem_ok) break;
         if (!s_run) break;                      /* asked to stop while waiting */
 
         /* The holder we can actually name. While it is alive the memory is
@@ -2552,11 +2658,14 @@ static void wspr_rx_task(void *arg)
                      (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
                      WSPR_ALLOC_TRIES - charged);
         }
-        set_status(held ? "waiting for FT8 to release memory" : "waiting for memory");
+        set_status(held ? "waiting for the decoder to free memory" : "waiting for memory");
         vTaskDelay(pdMS_TO_TICKS(WSPR_ALLOC_WAIT_MS));
     }
-    if (!cap || !pcm_ok || !arena_ok) {
-        ESP_LOGE(TAG, "could not allocate the receiver's memory (%u KB + %d x %u KB "
+    if (!mem_ok) {
+        /* Left while waiting is not a fault: say nothing, only clean up. */
+        const bool left = !s_run;
+        if (left) ESP_LOGI(TAG, "page left before the receiver had its memory");
+        else ESP_LOGE(TAG, "could not allocate the receiver's memory (%u KB + %d x %u KB "
                       "+ %u KB decoder) - %u KB free, largest block %u KB",
                  (unsigned)(CAP_SAMPLES * sizeof(float) / 1024),
                  WSPR_PCM_SLOTS,
@@ -2564,7 +2673,7 @@ static void wspr_rx_task(void *arg)
                  (unsigned)(wspr_decode_scratch_bytes(CAP_SAMPLES) / 1024),
                  (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024),
                  (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) / 1024));
-        free(cap);
+        cap_free();
         for (int i = 0; i < WSPR_PCM_SLOTS; i++) { free(s_pcm[i]); s_pcm[i] = NULL; }
         wspr_decode_scratch_deinit();
         /* And the decoder's shared 12000 -> 1500 Hz stream, ~1.4 MB of PSRAM
@@ -2572,7 +2681,7 @@ static void wspr_rx_task(void *arg)
          * different buffer. Freed HERE, with the buffers it was derived from,
          * so leaving the page really does give the memory back. */
         wspr_decode_capture_changed();
-        set_status("out of memory");
+        set_status(left ? "idle" : "out of memory");
         /* ⛔ AND MAKE IT SURVIVE THIS TASK, because the page reads
          * `wspr_rx_running() ? wspr_rx_status() : "receiver stopped"` - so the
          * one line that explains the failure was discarded by the very
@@ -2583,13 +2692,14 @@ static void wspr_rx_task(void *arg)
          * decodes, the band selector not reaching the radio, and a burst at the
          * wrong power - without ever being told the receiver had died on page
          * entry. It is one fault with no surface. */
-        set_fault("out of memory - receiver did not start");
+        if (!left) set_fault("out of memory - not receiving");
         /* This exit bypasses wspr_rx_stop() entirely, so the PA would stay
          * reduced for every later mode. See the note there. */
 #if !KX3_PORT_RECEIVE_ONLY
         wspr_pa_guard_release();
 #endif
         s_run = false; s_task = NULL;
+        s_rx_alive = false;      /* last: a new visit may start from here */
         psram_task_park();
         return;
     }
@@ -2635,8 +2745,8 @@ static void wspr_rx_task(void *arg)
      * array-bounds caught it, which is the compiler doing the job a hand-
      * maintained second copy of a constant always eventually needs. */
     for (int i = 0; i < WSPR_PCM_SLOTS; i++)
-        ESP_LOGI(TAG, "buffers: cap=%p (align %u)  pcm%d=%p (align %u)",
-                 (void *)cap, (unsigned)((uintptr_t)cap & 63u),
+        ESP_LOGI(TAG, "buffers: cap[0]=%p (align %u)  pcm%d=%p (align %u)",
+                 (void *)cap[0], (unsigned)((uintptr_t)cap[0] & 63u),
                  i, (void *)s_pcm[i], (unsigned)((uintptr_t)s_pcm[i] & 63u));
 
     int64_t last_cycle_idx = -1;
@@ -2680,6 +2790,12 @@ static void wspr_rx_task(void *arg)
          * boundary and its hand-off to the decoder costs that much), so `wait`
          * is 0 and the body below never runs on a normal cycle. See that task's
          * header for the numbers. */
+        /* Paint the carpet live instead of waiting blind - see the function. */
+        if (s_run && wait > 3000) {
+            wf_preview_until_boundary(cap);
+            t = now_ms(); into = t % WSPR_CYCLE_MS;
+            wait = 0;
+        }
         while (s_run && wait > 0) {
             int64_t chunk = wait > 500 ? 500 : wait;   /* stay responsive to stop */
             vTaskDelay(pdMS_TO_TICKS((uint32_t)chunk));
@@ -2935,7 +3051,7 @@ static void wspr_rx_task(void *arg)
          * were. The churn only added a 5.76 MB allocation per cycle to the
          * fragmentation lottery (docs/wspr-memory.md, 2026-11-11). */
         const bool wf_live = wf_begin();
-        esp_err_t err = dsp_ft8_capture_begin(cap, CAP_SAMPLES, backfill);
+        esp_err_t err = dsp_ft8_capture_begin_seg(cap, CAP_SEG_SHIFT, CAP_SAMPLES, backfill);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "capture_begin failed (%s) - skipping this cycle",
                      esp_err_to_name(err));
@@ -3038,7 +3154,7 @@ static void wspr_rx_task(void *arg)
          * out of the noise floor. */
         float peak = 0.0f;
         for (uint32_t i = 0; i < CAP_SAMPLES; i++) {
-            float a = cap[i] < 0 ? -cap[i] : cap[i];
+            float a = fabsf(CAP_AT(cap, i));
             if (a > peak) peak = a;
         }
         float gain = 1.0f;
@@ -3049,7 +3165,7 @@ static void wspr_rx_task(void *arg)
         }
         double sumsq = 0;
         for (uint32_t i = 0; i < CAP_SAMPLES; i++) {
-            float v = cap[i] * gain;
+            float v = CAP_AT(cap, i) * gain;
             if (v >  32767.0f) v =  32767.0f;
             if (v < -32768.0f) v = -32768.0f;
             sumsq += (double)v * v;
@@ -3133,7 +3249,7 @@ static void wspr_rx_task(void *arg)
         ESP_LOGE(TAG, "decode task did not exit - LEAKING the windows rather "
                       "than freeing memory it may still be reading");
 
-    free(cap);
+    cap_free();
     if (s_dec_exited) {
         for (int i = 0; i < WSPR_PCM_SLOTS; i++) { free(s_pcm[i]); s_pcm[i] = NULL; }
         wspr_decode_scratch_deinit();   /* after the join: the decoder is gone */
@@ -3143,12 +3259,13 @@ static void wspr_rx_task(void *arg)
          * so leaving the page really does give the memory back. */
         wspr_decode_capture_changed();
     }
-    if (s_dec_q) { vQueueDelete(s_dec_q); s_dec_q = NULL; }
+    if (s_dec_exited && s_dec_q) { vQueueDelete(s_dec_q); s_dec_q = NULL; }
     s_dec_task = NULL;
     set_status("idle");
     set_dec_status("%s", "");
     ESP_LOGI(TAG, "slot loop stopped");
     s_task = NULL;
+    s_rx_alive = false;          /* last: a new visit may start from here */
     psram_task_park();
 }
 
@@ -3245,6 +3362,17 @@ bool wspr_rx_start(void)
 #endif
     }
 
+    /* Not over the last visit's tasks - see rx_still_closing(). The page's 1 Hz
+     * tick starts it as soon as they are gone (wspr_rx_retry_if_faulted). */
+    if (rx_still_closing()) {
+        ESP_LOGW(TAG, "the last visit is still closing - starting when it is done");
+        s_start_when_closed = true;
+        set_fault("closing the last visit");
+        ui_mode_set(UI_MODE_WSPR);
+        return false;
+    }
+    s_start_when_closed = false;
+
     /* Claimed BEFORE the task exists, and cleared if creation fails - #199: a
      * flag set as the task's first statement means "has begun running" while
      * every reader needs "exists", and on this board the gap between the two is
@@ -3290,6 +3418,7 @@ bool wspr_rx_start(void)
     if (!s_dec_q) s_dec_q = xQueueCreate(WSPR_PCM_SLOTS, sizeof(wspr_dec_job_t));
     if (!s_dec_q) {
         ESP_LOGE(TAG, "could not create the decode queue");
+        s_dec_exited = true;
         s_run = false;
         ui_mode_set(UI_MODE_PANADAPTER);
         return false;
@@ -3339,6 +3468,7 @@ bool wspr_rx_start(void)
                                    tskIDLE_PRIORITY + 1, 1);
     if (!s_dec_task) {
         ESP_LOGE(TAG, "could not create the decode task");
+        s_dec_exited = true;
         vQueueDelete(s_dec_q); s_dec_q = NULL;
         s_run = false;
         ui_mode_set(UI_MODE_PANADAPTER);
@@ -3348,10 +3478,12 @@ bool wspr_rx_start(void)
     /* Core 1 for the same reason, and for one of its own: this task is what
      * arms the capture on the UTC boundary, and on core 0 it was queueing
      * behind taskLVGL to do it. */
+    s_rx_alive = true;
     s_task = psram_task_create_reapable(wspr_rx_task, "wspr_rx", 32768, NULL,
                                tskIDLE_PRIORITY + 1, 1);
     if (!s_task) {
         ESP_LOGE(TAG, "could not create the slot-loop task");
+        s_rx_alive = false;
         s_run = false;   /* stands the decode task down too */
         ui_mode_set(UI_MODE_PANADAPTER);
         return false;
@@ -3361,9 +3493,11 @@ bool wspr_rx_start(void)
      * wspr_tx_sched_task() for the measurement that moved it, and for why its
      * priority is above fft_task's when nothing else here is. 16 KB because
      * settings_load_all() puts a multi-kilobyte struct on this stack. */
+    s_txsch_alive = true;
     s_tx_sched_task = psram_task_create_reapable(wspr_tx_sched_task, "wspr_txsch",
                                16384, NULL, tskIDLE_PRIORITY + 5, 1);
     if (!s_tx_sched_task) {
+        s_txsch_alive = false;
         ESP_LOGE(TAG, "could not create the TX schedule task - "
                       "transmitting would key off the UTC grid, so WSPR stops here");
         s_run = false;   /* stands the other two down too */
@@ -3613,6 +3747,16 @@ static bool s_pa_cal_status_ok  = false;
 
 void wspr_pa_apply_declared_dbm(int8_t dbm)
 {
+    /* QDX: no Max. PA voltage to set - its power follows its supply. Without
+     * this every page entry and band hop logged "declared power NOT applied:
+     * not calibrated ... Max. PA voltage unchanged" (Mark N8MH's build-7 log,
+     * 2026-11-25). The dBm is only declared, which is all a QDX can do. */
+    if (cat_is_qdx()) {
+        snprintf(s_pa_cal_status, sizeof(s_pa_cal_status),
+                 "%d dBm declared - a QDX sets its own power", dbm);
+        s_pa_cal_status_ok = true;
+        return;
+    }
     /* ⛔ WSPR MAY ONLY WRITE Max. PA VOLTAGE WHILE IT ACTUALLY OWNS THE RADIO.
      *
      * Operator, 2026-09-17: mid-FT8 at full power, opening the settings drawer
@@ -3818,7 +3962,8 @@ void wspr_pa_decl_restore_check(void)
 {
     uint16_t before, ours;
     if (!settings_get_wspr_decl_restore(&before, &ours)) return;   /* the normal case */
-    if (wspr_rx_owns_pa() || s_decl_hold || power_cal_sweep_active()) return;
+    if (wspr_rx_owns_pa() || s_decl_hold || power_cal_sweep_active()
+        || tune_carrier_active()) return;   /* a tune uses the same record */
     /* A write still in flight leaves the cache holding the value from before
      * it - right after WSPR's own write that reads as `before`, and this would
      * clear the record as "restored". Wait for the read-back.
@@ -3939,6 +4084,7 @@ void wspr_rx_stop(void)
      * no receiver, and it is what wspr_rx_owns_pa() reads - a stale one would
      * keep the Output power control gated on a page nobody is looking at. */
     s_fault[0] = '\0';
+    s_start_when_closed = false;
     s_retry_left = WSPR_FAULT_RETRIES;
 
     /* T219: first restore attempt now, not on the poll task's next 5 s tick.
@@ -3969,14 +4115,17 @@ void wspr_rx_stop(void)
 void wspr_rx_retry_if_faulted(void)
 {
     if (s_run || !s_fault[0]) return;
-    if (s_retry_left <= 0) return;
     if (ui_mode_get() != UI_MODE_WSPR) return;
+    if (rx_still_closing()) return;
+    /* Waiting for the last visit is not a failure: it costs no retry. */
+    if (s_start_when_closed) { wspr_rx_start(); return; }
+    if (s_retry_left <= 0) return;
 
-    /* Both buffers, plus the stage-1 stream the decoder builds from them. No
-     * point taking the radio off the page to fail the same way. */
+    /* Exactly what the slot loop allocates. A guess here (1.5 MB for the
+     * decoder, which takes 3 MB) spent all three retries on a sure failure. */
     const size_t need = (size_t)CAP_SAMPLES * sizeof(float)
                       + (size_t)CAP_SAMPLES * sizeof(int16_t) * WSPR_PCM_SLOTS
-                      + 1536 * 1024;
+                      + wspr_decode_scratch_bytes(CAP_SAMPLES);
     const size_t have = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
     if (have < need) return;
 

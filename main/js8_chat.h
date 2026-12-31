@@ -20,10 +20,10 @@
  * before it and simply reports an empty store, so a failed allocation costs
  * the page and nothing else.
  *
- * ⚠ NO LOCK, deliberately and with the same reasoning js8_reasm records: the
- * writer is the decode task after its worker has joined, the readers are the
- * LVGL thread and the HTTP status handler, and every field is written before
- * the slot that publishes it. A torn read costs one repaint of one row.
+ * ⚠ LOCKED since our own transmissions are filed here too (2026-12-28). It
+ * had one writer, the decode task. The slot loop now writes as well, when a
+ * burst ends, and a decode can still be in flight then: two unlocked writers
+ * could take the same ring slot and lose a message.
  */
 
 #include <stdbool.h>
@@ -52,6 +52,10 @@ typedef struct {
     bool    active;         /* still in flight - the page marks it          */
     bool    truncated;      /* text was cut: the buffer or the codebook     */
     bool    compressed;     /* the coding the first frame declared          */
+    /* WE sent this. `sender` stays "" for it, so every tap handler that
+     * targets "the sender of this row" already does nothing - our own station
+     * must never become the TX target. */
+    bool    mine;
     /* ⛔ THE BAND THE CONVERSATION RAN ON, stamped when the entry is first
      * created and never re-stamped. `freq_hz` above is the AUDIO OFFSET, which
      * says nothing about the band - two conversations a band apart can both
@@ -116,7 +120,9 @@ bool js8_chat_at(int i, js8_chat_msg_t *out);
  *
  * `sel` NULL or "" copies everything. A message whose sender is "" (a
  * free-text run nothing identified) can never match a selection, so it is
- * dropped while one is active. Returns how many were written.
+ * dropped while one is active. OUR OWN message matches when its text names the
+ * selected station - otherwise a filtered conversation shows one side only.
+ * Returns how many were written.
  *
  * ⚠ THE THIRD READER IS DELIBERATELY NOT THIS: /api/status carries an
  * 8-message `chat` preview so the operator can see decodes arriving without

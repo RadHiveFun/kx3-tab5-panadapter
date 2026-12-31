@@ -3,3 +3,8 @@
 *.sh text eol=lf
 *.bin binary
 *.gz binary
+
+# Unified diff context requires a leading space, including on empty lines.
+tools/patches/tab5.patch text eol=lf -whitespace
+
+*.kx3 binary

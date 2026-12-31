@@ -1,3 +1,4 @@
+#include "../kx3_identity.h"
 #include "esp_attr.h"   // EXT_RAM_BSS_ATTR
 #include "config_io.h"
 
@@ -15,6 +16,7 @@
 #include "rtty_rx.h"           // R019: rtty_rx_defaults() for the rtty_* keys
 #include "audio/rx_audio.h"     // rx_audio_apply_settings() - an import must be audible
 #include "adif/lotw_upload.h"   // lotw_read/store_cert/key_b64 for full backup
+#include "cat/qdx_model.h"       // qdx_model_str/parse - the QDX band set line
 #include "adif/subdiv.h"        // roster_states = US,CA
 
 static const char *TAG = "config_io";
@@ -48,7 +50,7 @@ char *config_io_export(size_t *out_len)
     int cap = CFG_BUF_BYTES;
     #define APP(...) do { if (n < cap) n += snprintf(buf + n, cap - n, __VA_ARGS__); } while (0)
 
-    APP("# QMX Panadapter config (M5Stack Tab5).\n");
+    APP("# " KX3_PROGRAM_NAME " config (M5Stack Tab5).\n");
     APP("# Edit values and re-upload, or share a single section (e.g. [memories]).\n");
     APP("# Lines starting with # are ignored; unknown keys are ignored. Upload\n");
     APP("# MERGES: only keys present here change. Most settings apply on restart.\n");
@@ -136,6 +138,9 @@ char *config_io_export(size_t *out_len)
      * path - see RX_AUDIO_AM_HALF_BW_HZ in audio/rx_audio.h. */
     APP("rxaud_am_half_bw_h100 = %u\n", (unsigned)c->rxaud_am_half_bw_h100);
     APP("rxaud_agc_off        = %s\n", yn(c->rxaud_agc_off));            // AGC bypass: fixed gain at the ceiling
+    APP("rxaud_agc_hang       = %s\n", yn(c->rxaud_agc_hang));           // Hang AGC on CW
+    APP("qdx_bw_ssb_h100      = %u\n", (unsigned)c->qdx_bw_ssb_h100);    // QDX: Tab5 SSB width, 100 Hz units
+    APP("qdx_bw_cw_hz         = %u\n", (unsigned)c->qdx_bw_cw_hz);       // QDX: Tab5 CW width, Hz
     APP("hp_mute            = %s\n", yn(c->hp_mute_en));            // mute speaker when headphones are in
     APP("psk_rx_en          = %d\n", c->psk_rx_en ? 1 : 0);       // propagation feedback (who hears me)
     APP("bt_mouse_en        = %d\n", c->bt_mouse_en ? 1 : 0);     // BLE mouse
@@ -162,6 +167,9 @@ char *config_io_export(size_t *out_len)
        logs that rather than leaving it to be discovered. */
     APP("rx_source          = %s\n", rx_source_str(c->rx_source));
     APP("line_in_gain_db    = %u\n", (unsigned)c->line_in_gain_db);
+    /* QDX band set - limits QDX TRANSMIT to its bands (cat/qdx_model.h):
+       low | high | m80 m60 m40 m30 m20 m17 m15 m12 m10 */
+    APP("qdx_model          = %s\n", qdx_model_str(c->qdx_model));
     /* #302: 0 = 14.074.000, 1 = 14,074,000 */
     APP("freq_sep_style     = %u\n", (unsigned)c->freq_sep_style);
     APP("qmx_gps            = %s\n", yn(c->qmx_gps));
@@ -578,6 +586,9 @@ int config_io_import(char *text)
             else if (!strcasecmp(key, "rxaud_agc_release_ms")) settings_set_rxaud_agc_release_ms((uint16_t)atoi(val));
             else if (!strcasecmp(key, "rxaud_am_half_bw_h100")) settings_set_rxaud_am_half_bw_h100((uint8_t)atoi(val));
             else if (!strcasecmp(key, "rxaud_agc_off"))        settings_set_rxaud_agc_off(to_bool(val));
+            else if (!strcasecmp(key, "rxaud_agc_hang"))       settings_set_rxaud_agc_hang(to_bool(val));
+            else if (!strcasecmp(key, "qdx_bw_ssb_h100"))      settings_set_qdx_bw_ssb_h100((uint8_t)atoi(val));
+            else if (!strcasecmp(key, "qdx_bw_cw_hz"))         settings_set_qdx_bw_cw_hz((uint16_t)atoi(val));
             else if (!strcasecmp(key, "hp_mute"))             settings_set_hp_mute_en(to_bool(val));
             else if (!strcasecmp(key, "psk_rx_en"))         settings_set_psk_rx_en(atoi(val) != 0);
             else if (!strcasecmp(key, "bt_mouse_en"))       settings_set_bt_mouse_en(atoi(val) != 0);
@@ -622,6 +633,13 @@ int config_io_import(char *text)
             }
             else if (!strcasecmp(key, "line_in_gain_db"))
                 settings_set_line_in_gain_db((uint8_t)atoi(val));
+            else if (!strcasecmp(key, "qdx_model")) {
+                /* An unknown value changes nothing: a typo must never move
+                 * which bands a QDX can key on. */
+                uint8_t m;
+                if (qdx_model_parse(val, &m)) settings_set_qdx_model(m);
+                else ESP_LOGW(TAG, "qdx_model '%s' not recognised - unchanged", val);
+            }
             else if (!strcasecmp(key, "freq_sep_style"))    settings_set_freq_sep_style((uint8_t)atoi(val));
             else if (!strcasecmp(key, "qmx_gps"))           settings_set_qmx_gps(to_bool(val));
             else if (!strcasecmp(key, "freq_keypad_10key")) settings_set_freq_kp_calc(to_bool(val));

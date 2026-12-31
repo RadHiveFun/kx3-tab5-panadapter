@@ -80,7 +80,7 @@ typedef int (*lotw_sign_fn)(void *ctx, const uint8_t *data, size_t len,
 
 // Build the complete uncompressed TQ8 text for n_qsos QSOs.
 // app_ident: application name/version for the TQSL_IDENT header,
-//            e.g. "QMX-Panadapter 0.21.0".
+//            e.g. "QRP-Atlas 0.21.0".
 // Returns a NUL-terminated malloc'd buffer (caller frees with free()),
 // or NULL on error with a message in errbuf.
 char *lotw_tq8_build(const lotw_station_t *st,

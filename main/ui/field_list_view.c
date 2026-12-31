@@ -31,7 +31,7 @@
 #define PER_ROW  ((FILTERS + 2) / 3)
 
 static lv_obj_t *s_root, *s_title, *s_list, *s_empty, *s_rail;
-static lv_point_precise_t s_arrow_pts[ROWS_MAX][2][3];   /* shaft, head: lv_line keeps the pointer */
+static EXT_RAM_BSS_ATTR lv_point_precise_t s_arrow_pts[ROWS_MAX][2][3];   /* shaft, head: lv_line keeps the pointer */
 static bool      s_places;
 static int       s_filter;               // 0 = all, 1..CAT_COUNT, then cluster
 static int       s_rows;

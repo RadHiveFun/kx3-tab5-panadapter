@@ -1,5 +1,7 @@
 #include <stdint.h>
 #include "places_core.h"
+#include "util/maidenhead.h"
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -82,6 +84,22 @@ void places_insert(place_t *list, int *n, int cap, const place_t *p)
     if (move > 0) memmove(&list[i + 1], &list[i], (size_t)move * sizeof *list);
     list[i] = *p;
     if (*n < cap) (*n)++;
+}
+
+void places_remeasure(place_t *list, int n, double lat0, double lon0, double lat1, double lon1)
+{
+    const double rad = 3.14159265358979323846 / 180.0, R = 6371.0;   // R as in haversine_km()
+    double sf = sin(lat0 * rad), cf = cos(lat0 * rad);
+    int done = 0;
+    for (int i = 0; i < n; i++) {
+        place_t p = list[i];
+        double d = p.km / R, b = p.deg * rad;
+        double la = asin(sf * cos(d) + cf * sin(d) * cos(b));
+        double lo = lon0 * rad + atan2(sin(b) * sin(d) * cf, cos(d) - sf * sin(la));
+        p.km  = (float)haversine_km(lat1, lon1, la / rad, lo / rad);
+        p.deg = (float)bearing_deg(lat1, lon1, la / rad, lo / rad);
+        places_insert(list, &done, n, &p);      // done <= i: only entries already read are moved
+    }
 }
 
 // One UTF-8 code point; a stray byte counts as itself (Latin-1).

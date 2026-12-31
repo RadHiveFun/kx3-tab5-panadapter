@@ -84,14 +84,14 @@ const char *manual_log_mode(void)
      * contact is not written with a wrong one. */
     if (ui_mode_get() == UI_MODE_RTTY) return rtty_log_mode();   /* F06 */
     if (ui_mode_get() == UI_MODE_FT8)  return ft8_op_mode_name();
-    const char *m = cat_get_mode_str();
+    const char *m = ui_demod_mode_str();
     if (!m || !m[0] || strncmp(m, "DiGi", 4) == 0) return "";
     return m;
 }
 
 const char *manual_log_no_mode_reason(void)
 {
-    const char *m = cat_get_mode_str();
+    const char *m = ui_demod_mode_str();
     return (m && m[0]) ? "DiGi: log from the FT8, RTTY, PSK31 or Olivia page"
                        : "No CAT - the radio must be connected to log";
 }

@@ -67,6 +67,9 @@ bool ui_pointer_is_hot(void);
  * dsp and cat exist. */
 void ui_apply_saved_mode_view(void);
 void ui_apply_saved_mode_start(void);
+void ui_show_home(void);          /* the mode board; called once at boot */
+void ui_home_ready(void);   /* end of start-up: tiles accept taps */
+void ui_splash_fade(int brightness_pct);   /* ends the start-up splash */
 
 /* Select a digital-mode dial frequency and keep a bounded confirmation request
  * alive until CAT reports both that frequency and DiGi mode. This is shared by
@@ -99,6 +102,10 @@ void ui_toast_ms(const char *msg, uint32_t ms);
 /* The same, for what must not be missed: opaque, red-framed, closed by any
  * press anywhere (the press still reaches what is under it). Any task. */
 void ui_toast_alert_ms(const char *msg, uint32_t ms);
+/* Why Antenna Tune ended by itself: red toast on the Tab5, toast in the browser. */
+void ui_tune_report(const char *msg);
+/* Output power was changed during a tune: apply it when the tune has ended. */
+void ui_output_power_after_tune(void);
 
 /* A notice the operator must dismiss with OK. Use this - not a toast - for
  * anything they have to ACT on: a toast leaves on its own whether or not it
@@ -452,6 +459,8 @@ void ui_dev_canvas_hide(unsigned mask);
 void ui_set_drawer_expert(bool expert);
 /* Scroll the open drawer so a section below the fold can be screenshotted. */
 void ui_set_drawer_scroll_y(int y);
+/* Show one side-rail page (0 = Favourites). Dev action only. */
+void ui_set_drawer_page(int page);
 /* Re-lay the drawer for the current mode AND FT8 sub-mode. Called when the
  * sub-mode changes, because FT8/FT4/JS8 share one ui_mode_t and the JS8
  * submode picker is shown for only one of them. */
@@ -478,6 +487,8 @@ void ui_help_overlay_changed(void);
 // can skip drawing the spectrum/waterfall canvases underneath one, the same
 // way it already skips them in FT8 mode - see render.c's pan_visible.
 bool ui_any_overlay_active(void);
+/* True while the full-size frequency keypad is open (render.c pauses the panadapter). */
+bool ui_freq_keypad_pauses_pan(void);
 
 /* ---- SERVER MODE (T19, Sam W7STF's A1) ------------------------------------
  *
@@ -535,6 +546,15 @@ void ui_rit_notify_retune(void);
 // UI's view buttons.
 void ui_request_base_mode(bool ft8);
 void ui_request_base_mode_m(ui_mode_t m);
+/* A page switch is queued, or its saved dial/mode is still being restored.
+ * LVGL thread only. A preset asked for with the page must wait for this. */
+bool ui_page_switch_pending(void);
+// Any task: open or close the mode board, and read it. The browser follows it.
+void ui_request_mode_board(bool open);
+bool ui_mode_board_shown(void);
+const char *ui_home_status(int *state);   /* the mode board's status line; state 0..3, see mb_status_paint() */
+const char *ui_splash_byline(void);       /* second line of the splash */
+bool ui_home_is_ready(void);   // start-up finished: a mode can be chosen
 // Any task: show the keyboard-mode page as this variant (rtty_variant_t).
 void ui_request_rtty_variant(int variant);   // names any of the three pages
 
@@ -675,11 +695,18 @@ void ui_set_db_labels(float db_min, float db_max);
 
 // Phase 5.10G: passband indicator (CAT FW or mode default)
 void ui_update_passband_width(uint32_t hz);
+/* Set the filter width as the BW popup does - radio (QMX) or Tab5 filter (QDX, AM). */
+void ui_set_bw_hz(uint32_t hz);
 
 // Phase 9 (v0.9.5): read-only getters for the web server status JSON.
 // Updated by the CAT task; readers may observe a torn ASCII string briefly
 // during a mode change. Acceptable for a 1 Hz status poll.
 const char *ui_get_mode_str(void);
+/* The mode being operated: the radio's MD on a QMX; on a QDX, which always
+ * answers MD with USB (raw 2), the Tab5's own mode. Use this for anything that
+ * gates on "is it CW" for display or logging - cat_get_mode_str() says "USB"
+ * on a QDX CW page (Mark N8MH, 2026-12-05: no CW text on the web). */
+const char *ui_demod_mode_str(void);
 const char *ui_get_band_str(void);
 /* The same for display: "---" when the dial is outside every amateur band. */
 const char *ui_get_band_label_str(void);
@@ -765,15 +792,17 @@ void ui_kbd_bridge_init(void);
 // name a section the firmware does not have.
 int  ui_drawer_map_count(void);
 bool ui_drawer_map_entry(int idx, int *id, const char **group, const char **label,
-                         bool *in_basic, bool *in_adv);
-// Replace both masks (bit N = section id N) and re-lay the drawer. Safe from
-// the httpd task: it takes the display lock itself.
-void ui_drawer_map_set(uint64_t basic_mask, uint64_t adv_mask);
+                         bool *in_basic, bool *in_adv, bool *in_fav);
+// Replace the masks (bit N = section id N; fav = the starred cards) and re-lay
+// the drawer. Safe from the httpd task: it takes the display lock itself.
+// False = the lock was not free; nothing was changed or stored.
+bool ui_drawer_map_set(uint64_t basic_mask, uint64_t adv_mask, uint64_t fav_mask);
 // Seeded from the group table's own expert flag, so the browser never has to
-// know what the firmware considers advanced.
-void ui_drawer_map_defaults(void);
+// know what the firmware considers advanced. Also the first-boot favourites, in
+// their first-boot order. False as above.
+bool ui_drawer_map_defaults(void);
 // Current masks, so a partial update can leave untouched sections alone.
-void ui_drawer_map_masks(uint64_t *basic, uint64_t *adv);
+void ui_drawer_map_masks(uint64_t *basic, uint64_t *adv, uint64_t *fav);
 
 /* Called by app_main when start-up is finished. Until then the "Now turn on
  * or reboot your QMX/+" prompt stays hidden: obeying it mid-boot starves

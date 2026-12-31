@@ -20,6 +20,7 @@
 #include "tx_band_guard.h"   // T48: refuse to key outside the region's allocation
 #include "ui/ui.h"      // ui_toast_ms - a TX refusal has to reach the screen
 
+#include <limits.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -40,6 +41,8 @@
 #include "ft8/js8_text.h"
 
 #include "cat/cat.h"
+#include "audio/qdx_usb_tx.h"   // QDX TX: tones over USB audio
+#include "util/psram_task.h"    // QDX Tune task
 #include "storage/settings.h"
 
 static const char *TAG = "ft8_tx";
@@ -182,10 +185,12 @@ static volatile int      s_last_abort_ms   = -1;
 static int64_t s_pcm_slot_start_ms;
 static uint32_t s_pcm_dial_hz;
 #endif
+static volatile bool     s_last_complete   = false;   // see ft8_tx_last_complete()
 
 // Last PC;/SW; reading taken at the tail of a TX burst (see ft8_tx_run).
 static float    s_last_power_w = -1.0f;
 static float    s_last_swr     = -1.0f;
+static uint32_t s_last_pwr_swr_gen = 0;   // cat_link_gen() at capture: another radio's reading is not shown
 static int64_t  s_last_pwr_swr_us = -1;  // esp_timer_get_time() at capture, -1 if never
 
 // SWR protection latch. Set when a burst is cut short for high SWR; blocks
@@ -200,7 +205,7 @@ float ft8_tx_get_last_power_swr(float *power_w, float *swr)
 {
     if (power_w) *power_w = s_last_power_w;
     if (swr) *swr = s_last_swr;
-    if (s_last_pwr_swr_us < 0) return -1.0f;
+    if (s_last_pwr_swr_us < 0 || s_last_pwr_swr_gen != cat_link_gen()) return -1.0f;
     return (float)(esp_timer_get_time() - s_last_pwr_swr_us) / 1e6f;
 }
 
@@ -533,6 +538,28 @@ int ft8_tx_pick_tone_hz(void)
         return s_tone_pref_hz;
     }
     return ft8_find_clear_tone_hz_near(s_tone_pref_hz);
+}
+
+int ft8_tx_pick_heartbeat_tone_hz(void)
+{
+    if (s_tone_hold) return s_tone_pref_hz;
+
+    // Not ft8_find_clear_tone_hz_near(): that one walks the whole passband and
+    // would leave the heartbeat part of it when the part is busy.
+    int n_slots = 0, n = 0;
+    const uint64_t occupied = build_tone_occupancy(&n_slots, &n);
+    const int mid = (FT8_TX_HB_MIN_HZ + FT8_TX_HB_MAX_HZ) / 2;
+    int best = mid, best_d = INT_MAX;
+    for (int hz = FT8_TX_HB_MIN_HZ; hz + FT8_AUDIO_SLOT_HZ <= FT8_TX_HB_MAX_HZ;
+         hz += FT8_AUDIO_SLOT_HZ) {
+        const int bin = (hz - FT8_AUDIO_SCAN_MIN_HZ) / FT8_AUDIO_SLOT_HZ;
+        if (bin < 0 || bin >= n_slots || (occupied & (1ULL << bin))) continue;
+        const int d = hz > mid ? hz - mid : mid - hz;
+        if (d < best_d) { best_d = d; best = hz; }
+    }
+    ESP_LOGI(TAG, "heartbeat tone: %d Hz (%s, %d stations heard)", best,
+             best_d == INT_MAX ? "all slots busy" : "clear", n);
+    return best;
 }
 
 ft8_clash_t ft8_tx_clash_level(void)
@@ -929,11 +956,213 @@ bool ft8_tx_build_request_text(const char *message_text,
 // Arm / disarm / abort / status
 // ---------------------------------------------------------------------------
 
+/* ── QDX transmit (Mark Hammond N8MH's QDX TX, 2026-11-18/19) ────────────
+ * A QDX takes no TA; tones: it transmits the USB audio it is given. So on a
+ * QDX a burst is:
+ *   1. cat_qdx_tx_enter:    Q9 0 + the TRUE dial, both read back
+ *   2. cat_qdx_key_down:    QDX model bands + band guard at the keying site,
+ *                           then TX;
+ *   3. qdx_usb_tx_play_fsk: the CPFSK symbols as 48 kHz USB audio, timed by
+ *                           the sample count
+ *   4. cat_qdx_key_up:      RX; (always, three tries)
+ *   5. cat_qdx_tx_exit:     IQ mode back on, VFO back under the dial (always)
+ * The QMX's TA path, its PC;/SW; power sampling and SWR trip do not apply: a
+ * QDX has no TA and no power readback. Antenna Tune on a QDX is one steady
+ * 1500 Hz tone through the same path (tune_modal.c).
+ * s_qdx_tx_busy: a burst or a tune owns the QDX transmit path. */
+#define QDX_TUNE_HZ   1500u
+#define QDX_TUNE_S      15u   /* Mark 2026-11-19: long key-down is hard on the QDX finals */
+static volatile bool     s_qdx_tx_busy     = false;
+static volatile bool     s_qdx_tune_active = false;
+static volatile bool     s_qdx_tune_stop   = false;
+static volatile uint32_t s_qdx_tune_dial   = 0;
+static volatile int64_t  s_qdx_tune_t0_us  = 0;
+
+static void qdx_tune_task(void *arg)
+{
+    (void)arg;
+    const uint32_t dial = s_qdx_tune_dial;
+    cat_poll_hold(CAT_HOLD_TX_BURST);
+    char gerr[160] = "";
+    if (cat_qdx_tx_enter(dial) == ESP_OK) {
+        const uint32_t rf = dial + QDX_TUNE_HZ;
+        if (cat_qdx_key_down(dial, rf, rf, "Antenna Tune", gerr, sizeof gerr) == ESP_OK) {
+            ESP_LOGI(TAG, "QDX Tune: keyed, %u Hz tone (RF %lu Hz), up to %u s",
+                     (unsigned)QDX_TUNE_HZ, (unsigned long)rf, (unsigned)QDX_TUNE_S);
+            static const uint8_t tone0[1] = { 0 };
+            esp_err_t perr = ESP_OK;
+            (void)qdx_usb_tx_play_fsk(tone0, 1, (float)QDX_TUNE_HZ, 1.0f,
+                                      QDX_TUNE_S * QDX_USB_TX_RATE_HZ, &s_qdx_tune_stop, &perr);
+        } else {
+            ESP_LOGE(TAG, "QDX Tune not keyed: %s", gerr[0] ? gerr : "TX; failed");
+            if (gerr[0]) ui_toast_alert_ms(gerr, 10000);
+        }
+        /* Always: also covers a TX; that landed but reported an error. */
+        if (cat_qdx_key_up() != ESP_OK)
+            ESP_LOGE(TAG, "QDX Tune: RX; NOT confirmed sent");
+    } else {
+        ESP_LOGE(TAG, "QDX Tune: the radio did not confirm native mode - not keyed");
+        ui_toast_alert_ms("QDX Tune refused: the radio did not confirm the dial", 8000);
+    }
+    cat_qdx_tx_exit(dial);   /* always: also undoes a half-done enter */
+    cat_poll_release(CAT_HOLD_TX_BURST);
+    ESP_LOGI(TAG, "QDX Tune: ended after %lld ms",
+             (long long)((esp_timer_get_time() - s_qdx_tune_t0_us) / 1000));
+    s_qdx_tx_busy     = false;
+    s_qdx_tune_active = false;
+    psram_task_park();
+}
+
+bool ft8_tx_qdx_tune_start(char *err, size_t err_len)
+{
+    if (err && err_len) err[0] = 0;
+    if (!cat_is_qdx() || !qdx_usb_tx_ready()) {
+        if (err) snprintf(err, err_len, "QDX transmit is not available");
+        return false;
+    }
+    if (s_qdx_tune_active || s_qdx_tx_busy || s_state == FT8_TX_ACTIVE) {
+        if (err) snprintf(err, err_len, "A transmission is already in progress");
+        return false;
+    }
+    if (cat_user_pause_active()) {
+        if (err) snprintf(err, err_len, "Radio released - take it back first");
+        return false;
+    }
+    if (cat_poll_held_by_other(CAT_HOLD_TX_BURST)) {
+        if (err) snprintf(err, err_len, "Another transmission holds the radio");
+        return false;
+    }
+    const uint32_t d = cat_get_frequency();
+    if (!cat_qdx_tx_band_ok(d + QDX_TUNE_HZ, d + QDX_TUNE_HZ)) {
+        if (err) snprintf(err, err_len, "Tune: %lu kHz is outside the %s bands",
+                          (unsigned long)(d / 1000), cat_qdx_model_label());
+        return false;
+    }
+    s_qdx_tune_dial   = d;
+    s_qdx_tune_stop   = false;
+    s_qdx_tune_active = true;
+    s_qdx_tx_busy     = true;
+    s_qdx_tune_t0_us  = esp_timer_get_time();
+    (void)psram_task_reap();
+    if (!psram_task_create_reapable(qdx_tune_task, "qdx_tune", 8192, NULL, 2, 1)) {
+        s_qdx_tune_active = false;
+        s_qdx_tx_busy     = false;
+        if (err) snprintf(err, err_len, "Could not start the tune task");
+        return false;
+    }
+    return true;
+}
+void ft8_tx_qdx_tune_stop(void)   { s_qdx_tune_stop = true; }
+bool ft8_tx_qdx_tune_active(void) { return s_qdx_tune_active; }
+int  ft8_tx_qdx_tune_left_s(void)
+{
+    if (!s_qdx_tune_active) return 0;
+    int64_t el = (esp_timer_get_time() - s_qdx_tune_t0_us) / 1000000;
+    return el >= (int64_t)QDX_TUNE_S ? 0 : (int)(QDX_TUNE_S - el);
+}
+
+/* The RF width a frame occupies above its base tone: tones x spacing
+ * (FT8 8 x 6.25 = 50 Hz, FT4 4 x 20.83 = 84, JS8 Turbo 8 x 20 = 160). The
+ * band checks test base .. base + this, so the top tone is inside too. */
+static uint32_t ftx_span_hz(ftx_protocol_t p)
+{
+    const float w = (float)ftx_protocol_num_tones(p) * ftx_protocol_tone_spacing_hz(p);
+    return (uint32_t)(w + 0.999f);
+}
+
+/* A QDX cannot be set to a mode: whatever MD; reports, its USB audio is its
+ * digital mode. cat.c reads firmware before 1.08's MD3 as USB too. */
+static bool qdx_mode_is_digital(const char *mode)
+{
+    return strcmp(mode, "USB") == 0 || strcmp(mode, "CW") == 0 ||
+           strcmp(mode, "DiGi") == 0;
+}
+
+static void qdx_ft8_burst(const ft8_tx_request_t *req, int nn, int64_t symbol_period_us,
+                          float tone_spacing_hz, int slot_ms, uint32_t tx_dial)
+{
+#if !FT8_TX_SEND_LIVE
+    ESP_LOGI(TAG, "[DRY RUN] QDX %s burst '%s' on %lu Hz + %d Hz - radio not keyed",
+             ftx_protocol_name(req->protocol), req->display_text,
+             (unsigned long)tx_dial, req->audio_freq_hz);
+    (void)nn; (void)symbol_period_us; (void)tone_spacing_hz; (void)slot_ms;
+    return;
+#else
+    if (s_qdx_tune_active) {
+        ESP_LOGW(TAG, "QDX %s burst skipped: Tune is transmitting",
+                 ftx_protocol_name(req->protocol));
+        return;
+    }
+    /* Tune may still be winding down - wait for it. */
+    for (int w = 0; w < 200 && s_qdx_tx_busy; w++) vTaskDelay(pdMS_TO_TICKS(10));
+    s_qdx_tx_busy = true;
+    cat_poll_hold(CAT_HOLD_TX_BURST);
+    const int64_t t0 = esp_timer_get_time();
+    bool keyed = false;
+    int  sent  = 0;
+
+    if (cat_qdx_tx_enter(tx_dial) != ESP_OK) {
+        ESP_LOGE(TAG, "QDX TX: the radio did not confirm native mode on %lu Hz - NOT keying",
+                 (unsigned long)tx_dial);
+        ft8_status_set("QDX TX refused: radio did not confirm the dial");
+        ui_toast_alert_ms("QDX TX refused: the radio did not confirm the TX dial", 8000);
+    } else {
+        char gerr[160] = "";
+        const uint32_t rf_lo = tx_dial + (uint32_t)req->audio_freq_hz;
+        const uint32_t rf_hi = rf_lo + ftx_span_hz(req->protocol);
+        esp_err_t e = cat_qdx_key_down(tx_dial, rf_lo, rf_hi, ftx_protocol_name(req->protocol),
+                                       gerr, sizeof gerr);
+        if (e != ESP_OK) {
+            ESP_LOGE(TAG, "QDX TX not keyed (0x%x): %s", e, gerr[0] ? gerr : "TX; failed");
+            if (gerr[0]) { ui_toast_alert_ms(gerr, 15000); ft8_status_set("%s", gerr); }
+        } else {
+            keyed = true;
+            struct timeval tvk;
+            gettimeofday(&tvk, NULL);
+            int64_t key_ms = (int64_t)tvk.tv_sec * 1000 + tvk.tv_usec / 1000;
+            ESP_LOGI(TAG, "QDX %s key down at +%lld ms into the slot (switch-over %lld ms)",
+                     ftx_protocol_name(req->protocol), (long long)(key_ms % slot_ms),
+                     (long long)((esp_timer_get_time() - t0) / 1000));
+            ft8_status_set("TX %s", req->display_text);
+            esp_err_t perr = ESP_OK;
+            const uint32_t sps = (uint32_t)(symbol_period_us * (int64_t)QDX_USB_TX_RATE_HZ / 1000000);
+            sent = qdx_usb_tx_play_fsk(req->tones, nn, (float)req->audio_freq_hz,
+                                       tone_spacing_hz, sps, &s_abort_requested, &perr);
+            if (perr != ESP_OK)
+                ESP_LOGW(TAG, "QDX TX audio: first error %s", esp_err_to_name(perr));
+            if (sent < nn) {
+                s_last_abort_ms = (int)((esp_timer_get_time() - t0) / 1000);
+                ESP_LOGW(TAG, "QDX TX stopped at symbol %d/%d%s", sent, nn,
+                         s_abort_requested ? " (abort requested)" : "");
+            }
+        }
+        /* RX; whenever TX; might have been sent - and also when it was not,
+         * which costs nothing and covers a write that landed but reported
+         * an error. */
+        if (cat_qdx_key_up() != ESP_OK)
+            ESP_LOGE(TAG, "QDX TX: RX; NOT confirmed sent - check the QDX is receiving");
+    }
+    cat_qdx_tx_exit(tx_dial);   /* always: also undoes a half-done enter */
+    cat_poll_release(CAT_HOLD_TX_BURST);
+    s_qdx_tx_busy = false;
+    s_last_complete = keyed && sent >= nn;
+    ESP_LOGI(TAG, "QDX %s burst %s: '%s' (%d/%d symbols, %lld ms)",
+             ftx_protocol_name(req->protocol),
+             !keyed ? "NOT SENT" : (sent < nn ? "ABORTED" : "complete"),
+             req->display_text, sent, nn,
+             (long long)((esp_timer_get_time() - t0) / 1000));
+#endif
+}
+
 bool ft8_tx_arm(const ft8_tx_request_t *req, char *out_err, size_t out_err_len)
 {
     if (out_err && out_err_len) out_err[0] = '\0';
     if (!req) return false;
 #if KX3_PORT_FT8_TX_ENABLED
+    if (cat_kx3_update_held()) {
+        if (out_err && out_err_len) snprintf(out_err, out_err_len, "Firmware update in progress");
+        return false;
+    }
     audio_tx_digital_protocol_t pcm_protocol;
     if (!kx3_ftx_protocol(req->protocol, &pcm_protocol)) {
         if (out_err && out_err_len) snprintf(out_err, out_err_len,
@@ -949,6 +1178,30 @@ bool ft8_tx_arm(const ft8_tx_request_t *req, char *out_err, size_t out_err_len)
     ESP_LOGW(TAG, "TX arm rejected: KX3 receive-only build");
     return false;
 #endif
+
+    /* QDX: the tones go over USB audio (qdx_ft8_burst), so it can transmit
+     * only once its playback interface is claimed. The model bands are
+     * refused here, at the tap, with the reason on screen - and again at
+     * key-down (cat_qdx_key_down). */
+    const bool sim_arm = settings_get_sim_mode_en();
+    const bool qdx_arm = cat_is_qdx() && !sim_arm;
+    if (qdx_arm) {
+        if (!qdx_usb_tx_ready()) {
+            if (out_err) snprintf(out_err, out_err_len,
+                                  "QDX TX unavailable: its USB audio output did not open");
+            return false;
+        }
+        const uint32_t d  = cat_get_frequency();
+        const uint32_t lo = d + (uint32_t)req->audio_freq_hz;
+        if (!cat_qdx_tx_band_ok(lo, lo + ftx_span_hz(req->protocol))) {
+            if (out_err && out_err_len)
+                snprintf(out_err, out_err_len,
+                         "QDX TX: %lu.%03lu MHz is outside the %s bands",
+                         (unsigned long)(d / 1000000), (unsigned long)((d / 1000) % 1000),
+                         cat_qdx_model_label());
+            return false;
+        }
+    }
 
     lock();
     bool already_active = (s_state == FT8_TX_ACTIVE);
@@ -998,13 +1251,16 @@ bool ft8_tx_arm(const ft8_tx_request_t *req, char *out_err, size_t out_err_len)
     bool sim = settings_get_sim_mode_en();
     /* No radio, no arm: the mode below would be the one cached from a lost
      * link (wspr_tx.c, Mark N8MH 2026-12-05). */
-    if (!sim && FT8_TX_SEND_LIVE && !cat_is_ready()) {
+    if (!sim_arm && FT8_TX_SEND_LIVE && !cat_is_ready()) {
         ESP_LOGW(TAG, "arm: no radio connected - not arming");
         if (out_err) snprintf(out_err, out_err_len, "No radio connected");
         return false;
     }
     const char *mode = sim ? "DiGi" : cat_get_mode_str();
-    if (strcmp(mode, "DiGi") != 0) {
+    if (qdx_arm && qdx_mode_is_digital(mode)) {
+        /* A QDX cannot be set to a mode (MD writes are not on its allowlist)
+         * and its USB audio IS its digital mode: nothing to switch. */
+    } else if (strcmp(mode, "DiGi") != 0) {
         ESP_LOGI(TAG, "arm: QMX mode is '%s' - switching to Digi...", mode);
         cat_set_mode("FT8");   // hamlib_mode_to_digit() maps this to digit '6' = DiGi
         bool confirmed = false;
@@ -1015,7 +1271,7 @@ bool ft8_tx_arm(const ft8_tx_request_t *req, char *out_err, size_t out_err_len)
         if (!confirmed) {
             ESP_LOGW(TAG, "arm: QMX would not confirm Digi mode (still '%s')", cat_get_mode_str());
             if (out_err) snprintf(out_err, out_err_len,
-                                  "QMX won't switch to Digi mode - check the radio");
+                                  "%s won't switch to Digi mode - check the radio", cat_radio_name());
             return false;
         }
         ESP_LOGI(TAG, "arm: QMX confirmed Digi mode");
@@ -1052,6 +1308,7 @@ bool ft8_tx_arm(const ft8_tx_request_t *req, char *out_err, size_t out_err_len)
     }
     s_armed = *req;
 #if KX3_PORT_FT8_TX_ENABLED
+    s_last_complete = false;
     s_last_abort_ms = 0; /* Disarming an unsent frame is not completion. */
     s_pcm_dial_hz = cat_get_frequency();
     s_abort_requested = false;
@@ -1336,6 +1593,7 @@ static void sleep_until(int64_t t0, int64_t offset_us)
 }
 
 int ft8_tx_last_abort_ms(void) { return s_last_abort_ms; }
+bool ft8_tx_last_complete(void) { return s_last_complete; }
 
 void ft8_tx_run(const ft8_tx_request_t *req)
 {
@@ -1350,6 +1608,7 @@ void ft8_tx_run(const ft8_tx_request_t *req)
     s_abort_requested = false;
     s_last_abort_ms = -1;
 #endif
+    s_last_complete = false;
 
     // FT8 simulation-mode hard interlock (see ft8_sim.h): when on, this
     // function still runs its full real-time-accurate sequence (so
@@ -1447,6 +1706,7 @@ void ft8_tx_run(const ft8_tx_request_t *req)
                      req->display_text);
         } else {
             s_last_abort_ms = -1;
+            s_last_complete = true;
             ESP_LOGI(TAG, "KX3 %s PCM TX complete: '%s' (%lld ms)",
                      ftx_protocol_label(req->protocol), req->display_text,
                      (long long)((esp_timer_get_time() - started_us) / 1000));
@@ -1471,10 +1731,10 @@ void ft8_tx_run(const ft8_tx_request_t *req)
     // Skipped entirely in sim mode - there's no real radio mode to drift.
     const char *mode = sim ? "DiGi" : cat_get_mode_str();
     /* ⛔ BAND GUARD (T48), in the same pre-flight and for the same stated
-     * reason: "start exactly on time, or not at all". An FT8 burst spans 8
-     * tones of 6.25 Hz (FT4: 4 of 20.83), so the top tone is base + 50 Hz at
-     * most - checked, because a dial at the top band edge puts the top tone
-     * outside while the base is inside. */
+     * reason: "start exactly on time, or not at all". A burst spans
+     * ftx_span_hz() above its base (FT8 50 Hz, FT4 84, JS8 Turbo 160) -
+     * checked, because a dial at the top band edge puts the top tone outside
+     * while the base is inside. */
     char band_err[160] = "";
     /* ⛔ A HOP AT THE BOUNDARY KEYED 8 ms AFTER ITS FA WRITE (sim, 2026-11-26).
      * Whether a real QMX had retuned by then was never measured, so key-down
@@ -1488,9 +1748,11 @@ void ft8_tx_run(const ft8_tx_request_t *req)
     const uint32_t tx_dial = sim ? 0u : cat_get_frequency();
     const bool band_ok = sim ? true
         : tx_band_guard_allows(tx_dial + (uint32_t)req->audio_freq_hz,
-                               tx_dial + (uint32_t)req->audio_freq_hz + 50u,
+                               tx_dial + (uint32_t)req->audio_freq_hz + ftx_span_hz(req->protocol),
                                ftx_protocol_name(req->protocol),
                                band_err, sizeof band_err);
+    /* A QDX keys through qdx_ft8_burst(), and only with its playback claimed. */
+    const bool qdx_burst = cat_is_qdx() && !settings_get_sim_mode_en();
     if (!hop_confirmed) {
         ESP_LOGW(TAG, "TX skipped before key-down: the radio did not confirm the band hop within 1 s");
         ft8_status_set("TX skipped: band hop not confirmed");
@@ -1510,8 +1772,13 @@ void ft8_tx_run(const ft8_tx_request_t *req)
         ESP_LOGE(TAG, "TX aborted before key-up: %s", band_err);
         ui_toast_alert_ms(band_err, 15000);
         ft8_status_set("%s", band_err);
-    } else if (strcmp(mode, "DiGi") != 0) {
+    } else if (qdx_burst && !qdx_usb_tx_ready()) {
+        ESP_LOGE(TAG, "TX aborted before key-up: the QDX's USB audio output is not open");
+        ft8_status_set("QDX TX unavailable: its USB audio output is not open");
+    } else if (strcmp(mode, "DiGi") != 0 && !(qdx_burst && qdx_mode_is_digital(mode))) {
         ESP_LOGW(TAG, "TX aborted before key-up: mode drifted to '%s' (need DiGi)", mode);
+    } else if (qdx_burst) {
+        qdx_ft8_burst(req, nn, symbol_period_us, tone_spacing_hz, slot_ms, tx_dial);
     } else {
         ESP_LOGI(TAG, "TX burst starting (%s): '%s' base=%d Hz%s",
                  ftx_protocol_name(req->protocol), req->display_text, req->audio_freq_hz,
@@ -1658,7 +1925,7 @@ void ft8_tx_run(const ft8_tx_request_t *req)
                     if (rd_err == ESP_OK && pw >= 0.0f && sw >= 0.0f) {
                         s_last_power_w   = pw;
                         s_last_swr       = sw;
-                        s_last_pwr_swr_us = esp_timer_get_time();
+                        s_last_pwr_swr_us = esp_timer_get_time(); s_last_pwr_swr_gen = cat_link_gen();
                         if (ps_first_ok_symbol < 0) {
                             ps_first_ok_symbol = i;
                             ps_first_ok_ms = t_ms;
@@ -1720,7 +1987,7 @@ void ft8_tx_run(const ft8_tx_request_t *req)
                 // live PWR/SWR line behaves identically either way.
                 s_last_power_w    = FT8_TX_SIM_POWER_W;
                 s_last_swr        = FT8_TX_SIM_SWR;
-                s_last_pwr_swr_us = esp_timer_get_time();
+                s_last_pwr_swr_us = esp_timer_get_time(); s_last_pwr_swr_gen = cat_link_gen();
                 ps_have = true;
                 ESP_LOGI(TAG, "sim TX power=%.1fW SWR=%.2f (placeholder, not measured)",
                          (double)FT8_TX_SIM_POWER_W, (double)FT8_TX_SIM_SWR);
@@ -1800,7 +2067,7 @@ void ft8_tx_run(const ft8_tx_request_t *req)
                 if (!ps_have) {
                     s_last_power_w = power_w;
                     s_last_swr = swr;
-                    s_last_pwr_swr_us = esp_timer_get_time();
+                    s_last_pwr_swr_us = esp_timer_get_time(); s_last_pwr_swr_gen = cat_link_gen();
                 }
                 // Post-burst trip. Catches what the mid-burst sampler could not:
                 // an FT4 burst (no mid-burst query at all), a fault that only
@@ -1837,6 +2104,7 @@ void ft8_tx_run(const ft8_tx_request_t *req)
 
         if (!sim) cat_poll_release(CAT_HOLD_TX_BURST);
 
+        s_last_complete = !aborted;
         ESP_LOGI(TAG, "TX burst %s%s: '%s' (%lld ms on-air)",
                  sim ? "[SIM] " : "", aborted ? "ABORTED" : "complete", req->display_text,
                  (long long)((esp_timer_get_time() - t0) / 1000));

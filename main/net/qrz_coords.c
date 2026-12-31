@@ -17,6 +17,7 @@
 // extract_tag) -- fine for QRZ's shallow, predictable response shape.
 
 #include "qrz_coords.h"
+#include "../kx3_identity.h"
 #include "storage/settings.h"
 #include "util/psram_task.h"
 #include "net/net_quiet.h"
@@ -35,7 +36,7 @@
 #include "esp_crt_bundle.h"
 
 static const char *TAG = "qrz_coords";
-static const char *QRZ_URL = "https://xml.qrz.com/xml/current/";
+static const char QRZ_URL[] = "https://xml.qrz.com/xml/current/";
 #define QRZ_RX_BUF_SIZE 4096
 #define QRZ_CALL_LEN    16   // matches spot_t.call (net/spots.h)
 #define QRZ_USER_LEN    40   // matches settings_get_qrz_lookup_creds()
@@ -241,6 +242,7 @@ static bool http_get(const char *url, char *rx_buf)
     rx_ctx_t ctx = {rx_buf, 0};
     esp_http_client_config_t config = {
         .url = url,
+        .user_agent = KX3_PRODUCT,
         .event_handler = http_event_handler,
         .user_data = &ctx,
         .crt_bundle_attach = esp_crt_bundle_attach,
@@ -271,8 +273,9 @@ static bool do_login(char *rx_buf)
     url_encode(s_username, enc_user, sizeof(enc_user));
     url_encode(s_password, enc_pass, sizeof(enc_pass));
 
-    char url[320];
-    snprintf(url, sizeof(url), "%s?username=%s;password=%s;agent=qmx-panadapter",
+    char url[sizeof QRZ_URL + sizeof enc_user + sizeof enc_pass +
+             sizeof("?username=;password=;agent=" KX3_PRODUCT)];
+    snprintf(url, sizeof(url), "%s?username=%s;password=%s;agent=" KX3_PRODUCT,
              QRZ_URL, enc_user, enc_pass);
 
     if (!http_get(url, rx_buf)) return false;

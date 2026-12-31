@@ -63,6 +63,11 @@ int js8_ftx_completed_frames(void);
  * definition for why the character counts come from the encoder. */
 bool js8_ftx_frame_text(char *out, size_t out_len);
 
+/* Everything sent once the CURRENT frame is out: the message from its start
+ * to the end of this frame. *first says whether this is the run's first frame.
+ * False when no run is active. For the conversation list. */
+bool js8_ftx_text_so_far(char *out, size_t out_len, bool *first);
+
 /* Drive the run. Arms the next frame once the previous burst has finished.
  *
  * ⛔ CALL THIS FROM THE LVGL TASK, about once a second - it is the same

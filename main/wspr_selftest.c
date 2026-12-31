@@ -268,8 +268,8 @@ void wspr_selftest_start(void)
     //
     // MEASURED: wspr_decode_candidate() reserves a flat 16,384-byte frame in its
     // prologue (read straight out of the disassembly: `add sp,sp,t0` with
-    // t0 = 0xffffc000). The compiler inlines try_hard_decision() and
-    // try_weighted_decision() into it, so their locals - mettab at 2 KB, three
+    // t0 = 0xffffc000). The compiler inlined try_hard_decision() and
+    // the weighted path (removed 2026-12-27) into it, so their locals - mettab at 2 KB, three
     // 1296-byte double arrays, tp at 5184 - all land in ONE frame that is
     // reserved unconditionally on entry. A 16 KB task stack therefore overflowed
     // by ~1260 bytes before the function had done anything, which is the same

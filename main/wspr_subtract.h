@@ -16,12 +16,17 @@
 
 #include <stdint.h>
 #include "wspr_fano.h"     /* WSPR_NSYM */
+#include "wspr_proto.h"    /* wspr_msg_bytes_t */
 
 /* Re-derive the 162 transmitted tones (0..3) from a decoded message. Returns 0
  * if the callsign/grid/power will not re-pack - which would mean the decode was
  * never self-consistent in the first place. */
 int wspr_tones_from_message(const char *callsign, const char *grid,
                             int power_dbm, uint8_t tones_out[WSPR_NSYM]);
+
+/* The same from the 50 message bits. Works for all three message types; the
+ * callsign/grid/power form can only re-pack type 1. */
+void wspr_tones_from_bits(const wspr_msg_bytes_t *msg, uint8_t tones_out[WSPR_NSYM]);
 
 /* Subtract the transmission described by (f0_hz, dt_samples, tones) from
  * `samples` IN PLACE.

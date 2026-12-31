@@ -219,7 +219,7 @@ static void usb_stale_detect_task(void *arg)
                         ESP_LOGW(TAG, "USB device present but enumeration keeps failing "
                                       "(%lu since boot) - RADIO-side wedge, not a stuck "
                                       "port. Not replugging: it does not help and it "
-                                      "power-cycles the radio. Power-cycle the QMX.",
+                                      "power-cycles the radio. Power-cycle the radio.",
                                  (unsigned long)fails);
                         last_toast_us = now;
                     }
@@ -242,7 +242,7 @@ static void usb_stale_detect_task(void *arg)
                     // clears even the stuck-port state - it is the first
                     // thing to try, the Tab5 reboot only the fallback.
                     ESP_LOGW(TAG, "USB port stuck after %d replug attempts - "
-                                  "needs a QMX power cycle (or Tab5 reboot)",
+                                  "needs a radio power cycle (or Tab5 reboot)",
                              replug_attempts);
                     // NO on-screen toast (operator, v1.8.0: "irritating and for no
                     // use"). It fired every few minutes at a QMX that was simply
@@ -314,7 +314,7 @@ static void usb_stale_detect_task(void *arg)
 
         if (now - last_toast_us < (int64_t)DET_RETOAST_MS * 1000) continue;
         ESP_LOGW(TAG, "USB enumeration still failing after %d port retries (%lu failures "
-                      "since boot) - needs a QMX power cycle",
+                      "since boot) - needs a radio power cycle",
                  replug_attempts, (unsigned long)fails);
         // Log only, no toast - see the reason on the zombie branch above.
         last_toast_us = now;

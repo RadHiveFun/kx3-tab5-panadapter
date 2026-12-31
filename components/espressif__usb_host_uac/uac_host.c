@@ -2,6 +2,11 @@
  * SPDX-FileCopyrightText: 2024-2026 Espressif Systems (Shanghai) CO LTD
  *
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * MODIFIED (Apache-2.0 section 4(b)): changed in 2026 for qmx-panadapter,
+ * QDX transmit (ported from Mark Hammond N8MH's QDX fork): TX transfer
+ * sizing in uac_host_device_start() and TX gap counters around the OUT
+ * stream. The original Espressif code remains Apache-2.0.
  */
 
 #include <stdbool.h>
@@ -26,6 +31,9 @@
 #include "usb/usb_host.h"
 #include "usb/uac_host.h"
 #include "usb/usb_types_ch9.h"
+#include "esp_timer.h"   /* MODIFIED (qmx-panadapter): QDX TX gap counter timestamps */
+#include "esp_freertos_hooks.h"   /* MODIFIED (qmx-panadapter): TX stall sampler */
+#include "esp_attr.h"
 
 // UAC spinlock
 static portMUX_TYPE uac_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -366,12 +374,17 @@ static esp_err_t _ring_buffer_pop(RingbufHandle_t ringbuf_hdl, uint8_t *buf, siz
  * @brief UAC Host driver event handler internal task
  *
  */
+/* The driver task and its installed priority, for uac_host_tx_task_boost(). */
+static TaskHandle_t s_uac_task;
+static UBaseType_t  s_uac_task_prio;
+
 static void event_handler_task(void *arg)
 {
     ESP_LOGD(TAG, "USB UAC handling start");
     while (uac_host_handle_events(portMAX_DELAY) == ESP_OK) {
     }
     ESP_LOGD(TAG, "USB UAC handling stop");
+    s_uac_task = NULL;   /* boost must not touch a deleted task */
     vTaskDelete(NULL);
 }
 
@@ -1443,6 +1456,155 @@ static void stream_rx_xfer_done(usb_transfer_t *in_xfer)
     uac_host_user_interface_callback(iface, UAC_HOST_DEVICE_EVENT_TRANSFER_ERROR);
 }
 
+/* MODIFIED (qmx-panadapter, QDX TX - Mark Hammond N8MH, 2026-11-18/19): TX
+ * gap counters, read by qdx_usb_tx.c after each frame. starved: an OUT
+ * transfer completed and could not be resubmitted because the ring held less
+ * than one transfer. max_gap_us: the longest time between two completions.
+ * Each starved completion, and each gap over UAC_TX_GAP_LOG_US, is kept with
+ * its time since the reset, so a dropout can be matched to the QDX's LED or a
+ * power meter. Written from the USB host callback, read after the frame. */
+static volatile uint32_t s_tx_starved = 0;
+static volatile uint32_t s_tx_max_gap_us = 0;
+static volatile int64_t  s_tx_last_done_us = 0;
+#define UAC_TX_GAP_LOG_US 20000
+#define UAC_TX_GAP_EVT_MAX 128
+static volatile int64_t  s_tx_gap_t0_us = 0;
+static volatile uint32_t s_tx_gap_evt_n = 0;
+/* PSRAM (2026-11-27): written only from the client callback (task context,
+ * never with the cache off), and 128 x 8 B is too much internal RAM. */
+static EXT_RAM_BSS_ATTR uac_host_tx_gap_evt_t s_tx_gap_evt[UAC_TX_GAP_EVT_MAX];
+static volatile bool s_txt_on;   /* stall sampler running = stream playing */
+static void tx_gap_note(int64_t now, uint32_t gap_us, bool starved)
+{
+    /* Only while the stream plays (2026-11-27): the ~20 starved completions
+     * of the drain after it filled a third of the list on every CW CQ. */
+    if (!s_txt_on) return;
+    /* The first ~20 completions after a resume always find the ring short
+     * (bench: all within 2-6 ms) - the stream starting, not a dropout. */
+    if (starved && now - s_tx_gap_t0_us < 50000) return;
+    uint32_t i = s_tx_gap_evt_n++;
+    if (i >= UAC_TX_GAP_EVT_MAX) return;
+    s_tx_gap_evt[i].at_ms   = (uint32_t)((now - s_tx_gap_t0_us) / 1000);
+    s_tx_gap_evt[i].gap_ms  = (uint16_t)(gap_us / 1000 > 65535 ? 65535 : gap_us / 1000);
+    s_tx_gap_evt[i].starved = starved ? 1 : 0;
+}
+/* Stall sampler (2026-11-27), see uac_host.h. Each core's tables are written
+ * only by that core's tick ISR and read after uac_host_tx_tick_stop(), so no
+ * lock. IRAM code and DRAM data: the tick ISR also runs while the flash cache
+ * is off. Up to 15 tasks per table; the rest count in the last slot, task NULL. */
+#define TXT_SLOTS 16
+typedef struct { uac_host_tx_task_ticks_t all[TXT_SLOTS], stall[TXT_SLOTS];
+                 uint32_t ticks, stall_ticks, max_gap_us; int64_t last_us;
+                 uac_host_tx_stall_why_t why; } tx_tick_core_t;
+static DRAM_ATTR tx_tick_core_t s_txt[2];
+/* display_lock() waiter (build 12). Written in task context by display.c,
+ * read by the tick hook. Only the highest-priority waiter is kept; it is
+ * cleared when that task gets the lock. Racy by design - a diagnostic. */
+static DRAM_ATTR void *volatile s_lw_task;
+static DRAM_ATTR const char *volatile s_lw_site;
+static DRAM_ATTR volatile uint8_t s_lw_prio;
+void uac_host_dbg_lock_wait(const char *site, bool begin)
+{
+    void *me = (void *)xTaskGetCurrentTaskHandle();
+    if (begin) {
+        uint8_t p = (uint8_t)uxTaskPriorityGet(NULL);
+        if (!s_lw_task || p > s_lw_prio) { s_lw_task = NULL; s_lw_site = site; s_lw_prio = p; s_lw_task = me; }
+    } else if (s_lw_task == me) {
+        s_lw_task = NULL;
+    }
+}
+static IRAM_ATTR void txt_add(uac_host_tx_task_ticks_t *t, void *task, uint8_t prio)
+{
+    for (int i = 0; i < TXT_SLOTS - 1; i++) {
+        if (t[i].task == task || t[i].task == NULL) {
+            if (t[i].task == NULL) { t[i].task = task; t[i].ticks = 0; t[i].max_prio = 0; }
+            t[i].ticks++;
+            if (prio > t[i].max_prio) t[i].max_prio = prio;
+            return;
+        }
+    }
+    t[TXT_SLOTS - 1].ticks++;                  /* full: the last slot, task NULL */
+    if (prio > t[TXT_SLOTS - 1].max_prio) t[TXT_SLOTS - 1].max_prio = prio;
+}
+static IRAM_ATTR void txt_hook(int cpu)
+{
+    if (!s_txt_on) return;
+    tx_tick_core_t *c = &s_txt[cpu];
+    const int64_t now = esp_timer_get_time();
+    if (c->last_us) {
+        const int64_t g = now - c->last_us;
+        if (g > (int64_t)c->max_gap_us) c->max_gap_us = (uint32_t)g;
+    }
+    c->last_us = now;
+    c->ticks++;
+    void *task = (void *)xTaskGetCurrentTaskHandle();
+    const uint8_t prio = (uint8_t)uxTaskPriorityGetFromISR(NULL);   /* effective */
+    txt_add(c->all, task, prio);
+    const int64_t last = s_tx_last_done_us;
+    if (last && now - last > 8000) {
+        c->stall_ticks++;
+        txt_add(c->stall, task, prio);
+        if (xTaskGetSchedulerState() == taskSCHEDULER_SUSPENDED) c->why.susp++;
+        void *w = (void *)s_lw_task;
+        if (w) {
+            c->why.wait++;
+            if (s_lw_prio >= c->why.wait_prio) {
+                c->why.wait_prio = s_lw_prio; c->why.wait_task = w; c->why.wait_site = s_lw_site;
+            }
+        }
+    }
+}
+static IRAM_ATTR void txt_hook0(void) { txt_hook(0); }
+static IRAM_ATTR void txt_hook1(void) { txt_hook(1); }
+void uac_host_tx_tick_stop(void) { s_txt_on = false; }
+uint32_t uac_host_tx_task_ticks(int cpu, bool stall, uac_host_tx_task_ticks_t *out, uint32_t max)
+{
+    if (cpu < 0 || cpu > 1) return 0;
+    const uac_host_tx_task_ticks_t *t = stall ? s_txt[cpu].stall : s_txt[cpu].all;
+    uint32_t k = 0;
+    for (int i = 0; i < TXT_SLOTS && k < max; i++)
+        if (t[i].ticks) out[k++] = t[i];
+    return k;
+}
+void uac_host_tx_tick_info(int cpu, uint32_t *ticks, uint32_t *stall_ticks, uint32_t *max_tick_gap_us)
+{
+    if (cpu < 0 || cpu > 1) return;
+    if (ticks) *ticks = s_txt[cpu].ticks;
+    if (stall_ticks) *stall_ticks = s_txt[cpu].stall_ticks;
+    if (max_tick_gap_us) *max_tick_gap_us = s_txt[cpu].max_gap_us;
+}
+
+void uac_host_tx_stall_why(int cpu, uac_host_tx_stall_why_t *out)
+{
+    if (cpu < 0 || cpu > 1 || !out) return;
+    *out = s_txt[cpu].why;
+}
+
+void uac_host_tx_gap_reset(void)
+{
+    static bool hooked;
+    s_txt_on = false;
+    s_tx_starved = 0; s_tx_max_gap_us = 0; s_tx_last_done_us = 0;
+    s_tx_gap_evt_n = 0; s_tx_gap_t0_us = esp_timer_get_time();
+    memset(s_txt, 0, sizeof s_txt);
+    if (!hooked) {
+        hooked = esp_register_freertos_tick_hook_for_cpu(txt_hook0, 0) == ESP_OK &&
+                 esp_register_freertos_tick_hook_for_cpu(txt_hook1, 1) == ESP_OK;
+        if (!hooked) ESP_LOGW(TAG, "TX stall sampler: tick hook not registered");
+    }
+    s_txt_on = true;   /* also gates the gap list; harmless if no hook runs */
+}
+uint32_t uac_host_tx_gap_events(uac_host_tx_gap_evt_t *out, uint32_t max)
+{
+    uint32_t n = s_tx_gap_evt_n;
+    uint32_t k = n < UAC_TX_GAP_EVT_MAX ? n : UAC_TX_GAP_EVT_MAX;
+    if (k > max) k = max;
+    for (uint32_t i = 0; i < k; i++) out[i] = s_tx_gap_evt[i];
+    return n;
+}
+uint32_t uac_host_tx_starved(void) { return s_tx_starved; }
+uint32_t uac_host_tx_max_gap_us(void) { return s_tx_max_gap_us; }
+
 // Serialise dequeue + submission across application writes and USB completions.
 // Only an unaccepted submission can be retried. A partial completion has
 // already reached the device and must never be replayed as a whole.
@@ -2296,6 +2458,20 @@ static esp_err_t uac_cs_request_get_mute(uac_iface_t *iface, bool *mute)
     return ret;
 }
 
+/* MODIFIED (qmx-panadapter, 2026-11-27, QDX build 13): the OUT completions
+ * run in this task. Mark N8MH's build-12 log: in the stalls core 0 ran
+ * taskLVGL at an INHERITED priority 7 (base 4) and audio_task at 6, both
+ * above this task's 5, for whole LVGL frames (30-70 ms) - longer than the
+ * 32 ms in flight, so the QDX tone stretched and RTTY bits broke. FreeRTOS
+ * keeps an inherited priority until the holder releases ALL its mutexes, and
+ * taskLVGL holds the LVGL mutex for the frame. uac_host_tx_task_boost()
+ * lifts this task above that while a TX stream plays; 0 restores it. */
+void uac_host_tx_task_boost(UBaseType_t prio)
+{
+    if (!s_uac_task) return;
+    vTaskPrioritySet(s_uac_task, prio ? prio : s_uac_task_prio);
+}
+
 esp_err_t uac_host_install(const uac_host_driver_config_t *config)
 {
     esp_err_t ret;
@@ -2334,7 +2510,8 @@ esp_err_t uac_host_install(const uac_host_driver_config_t *config)
 
     if (config->create_background_task) {
         BaseType_t task_created = xTaskCreatePinnedToCore(event_handler_task, "USB UAC Host", config->stack_size,
-                                                          NULL, config->task_priority, NULL, config->core_id);
+                                                          NULL, config->task_priority, &s_uac_task, config->core_id);
+        s_uac_task_prio = config->task_priority;
         UAC_GOTO_ON_FALSE(task_created, ESP_ERR_NO_MEM, "Unable to create USB UAC Host task");
     }
     ESP_LOGI(TAG, "Install Succeed, Version: %d.%d.%d", USB_HOST_UAC_VER_MAJOR, USB_HOST_UAC_VER_MINOR, USB_HOST_UAC_VER_PATCH);
