@@ -1378,9 +1378,10 @@ void time_sync_init(i2c_master_bus_handle_t bus)
             ESP_LOGW(TAG, "RTC read failed despite valid flag");
         }
     } else {
-        ESP_LOGI(TAG, "RTC not valid (supercap dead or first boot) — waiting for QMX/SNTP sync");
+        ESP_LOGI(TAG, "RTC not valid - waiting for time synchronization");
     }
 
+#if !KX3_PORT_RECEIVE_ONLY
     // Seed the GPS verdict from the persisted auto-detection (for an offline
     // boot with no SNTP to re-verify); a fresh online detection overrides it.
     SETTINGS_ON_HEAP(icfg);
@@ -1417,7 +1418,6 @@ void time_sync_init(i2c_master_bus_handle_t bus)
     // this file. qmx_settings_t grew ~1350 B total this session (#pwrcal) -
     // generous this time, not incremental, after a +1024 bump undershot on
     // the same bug class elsewhere (sd_archive).
-#if !KX3_PORT_RECEIVE_ONLY
     psram_task_create(time_sync_task, "time_sync", 8192, NULL, 4, tskNO_AFFINITY);
 #else
     ESP_LOGI(TAG, "KX3 port: radio time synchronization disabled");

@@ -27,8 +27,8 @@ before the adapter can send a burst.
 ## FT8 and FT4 transmit
 
 The page supports calling CQ and replying to a decoded station. The shared
-exchange controls manage the messages and slot parity. KX3 transmission uses
-USB audio from the adapter; it does not use QMX tone-generation commands.
+exchange controls manage the messages and slot parity. The Tab5 generates the tones and sends
+USB audio through the adapter to the KX3.
 Cancel/STOP ends the pending exchange and requests receive.
 
 ## Transmit frequency and tone
@@ -79,8 +79,8 @@ for the shared decoder issue described in Troubleshooting.
 The WSPR page supports receive and scheduled/repeated USB-audio transmission.
 Configure the beacon identity, frequency and scheduling controls before
 enabling transmit. Duty-cycle or band-hopping choices can schedule later
-bursts; disable transmit when finished. QMX PA-reduction and QMX hardware
-telemetry controls are not available on KX3.
+bursts. Disable transmit when finished. Set power and monitor the
+transmitter on the KX3.
 
 ### WSPR receive
 

@@ -186,7 +186,13 @@ cat_radio_type_t cat_radio_type(void);
  * allowlist (cat_transport_policy.c); "TX;" passes only inside
  * cat_qdx_key_down() below. */
 bool cat_is_qdx(void);
-/* "QMX" / "QDX" / "radio" (none identified) for user-visible text. */
+/* Only the upstream radio clock implements the TM/GP commands. Keep
+ * startup, the clock picker and GPS status on the same capability. */
+static inline bool cat_has_radio_clock(void)
+{
+    return !KX3_PORT_RECEIVE_ONLY && !cat_is_qdx();
+}
+/* "KX3" / "QMX" / "QDX" / "radio" (none identified) for user-visible text. */
 const char *cat_radio_name(void);
 /* Counts the times a radio went away since boot. What was measured or counted on
  * one radio is not true of the next one: keep this with it and compare. */

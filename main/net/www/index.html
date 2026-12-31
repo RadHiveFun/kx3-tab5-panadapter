@@ -1289,6 +1289,9 @@
      titles come from qdxSync(). The RIT pills are live readouts in a full top
      bar, so those stay hidden. !important: some are shown and hidden by inline
      style. */
+  /* No radio-specific controls until the first status identifies the build. */
+  body:not(.radio-identified) #pause-btn, body:not(.radio-identified) #term-btn,
+  body:not(.radio-identified) #gpio-row { display: none !important; }
   body.radio-qdx #pause-btn, body.radio-qdx #term-btn, body.radio-qdx #sweep-btn,
   body.radio-qdx #pwr-row, body.radio-qdx #gpio-pc-btn, body.radio-qdx #sstv-pick,
   body.radio-qdx #sstv-go { opacity: .4; cursor: default; }
@@ -9498,7 +9501,8 @@ function paintPaused(on) {
     bar.id = "paused-bar";
     bar.style.cssText = "position:fixed;top:0;left:0;right:0;z-index:900;background:#1f4e79;" +
                         "color:#fff;text-align:center;padding:6px;font-size:14px;cursor:pointer";
-    bar.textContent = "Radio released - the QMX menu is yours. Nothing is being polled or decoded. Click to take it back.";
+    bar.textContent = isKx3Port ? "Radio polling and decoding paused. Click to resume."
+      : "Radio released - the QMX menu is yours. Nothing is being polled or decoded. Click to take it back.";
     bar.addEventListener("click", () => sendCmd({ action: "resume" }));
     document.body.appendChild(bar);
   } else if (!pausedNow && bar) {
@@ -10328,6 +10332,7 @@ async function tick() {
     if (!r.ok) throw new Error("HTTP " + r.status);
     const s = await r.json();
     applyKx3PortUi(!!s.kx3_port);
+    document.body.classList.add("radio-identified");
 
     /* This unit has no settings storage - every save is accepted and
        discarded. Read on every poll rather than once at load: a browser left
@@ -14128,7 +14133,7 @@ if (ssSave) {
       (pngUrl) => {
         const a = document.createElement("a");
         a.href = pngUrl;
-        a.download = `qmx-shot-${ssStamp()}.png`;
+        a.download = `${isKx3Port ? "kx3" : "qmx"}-shot-${ssStamp()}.png`;
         document.body.appendChild(a);
         a.click();
         a.remove();
@@ -14438,11 +14443,11 @@ function paintUpdateNotice(s) {
 
   // KX3 firmware changes require confirmation on the Tab5 itself.
   if (isKx3Port) {
-    const target = u.ota_ver || u.latest || "";
+    const target = u.target_label || u.ota_ver || u.latest || "";
     el.textContent = ota === "running" ? "Updating " + (u.ota_pct || 0) + "%" :
                      ota === "done" ? target + " ready on Tab5" :
                      ota === "failed" ? "Update failed" :
-                     u.available ? "Update " + target : s.tab5_fw || u.running || "";
+                     u.available ? "Update " + target : u.running_label || s.tab5_fw || u.running || "";
     el.style.color = ota === "failed" ? "#ff6060" : ota === "done" ? "#8fe0a0" :
                      u.available ? "#40d8e0" : "";
     el.style.cursor = "";
@@ -16170,12 +16175,17 @@ async function gpsPoll() {
 
   const title = document.getElementById("gps-title");
 
-  if (j.src === "none") {
+  if (j.src === "none" || (isKx3Port && j.src === "qmx")) {
     /* The same rule the tap on the glass follows: no page rather than a page
        of dashes, which reads as a receiver that has failed instead of as no
        receiver at all. */
     title.textContent = "GPS status";
     gpsShowGrid(false);
+    if (isKx3Port) {
+      gpsMsg("No GPS receiver is setting the Tab5 clock. Connect a Unit GPS to PORT.A "
+           + "or a GPS module to the M-Bus. You can also use network time over Wi-Fi.");
+      return;
+    }
     gpsMsg("No GPS receiver is setting the clock, so there is nothing to show. "
          + "The clock is on NTP, the on-board RTC, FT8 or whatever you set by hand. "
          + (lastRadio === "QDX" ? "Attach a Module GPS or a Unit GPS."

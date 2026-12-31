@@ -12,6 +12,7 @@
 //   - the task
 #include "esp_attr.h"   // EXT_RAM_BSS_ATTR - see T198
 #include "js8_sim.h"
+#include "kx3_port.h"
 
 #include "ft8_test.h"          /* ft8_op_mode_get / _slot_ms              */
 #include "ft8_tx.h"            /* ft8_tx_get_status - what we just sent   */
@@ -86,12 +87,12 @@ typedef struct {
 } js8_phantom_t;
 
 static js8_phantom_t s_ph[] = {
-    { "W1ABC",  "FN42", "QMX+ 5W DIPOLE",   "MONITORING",      700,  -4, false, 0, 0, "", "" },
+    { "W1ABC",  "FN42", KX3_PORT_RECEIVE_ONLY ? "KX3 5W DIPOLE" : "QMX+ 5W DIPOLE",   "MONITORING",      700,  -4, false, 0, 0, "", "" },
     { "DL2XYZ", "JO31", "FT991 40W VERT",   "QRV 20M",        1100, -11, false, 0, 0, "", "" },
     { "VK3DEF", "QF22", "IC7300 INV L",     "AWAY TIL 0600Z", 1500, -19, false, 0, 0, "", "" },
-    { "JA1GHI", "PM95", "QMX 5W EFHW",      "MONITORING",     1900,  -8, false, 0, 0, "", "" },
+    { "JA1GHI", "PM95", KX3_PORT_RECEIVE_ONLY ? "KX3 5W EFHW" : "QMX 5W EFHW",      "MONITORING",     1900,  -8, false, 0, 0, "", "" },
     { "EA5JKL", "IM98", "FT710 HEXBEAM",    "QRV ANY BAND",   2300, -15, false, 0, 0, "", "" },
-    { "K7MNO",  "CN87", "QMX+ 4W DOUBLET",  "AFK",            2700,  -2, false, 0, 0, "", "" },
+    { "K7MNO",  "CN87", KX3_PORT_RECEIVE_ONLY ? "KX3 4W DOUBLET" : "QMX+ 4W DOUBLET",  "AFK",            2700,  -2, false, 0, 0, "", "" },
 };
 #define N_PH ((int)(sizeof(s_ph) / sizeof(s_ph[0])))
 

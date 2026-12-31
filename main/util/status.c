@@ -30,6 +30,9 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "kx3_port.h"
+#if KX3_PORT_RECEIVE_ONLY
+#include "net/kx3_release.h"
+#endif
 
 static const char *TAG = "status";
 
@@ -214,7 +217,7 @@ static void short_ver(const char *in, char *out, size_t out_sz)
 {
     if (!in || !out || !out_sz) { if (out && out_sz) out[0] = 0; return; }
 #if KX3_PORT_RECEIVE_ONLY
-    if (strstr(in, "-r")) { strlcpy(out, in, out_sz); return; }
+    if (strstr(in, "-r")) { kx3_release_label(in, out, out_sz); return; }
 #endif
     size_t n = 0, dashes = 0;
     while (in[n] && n < out_sz - 1) {
@@ -365,7 +368,11 @@ static void status_task(void *arg)
             // come from a published release tag, never a local build, so
             // there is nothing to hide there in the first place.
             static char running[48], over_s[32], latest_s[32];
+#if KX3_PORT_RECEIVE_ONLY
+            kx3_release_label(esp_app_get_description()->version, running, sizeof(running));
+#else
             snprintf(running, sizeof(running), "%s", esp_app_get_description()->version);
+#endif
 
             int  opct = 0;
             static char omsg[128], over[32], latest[32];
@@ -704,9 +711,11 @@ static void status_task(void *arg)
             // those are the other two copies of this switch.
             case TIME_SOURCE_UNIT_GPS: clk_suffix = " UTC(U-GPS)"; break;
             case TIME_SOURCE_SNTP:   clk_suffix = " UTC(NTP)"; break;
+#if !KX3_PORT_RECEIVE_ONLY
             // QMX source: GPS when auto-detected as GPS-disciplined, else the
             // plain-QMX RTC (naive offline fallback).
             case TIME_SOURCE_QMX:    clk_suffix = time_sync_qmx_gps_confirmed() ? " UTC(GPS)" : " UTC(QMX)"; break;
+#endif
             case TIME_SOURCE_RTC:    clk_suffix = " UTC(RTC)"; break;
             case TIME_SOURCE_MANUAL: clk_suffix = " UTC(MAN)"; break;
             case TIME_SOURCE_FT8:
@@ -880,7 +889,13 @@ void status_bar_start(void)
         char ver_buf[40];
         const esp_app_desc_t *d = esp_app_get_description();
         const char *t = d->time;   // "HH:MM:SS"
+#if KX3_PORT_RECEIVE_ONLY
+        char label[32];
+        kx3_release_label(d->version, label, sizeof(label));
+        snprintf(ver_buf, sizeof(ver_buf), "%s (%.5s)", label, t);
+#else
         snprintf(ver_buf, sizeof(ver_buf), "%s (%.5s)", d->version, t);
+#endif
         ui_set_bottom_version(ver_buf);
     }
     ui_set_update_tap_cb(update_line_tap);   // #218

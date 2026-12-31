@@ -5798,8 +5798,10 @@ static lv_obj_t *s_iq_warn_label = NULL;
  * and lost both ends on screen (his screenshot); these measure 1226 and 1180 px
  * (sim 2026-11-30). The boot log prints the widths again. */
 #if KX3_PORT_RECEIVE_ONLY
+#define PAUSE_MENU_LABEL LV_SYMBOL_SETTINGS "  Pause KX3 control"
 #define IQ_WARN_TEXT_IQ LV_SYMBOL_WARNING " I/Q capture not confirmed. Check the KX3 audio bridge and I/Q wiring.  [tap for help]"
 #else
+#define PAUSE_MENU_LABEL LV_SYMBOL_SETTINGS "  Let me use the QMX menus"
 #define IQ_WARN_TEXT_IQ    LV_SYMBOL_WARNING " IQ mode not confirmed - spectrum may be mirrored. "                            "Power-cycle the QMX or check IQ Mode.  [tap for help]"
 #endif
 #define IQ_WARN_TEXT_MENUS LV_SYMBOL_WARNING " The QMX is still in its menus - IQ mode not checked. "                            "Open and close Radio menus, or power-cycle.  [tap]"
@@ -5967,7 +5969,7 @@ void ui_set_cat_paused(bool paused)
     if (s_lbl_pause_btn) {
         lv_label_set_text(s_lbl_pause_btn,
                           paused ? LV_SYMBOL_OK "  Done - Tab5 takes over again"
-                                 : LV_SYMBOL_SETTINGS "  Let me use the QMX menus");
+                                 : PAUSE_MENU_LABEL);
     }
     if (!paused) {
         // The radio may have been retuned, had its band or filter changed, or
@@ -10420,10 +10422,12 @@ void ui_init(lv_display_t *disp)
         lv_obj_set_style_text_color(lbl, lv_color_white(), 0);
         lv_obj_set_style_text_font(lbl, &lv_font_montserrat_22, 0);
         lv_obj_center(lbl);
+#if !KX3_PORT_RECEIVE_ONLY
         lv_point_t a, b;
         lv_text_get_size(&a, IQ_WARN_TEXT_IQ, &lv_font_montserrat_22, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
         lv_text_get_size(&b, IQ_WARN_TEXT_MENUS, &lv_font_montserrat_22, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
         ESP_LOGI(TAG, "IQ banner text width: IQ %d px, menus %d px (screen 1280)", (int)a.x, (int)b.x);
+#endif
     }
     lv_timer_create(iq_warn_banner_keepalive_cb, 1000, NULL);
 
@@ -10493,7 +10497,7 @@ void ui_init(lv_display_t *disp)
         // first. An earlier version also duplicated this as two offset
         // labels for a poor-man's-bold effect; dropped as visually messy.
 #if KX3_PORT_RECEIVE_ONLY
-        const char *txt = "Turn on the KX3 and check the CAT bridge";
+        const char *txt = "Check KX3 power and CAT";
 #else
         const char *txt = "Now turn on or reboot your QMX/+";
 #endif
@@ -19521,7 +19525,7 @@ static void drawer_build(void)
         s_lbl_pause_btn = lv_label_create(btn);
         lv_label_set_text(s_lbl_pause_btn,
                           cat_user_pause_active() ? LV_SYMBOL_OK "  Done - Tab5 takes over again"
-                                                  : LV_SYMBOL_SETTINGS "  Let me use the QMX menus");
+                                                  : PAUSE_MENU_LABEL);
         lv_obj_set_style_text_font(s_lbl_pause_btn, &lv_font_montserrat_28, 0);
         lv_obj_set_style_text_color(s_lbl_pause_btn, lv_color_hex(0xffffff), 0);
         lv_obj_center(s_lbl_pause_btn);

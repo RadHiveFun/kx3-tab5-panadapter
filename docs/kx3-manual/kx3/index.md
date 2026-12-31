@@ -1,7 +1,7 @@
 # KX3 Panadapter guide
 
-This guide describes the KX3 build based on upstream v2.0.1. It is stored in
-the Tab5 firmware: reading it needs neither internet nor a microSD card.
+The KX3 guide is stored in the Tab5 firmware. You can read it offline
+without a microSD card.
 Use Contents or the A-Z index to find a topic. Exit returns to operating.
 
 ## Connect and start
@@ -31,10 +31,9 @@ radio's keyer instead of this audio path.
 
 ## Build boundaries
 
-Remote RF-power, VFO-B, split, XIT, antenna TUNE and
-QMX-style SWR controls are unavailable. Set break-in on the KX3. This build
-does not offer QMX terminal menus or QMX firmware updates. Tap the version on the
-bottom bar for [KX3 firmware updates](kx3/settings.md). USB recovery remains available.
+Use the KX3 front panel for RF power, VFO B, split, XIT, antenna tuning,
+SWR and break-in. Tap the version on the bottom bar for
+[Tab5 firmware updates](kx3/settings.md). USB recovery remains available.
 
 CW and all four JS8 transmit speeds have passed finite dummy-load checks.
 Independent live-station CW/RTTY reception and JS8Call reception of our

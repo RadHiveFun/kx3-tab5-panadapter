@@ -10,6 +10,9 @@
 
 #include "reader_view.h"
 #include "kx3_port.h"
+#if KX3_PORT_RECEIVE_ONLY
+#include "net/kx3_release.h"
+#endif
 #include "esp_attr.h"
 #include "reader_net.h"
 #include "ui_theme.h"
@@ -1708,7 +1711,9 @@ static void tick_cb(lv_timer_t *t)
         if (ver[0]) {
             char msg[96];
 #if KX3_PORT_RECEIVE_ONLY
-            snprintf(msg, sizeof(msg), LV_SYMBOL_DOWNLOAD "  KX3 %s available - tap the firmware version", ver);
+            char label[32];
+            kx3_release_label(ver, label, sizeof(label));
+            snprintf(msg, sizeof(msg), LV_SYMBOL_DOWNLOAD "  %s available - tap the firmware version", label);
 #else
             snprintf(msg, sizeof(msg), LV_SYMBOL_DOWNLOAD "  Firmware %s available - see Releases on GitHub", ver);
 #endif

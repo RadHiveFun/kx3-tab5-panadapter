@@ -1997,7 +1997,7 @@ static void wait_for_cat_ready(void)
         SETTINGS_ON_HEAP(s);
         settings_load_all(s);
         if (s->sim_mode_en) {
-            ESP_LOGI(TAG, "sim mode ON - not waiting for QMX (no radio needed)");
+            ESP_LOGI(TAG, "sim mode ON - no radio needed");
             return;
         }
         /* ⛔ AND THE SECOND CASE OF THE SAME THING: A REAL AUDIO SOURCE.
@@ -2024,8 +2024,7 @@ static void wait_for_cat_ready(void)
          * is no time source at all the task parks and says so. Decoding is
          * what this gate was wrongly blocking. */
         if (rx_source_is_real(settings_get_rx_source())) {
-            ESP_LOGI(TAG, "RX source is the audio jack - not waiting for a QMX "
-                          "(there is none by design); FT8 runs off line-in");
+            ESP_LOGI(TAG, "FT8 uses line-in audio without a radio connection");
             ft8_status_set("Line-in: decoding audio");
             return;
         }
@@ -4832,7 +4831,7 @@ static void ft8_task(void *arg)
     /* A QDX has no clock (TM; is refused), so it is not asked - straight to
      * SNTP, and the status line never says "from QMX" on a QDX (2026-11-28). */
     bool applied_from_qmx = false;
-    const bool has_qmx_rtc = !KX3_PORT_RECEIVE_ONLY && !cat_is_qdx();
+    const bool has_qmx_rtc = cat_has_radio_clock();
     if (has_qmx_rtc) ft8_status_set("Getting time from QMX...");
     if (has_qmx_rtc && set_time_from_qmx_rtc(&applied_from_qmx)) {
         if (applied_from_qmx) {

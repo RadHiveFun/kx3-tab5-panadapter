@@ -50,6 +50,6 @@ power, grounding or processor-capacity cause has been established.
 
 ## Help and updates
 
-Use Contents or A-Z to find the KX3 instructions. Help covers the current
-KX3 controls, not the QMX-only terminal, TUNE or SWR panel. Only install a
-compatible KX3 firmware image; this build has no automatic release feed yet.
+Use Contents or A-Z to find the KX3 instructions. To check for a signed
+Tab5 update, connect to Wi-Fi and tap the version on the bottom bar.
+See [Firmware updates](kx3/settings.md) for installation and USB recovery.

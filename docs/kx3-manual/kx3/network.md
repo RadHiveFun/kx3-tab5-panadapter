@@ -31,11 +31,15 @@ can reduce traffic. A USB cable to the Mac is not required for Wi-Fi viewing.
 
 ## Time
 
-Digital modes need accurate time. Check the clock and its source indicator;
-network time is available when configured and connected. The shared Tab5
-time settings remain available, but QMX-specific radio clock detection is not
-used in this KX3 build. Correct the clock before diagnosing slot-related
-decode or transmit problems.
+Check the Tab5 clock before operating digital modes. Network time (NTP)
+and an attached GPS receiver can set the clock automatically.
+
+In the FT8 or FT4 clock window, tap **SS** to switch between signal timing
+and the Tab5 clock. The clock view shows NTP when network time is active.
+**Save** applies the measured correction in the signal view. In the clock
+view, Save keeps the running time. To set UTC manually from either view,
+edit **HH** or **MM** and tap **Save**. To zero the seconds, hold **SS**
+and release at the minute. This takes effect immediately.
 
 ## SelfSpotter
 

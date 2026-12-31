@@ -21,6 +21,8 @@ typedef struct {
     uint8_t sha256[32];
 } kx3_release_t;
 
+// Presentation only. Always use the original version for OTA and confirmation.
+void kx3_release_label(const char *version, char *out, size_t len);
 bool kx3_release_newer(const char *candidate, const char *running);
 bool kx3_release_parse(const char *text, size_t len, const char *running,
                        kx3_release_t *out, bool *newer);

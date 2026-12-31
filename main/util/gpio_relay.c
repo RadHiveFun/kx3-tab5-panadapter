@@ -329,7 +329,7 @@ static void pc_step_cb(void *arg)
     }
     case PC_STAGE_CHECK:
         if (cat_is_ready() && s_pc_saw_cat_down) {
-            ESP_LOGW(TAG, "power-cycle: QMX went off and answered CAT again - done, %d check(s)",
+            ESP_LOGW(TAG, "power-cycle: radio went off and answered CAT again - done, %d check(s)",
                      s_pc_check_tries);
             s_pc_status = GPIO_PC_OK;
             return;
@@ -338,7 +338,7 @@ static void pc_step_cb(void *arg)
         if (cat_is_ready() && s_pc_check_tries >= 2) {
             /* Still answering 3 s after the on-press and it never dropped:
              * waiting the full window cannot change that. */
-            ESP_LOGW(TAG, "power-cycle: the QMX never stopped answering CAT - it did not "
+            ESP_LOGW(TAG, "power-cycle: the radio never stopped answering CAT - it did not "
                           "turn off (no relay/cable, or the press did not reach it); reporting failed");
             s_pc_status = GPIO_PC_FAILED;
             return;

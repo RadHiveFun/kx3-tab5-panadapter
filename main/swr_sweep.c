@@ -249,6 +249,7 @@ static bool other_tx_busy(void)
 /* Why the radio may not be used for a sweep right now, or NULL. */
 static const char *blocked_reason(void)
 {
+    if (KX3_PORT_RECEIVE_ONLY) return "SWR sweep is unavailable on the KX3.";
     if (!cat_is_ready())              return "The radio is not connected.";
     /* A QDX has no TUNE mode and does not report SWR over CAT. */
     if (cat_is_qdx())                 return "A sweep is not available on a QDX.";

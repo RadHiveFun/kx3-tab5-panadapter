@@ -339,8 +339,8 @@ static void restore_poll_cb(lv_timer_t *t)
     if (s_sdr_added < 0 && r->found == 0) {
         title = "No log on the card";
         snprintf(msg, sizeof(msg),
-                 "Nothing was restored.\n\nCheck the card is in the slot and holds "
-                 "qmx-panadapter/qso.adi.");
+                 "Nothing was restored.\n\nInsert the SD card with the station backup "
+                 "and check that it contains qso.adi.");
     } else if (s_sdr_added < 0) {
         title = "Restore failed";
         snprintf(msg, sizeof(msg),

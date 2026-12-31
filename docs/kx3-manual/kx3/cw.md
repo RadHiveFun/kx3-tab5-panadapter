@@ -27,8 +27,7 @@ The page retains the shared station/contact and logging controls. See
 
 Tab5 controls KX3 keyer speed from **8 to 50 WPM** and CW sidetone volume from
 **0 to 60**. Sidetone volume is a CW-mode control. Configure break-in/QSK and
-its timing on the KX3; QMX keyer profiles and absolute/relative monitor options
-are not used by this build.
+its timing on the KX3.
 
 ## STOP and radio state
 

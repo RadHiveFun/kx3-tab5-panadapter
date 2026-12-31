@@ -88,7 +88,7 @@ bool gps_status_source(gps_page_src_t *out)
         if (out) *out = GPS_PAGE_SRC_MODULE;
         return true;
     case TIME_SOURCE_QMX:
-        if (!time_sync_qmx_gps_confirmed()) return false;
+        if (!cat_has_radio_clock() || !time_sync_qmx_gps_confirmed()) return false;
         if (out) *out = GPS_PAGE_SRC_QMX;
         return true;
     default:

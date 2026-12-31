@@ -4,8 +4,23 @@ The updater reads `firmware/latest.json` from the main branch of
 [RadHiveFun/kx3-tab5-panadapter](https://github.com/RadHiveFun/kx3-tab5-panadapter).
 It constructs the signed package URL from the release tag in that same repository.
 It never accepts an alternate host, a redirect or a URL in the manifest.
-Use a public Git tag that exactly matches the version in the application.
+The OTA compatibility tag must exactly match the version in the application.
 A GitHub release attachment alone will not provide the file.
+
+## Version names for KX3 releases
+
+Use `vX.Y.Z-KX3-rN` for the public release title, source tag and display.
+Start N at 1 for each new upstream version and increment it for each KX3 revision.
+Set `PROJECT_VER` to `vX.Y.Z-rN`. The firmware derives the public label from
+that ID. The updater shipped in v2.5.1 only accepts the shorter ID. Keep it
+in both filenames, the manifest, application header and compatibility tag.
+Never change an existing tag. Point both tags at the same source and binaries.
+
+For example, publish `v2.5.1-KX3-r1` and `v2.5.1-r1` at one commit. Verify
+the public source ZIP and the compatibility tag's package before updating the
+feed on main. Keep the label on the GitHub release and use the shorter ID
+when checking the package. Status API clients can read `update.running_label`
+and `update.target_label` for display while continuing to use the original IDs.
 
 ## Installation paths
 
@@ -24,8 +39,7 @@ The installer, repository and device never need the private key.
 ## Local packaging
 
 Use the public source tree and the ESP-IDF 5.5.5 terminal. Set `v` to
-the version embedded in the application. Use `vX.Y.Z` for a new upstream
-release and `vX.Y.Z-rN` for a KX3 revision, with positive N. Use at most
+the version embedded in the application. Older releases without a revision remain valid. Use at most
 four digits per component. Development builds are outside this channel.
 For signing, set `KX3_OTA_KEY` to the path of the existing private PEM file
 (mode 0600). Use a new version and output filenames for a new release.
@@ -33,7 +47,7 @@ The packer refuses to overwrite a package. Reuse the exact signed bytes for
 testing and publication.
 
 ```sh
-v=v2.5.1
+v=v2.5.1-r1
 d="build-$v"
 p="firmware/kx3-tab5-$v.bin"
 idf.py -B "$d" build

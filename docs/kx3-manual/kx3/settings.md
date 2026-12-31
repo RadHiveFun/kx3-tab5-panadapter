@@ -7,9 +7,8 @@ AF/RF gain, preamp, attenuator, AGC, noise blanker and the available receive
 controls. These use KX3 CAT commands and ranges. RF gain is not transmit
 RF-power control; set output power on the radio.
 
-The CW page provides keyer speed and sidetone volume. Break-in/QSK timing
-remains a radio-side setting. QMX absolute/relative monitor settings and
-QMX keyer profiles are not offered.
+Use the CW page to adjust keyer speed and sidetone volume.
+Set break-in (QSK) and its timing on the KX3.
 
 ## Audio source and listening
 

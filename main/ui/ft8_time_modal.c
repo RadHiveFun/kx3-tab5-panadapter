@@ -11,8 +11,8 @@
 //  SS  — live FT8/FT4-corrected seconds (syncs at each slot decode: ~15 s
 //    FT8, ~7.5 s FT4; whichever sub-mode is currently active).
 //    ⚠ TAPPING SS CHANGES THE CLOCK SOURCE. It does NOT "lock" anything —
-//    it cycles FT8 -> NTP -> QMX -> FT8, and the frame colour names the
-//    source: blue = FT8/FT4 slot timing, green = NTP, white-grey = the
+//    it cycles FT8 -> system time -> radio (if supported) -> FT8. The
+//    colours are blue for slot timing, green for system time and grey for the
 //    radio's own clock.
 //
 //    This comment used to describe a lock ("blue = auto, grey = locked, tap
@@ -73,7 +73,9 @@ static const char *active_source_label(void)
         // cycle below still stays FT8/NTP/QMX.
         case TIME_SOURCE_UNIT_GPS: return "U-GPS";
         case TIME_SOURCE_SNTP:   return "NTP";
+#if !KX3_PORT_RECEIVE_ONLY
         case TIME_SOURCE_QMX:    return time_sync_qmx_gps_confirmed() ? "GPS" : "QMX";
+#endif
         case TIME_SOURCE_FT8:    return active_proto_label();   // FT8 or FT4
         case TIME_SOURCE_MANUAL: return "manual";
         case TIME_SOURCE_RTC:    return "RTC";
@@ -292,6 +294,8 @@ static void ss_release_cb(lv_event_t *e)
     if (!s_ss_zero_armed) return;
     s_ss_zero_armed = false;
     s_ss_zero_done  = true;      // the CLICKED that follows must not cycle the source
+    // A later Save must not reapply a pre-release FT8 offset.
+    if (KX3_PORT_RECEIVE_ONLY) s_ss_mode = SS_SYNC_NTP;
 
     time_t now = time(NULL);
     struct tm tm; gmtime_r(&now, &tm);
@@ -322,6 +326,8 @@ static void ss_release_cb(lv_event_t *e)
     refresh_box_styles();
 }
 
+static void timer_cb(lv_timer_t *t);
+
 static void ss_tap_cb(lv_event_t *e)
 {
     (void)e;
@@ -336,9 +342,13 @@ static void ss_tap_cb(lv_event_t *e)
     }
 
     s_ss_mode = (ss_mode_t)((s_ss_mode + 1) % 3);
-    /* A QDX has no clock to read (TM; is refused), so "radio source" is not a
-     * choice there - skip it. From Mark Hammond N8MH's M8b (c3d085d6). */
-    if (s_ss_mode == SS_SYNC_QMX && cat_is_qdx()) s_ss_mode = SS_SYNC_FT8;
+    // Match the FT8 startup path. Neither KX3 nor QDX can supply TM; time.
+    if (s_ss_mode == SS_SYNC_QMX && !cat_has_radio_clock()) s_ss_mode = SS_SYNC_FT8;
+#if KX3_PORT_RECEIVE_ONLY
+    // The Tab5 owns both views. Keep confirmed HH/MM edits across a tap.
+    s_ss_err_ms = 0;
+    timer_cb(NULL);
+#else
     char b[4];
 
     if (s_ss_mode == SS_SYNC_NTP) {
@@ -379,9 +389,11 @@ static void ss_tap_cb(lv_event_t *e)
         s_ss_err_ms = 0;
         ft8_get_last_timing_ms(&s_ss_err_ms);
     }
+#endif
 
     refresh_box_styles();
-    ESP_LOGI(TAG, "SS mode: %s", s_ss_mode == SS_SYNC_FT8 ? "FT8" :
+    ESP_LOGI(TAG, "SS mode: %s", s_ss_mode == SS_SYNC_FT8 ? active_proto_label() :
+                                  KX3_PORT_RECEIVE_ONLY ? "Tab5 clock" :
                                   s_ss_mode == SS_SYNC_NTP ? "NTP" : "QMX");
 }
 
@@ -404,6 +416,18 @@ static void apply_cb(lv_event_t *e)
     time_t now = time(NULL);
     struct tm tm; gmtime_r(&now, &tm);
 
+#if KX3_PORT_RECEIVE_ONLY
+    // A typed time is manual even when entered from the system-clock view.
+    // Saving an unedited system clock leaves its current authority intact.
+    if (s_edit_field) return;  // invalid entry, keep the keypad open
+    if (s_hh_edited || s_mm_edited) {
+        time_sync_set_manual(tm.tm_year+1900, tm.tm_mon+1, tm.tm_mday,
+                             s_hh_val, s_mm_val, tm.tm_sec);
+    } else if (s_ss_mode == SS_SYNC_FT8) {
+        int err_ms;
+        if (ft8_get_last_timing_ms(&err_ms)) time_sync_apply_correction_ms(err_ms);
+    }
+#else
     switch (s_ss_mode) {
         case SS_SYNC_FT8: {
             int err_ms = 0;
@@ -430,6 +454,7 @@ static void apply_cb(lv_event_t *e)
             }
             break;
     }
+#endif
     modal_close();
 }
 
@@ -472,7 +497,7 @@ static void timer_cb(lv_timer_t *t)
     time_t now = time(NULL);
     struct tm tm; gmtime_r(&now, &tm);
 
-    if (s_ss_mode == SS_SYNC_QMX && s_qmx_valid) {
+    if (!KX3_PORT_RECEIVE_ONLY && s_ss_mode == SS_SYNC_QMX && s_qmx_valid) {
         // QMX mode: all three values extrapolated from the TM; base
         time_t elapsed = now - s_qmx_base;
         int total_s = s_qmx_h * 3600 + s_qmx_m * 60 + s_qmx_s + (int)elapsed;
@@ -497,8 +522,8 @@ static void timer_cb(lv_timer_t *t)
         lv_label_set_text(s_hint_ss, "QMX source (tap)");
     } else {
         // FT8 or NTP mode — HH/MM from system clock
-        // NTP forces live tracking even if user previously tapped HH/MM
-        bool ntp = (s_ss_mode == SS_SYNC_NTP);
+        // Upstream tracks NTP continuously. Keep manual edits on KX3.
+        bool ntp = !KX3_PORT_RECEIVE_ONLY && (s_ss_mode == SS_SYNC_NTP);
         if ((!s_hh_edited || ntp) && s_edit_field != 1) {
             s_hh_val = tm.tm_hour;
             char b[4]; snprintf(b, sizeof(b), "%02d", s_hh_val);
@@ -512,8 +537,10 @@ static void timer_cb(lv_timer_t *t)
 
         // SS — FT8-corrected or raw NTP
         int err_ms = 0;
-        if (s_ss_mode == SS_SYNC_FT8) {
+        const bool manual = KX3_PORT_RECEIVE_ONLY && (s_hh_edited || s_mm_edited);
+        if (s_ss_mode == SS_SYNC_FT8 && !manual) {
             if (ft8_get_last_timing_ms(&err_ms)) s_ss_err_ms = err_ms;
+            else if (KX3_PORT_RECEIVE_ONLY) s_ss_err_ms = 0;
             err_ms = s_ss_err_ms;
         }
         // Sub-second precision matters here: time(NULL)/now above is truncated
@@ -532,7 +559,9 @@ static void timer_cb(lv_timer_t *t)
         char b[4]; snprintf(b, sizeof(b), "%02d", s_ss_display);
         lv_label_set_text(s_lbl_ss, b);
 
-        if (s_ss_mode == SS_SYNC_FT8) {
+        if (manual) {
+            if (!s_ss_zero_armed) lv_label_set_text(s_hint_ss, "Manual UTC");
+        } else if (s_ss_mode == SS_SYNC_FT8) {
             if (ft8_is_clock_source()) {
                 // Offline: FT8/FT4 slot timing is genuinely driving the clock -
                 // show the REAL per-slot correction applied (ft8_get_last_applied_ms
@@ -553,11 +582,18 @@ static void timer_cb(lv_timer_t *t)
                 // Online: the clock is on NTP/GPS and FT8 auto-sync is disabled
                 // (its offset is one-way RX-audio latency, not a clock error).
                 char hb[24];
-                snprintf(hb, sizeof(hb), "on %s (auto)", active_source_label());
+                if (KX3_PORT_RECEIVE_ONLY)
+                    snprintf(hb, sizeof(hb), "%s timing (tap)", active_proto_label());
+                else
+                    snprintf(hb, sizeof(hb), "on %s (auto)", active_source_label());
                 if (!s_ss_zero_armed) lv_label_set_text(s_hint_ss, hb);
             }
         } else {
-            if (!s_ss_zero_armed) lv_label_set_text(s_hint_ss, "NTP source (tap)");
+            if (!s_ss_zero_armed) {
+                const bool ntp_live = !KX3_PORT_RECEIVE_ONLY ||
+                                      time_sync_get_effective_source() == TIME_SOURCE_SNTP;
+                lv_label_set_text(s_hint_ss, ntp_live ? "NTP source (tap)" : "Tab5 clock (tap)");
+            }
         }
     }
 }
@@ -895,4 +931,5 @@ void ft8_time_modal_show(void)
     lv_obj_move_foreground(s_modal);
     lv_timer_resume(s_timer);
     s_open = true;
+    if (KX3_PORT_RECEIVE_ONLY) timer_cb(NULL);
 }

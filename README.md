@@ -2,7 +2,7 @@
 
 The Tab5 adds a touchscreen spectrum display and waterfall to the Elecraft KX3 through the **RadHive KX3 Pandapter Board (A202601)**. You can tap a signal to tune, monitor the band from a browser, or use CW, RTTY, FT8, FT4 and JS8 on the tablet.
 
-This firmware is based on [QRP-Atlas](https://github.com/SteffenLav/QRP-Atlas), formerly QMX Panadapter, by Steffen Lav (OZ1LAV). [Credits and license](#credits-and-license)
+This firmware is based on [QRP-Atlas](https://github.com/SteffenLav/QRP-Atlas), by Steffen Lav (OZ1LAV). [Credits and license](#credits-and-license)
 
 ![A Tab5 displaying decoded FT8 messages above a KX3 tuned to 21.074 MHz](docs/images/kx3-tab5-station.jpg)
 
@@ -27,15 +27,17 @@ For the optional Xiegu XPA125B, **J5 ACC2 sense** connects to the KX3 **ACC2** j
 
 ## Install the precompiled firmware
 
-**[KX3 v2.5.1 for Tab5](firmware/kx3-tab5-v2.5.1.bin)** · [USB updater](tools/kx3_usb_update.py) · [GPL-3.0](LICENSE)
+**[v2.5.1-KX3-r1 for Tab5](firmware/kx3-tab5-v2.5.1-r1.bin)** · [USB updater](tools/kx3_usb_update.py) · [GPL-3.0](LICENSE)
 
-**KX3 v2.5.1 · December 31, 2026.** This release follows [QRP-Atlas v2.5.1](https://github.com/SteffenLav/QRP-Atlas/releases/tag/v2.5.1) by Steffen Lav (OZ1LAV). It brings the 12-tile mode picker, revised sound and input controls, JS8 chat improvements and Wi-Fi fixes to the KX3. It retains KX3 radio control, USB audio protections and the on-device updater.
+**v2.5.1-KX3-r1 · December 31, 2026.** This revision follows [QRP-Atlas v2.5.1](https://github.com/SteffenLav/QRP-Atlas/releases/tag/v2.5.1) by Steffen Lav (OZ1LAV). In FT8 or FT4, open **Options → Sync Time** and tap the seconds box to switch between signal timing and the Tab5 clock. The KX3 has no selectable radio clock. Manual hour and minute edits survive switching views. The browser and the built-in guide now use KX3 labels, and the connection prompt fits beside the digital controls.
 
-[Download the v2.5.1 source ZIP](https://github.com/RadHiveFun/kx3-tab5-panadapter/archive/refs/tags/v2.5.1.zip) or [browse the tagged source](https://github.com/RadHiveFun/kx3-tab5-panadapter/tree/v2.5.1).
+[Download the v2.5.1-KX3-r1 source ZIP](https://github.com/RadHiveFun/kx3-tab5-panadapter/archive/refs/tags/v2.5.1-KX3-r1.zip) or [browse the tagged source](https://github.com/RadHiveFun/kx3-tab5-panadapter/tree/v2.5.1-KX3-r1).
 
 **Updating over Wi-Fi**
 
-**Upgrading from v2.4.0-r2 or earlier?** Install the [USB image](firmware/kx3-tab5-v2.5.1.bin) once to enable signed updates. Earlier test builds labeled v2.5.1 also need this one-time USB installation. If you already have the signed v2.5.1 release, the Tab5 will wait for a newer version. The `.kx3` file is for the Wi-Fi updater only.
+**Already on the signed v2.5.1 release?** Your Tab5 will offer **v2.5.1-r1**. After installation it displays **v2.5.1-KX3-r1**. Both names identify the same update. The shorter name in the filenames and OTA feed keeps existing units compatible.
+
+**Upgrading from v2.4.0-r2 or earlier?** Install the [USB image](firmware/kx3-tab5-v2.5.1-r1.bin) once to enable signed updates. Early v2.5.1 test builds also need this USB installation. The `.kx3` file is for the Wi-Fi updater only.
 
 The Tab5 checks [the KX3 release list](https://raw.githubusercontent.com/RadHiveFun/kx3-tab5-panadapter/main/firmware/latest.json) about 30 seconds after Wi-Fi connects, then every six hours. It waits during transmission or an active contact and retries failed checks after ten minutes. Only newer stable KX3 releases appear.
 
@@ -43,11 +45,9 @@ The Tab5 checks [the KX3 release list](https://raw.githubusercontent.com/RadHive
 2. Finish your contact, disarm TX and keep the Tab5 powered. Tap **Download now**. The Tab5 pauses transmit controls and writes to the inactive app slot. **Dismiss** closes the dialog. You can reopen it to see progress.
 3. Once verified, tap **Install & restart** when ready. Until then the current firmware stays selected. A restart before confirmation discards the pending update.
 
-The Tab5 downloads the [signed KX3 update](firmware/kx3-tab5-v2.5.1.kx3) over HTTPS from GitHub. It verifies the KX3 publisher signature, product, chip, version and flash layout before writing. It checks the downloaded file and application against separate SHA-256 digests before offering a restart. Settings, logs and the separate adapter firmware are outside the application slots. The bootloader can roll back an update that fails before startup confirmation. Keep USB available for initial installation, recovery and layout changes.
+The Tab5 downloads the [signed KX3 update](firmware/kx3-tab5-v2.5.1-r1.kx3) over HTTPS from GitHub. It verifies the KX3 publisher signature, product, chip, version and flash layout before writing. It checks the downloaded file and application against separate SHA-256 digests before offering a restart. Settings, logs and the separate adapter firmware are outside the application slots. The bootloader can roll back an update that fails before startup confirmation. Keep USB available for initial installation, recovery and layout changes.
 
-**Hardware test.** With the adapter disconnected, a Tab5 downloaded the signed package over Wi-Fi from a private HTTPS server, verified it and booted v2.5.1 after a separate confirmation. The installed application matched the USB image byte for byte. The logbook and TF card copy were preserved. This test did not cover CAT or live radio audio.
-
-SHA-256 of the signed v2.5.1 update is `a4b8c364f335237f6acdd9413cbcd6533aa91e59c69311d7d71292ae3a70c73f`.
+SHA-256 of the signed v2.5.1-KX3-r1 update is `0cb197d7c1974b9c17ee23ce8e57730e3d2f0b50c59cf65425692119c00b3ee0`.
 
 **RTTY auto-detection.** In 8 of 425 synthetic test cases, the detector missed the 10-second target for identifying speed and shift. The same cases failed on unmodified upstream v2.5.1.
 
@@ -55,7 +55,7 @@ SHA-256 of the signed v2.5.1 update is `a4b8c364f335237f6acdd9413cbcd6533aa91e59
 
 **Web transmit requests now default to the local subnet.** On the Tab5, look for **Refuse TX from off-network** under **Server mode**. If you saved a choice, the update keeps it. Otherwise the check turns on, even on an existing installation. Receive and stop commands still work. The web API has no password, so keep it on a trusted network. See the [network guide](docs/kx3-manual/kx3/network.md).
 
-SHA-256 of the v2.5.1 USB image is `bf5650ac673ae6135ce9663d3d113285135f4cafd5ea506dd44949bad54b5176`.
+SHA-256 of the v2.5.1-KX3-r1 USB image is `0a3b4823acfb96cdffd5c005ac2d98ff9be3304d5e5623b3e8db6376322a30fd`.
 
 Open this project folder, including `tools/` and `firmware/`. Connect the computer to the Tab5 programming USB port. Run the appropriate command below from the extracted folder in a VS Code **ESP-IDF Terminal**.
 
@@ -67,7 +67,7 @@ Open this project folder, including `tools/` and `firmware/`. Connect the comput
 **Update an existing KX3 installation**
 
 ```sh
-python tools/kx3_usb_update.py firmware/kx3-tab5-v2.5.1.bin
+python tools/kx3_usb_update.py firmware/kx3-tab5-v2.5.1-r1.bin
 ```
 
 The updater detects a single Espressif programming port. If several are connected, append the Tab5 port name.
@@ -75,7 +75,7 @@ The updater detects a single Espressif programming port. If several are connecte
 **Program a blank Tab5**
 
 ```sh
-python -m esptool --chip esp32p4 --port PORT write_flash 0x0 firmware/kx3-tab5-v2.5.1.bin
+python -m esptool --chip esp32p4 --port PORT write_flash 0x0 firmware/kx3-tab5-v2.5.1-r1.bin
 ```
 
 Replace `PORT` with your Tab5 port. Reserve the factory command for a blank device because writing from address zero overwrites the early flash partitions. If download mode is needed, hold the Tab5 power button until the green LED blinks, then release it. Restart the Tab5 normally if its display stays dark after flashing.
@@ -86,6 +86,7 @@ The SPIFFS repair introduced in v2.4.0 can make the first boot take several seco
 
 | Firmware | SHA-256 |
 | --- | --- |
+| [v2.5.1](firmware/kx3-tab5-v2.5.1.bin) | `bf5650ac673ae6135ce9663d3d113285135f4cafd5ea506dd44949bad54b5176` |
 | [v2.4.0-r2](firmware/kx3-tab5-v2.4.0-r2.bin) | `2af0c0838b1a71d8192b526a80435d75efc0c3fa684cc2e29680414e8d5cb302` |
 | [v2.4.0](firmware/kx3-tab5-v2.4.0.bin) | `30c5f86292096473452146ec548fc5a63afc14da6e5caa5d4bddfac910398a38` |
 | [v2.3.0](firmware/kx3-tab5-v2.3.0.bin) | `679a0497f7ce0f280ddcc99f708a066e77737fda76e2f030018033fcc943abcc` |
@@ -98,17 +99,17 @@ The upstream receiver recognizes Robot 36, Martin M1/M2 and Scottie S1/S2. Use *
 
 ## Build from source in VS Code
 
-The source and the latest precompiled firmware are both **v2.5.1**. During FT8, FT4, JS8 and RTTY transmissions the Tab5 queues extra USB audio and defers background work to reduce interruptions. If the audio queue runs dry during a message, the Tab5 requests a return to receive.
+This source builds **v2.5.1-KX3-r1** with the ESP-IDF application version **v2.5.1-r1**. During FT8, FT4, JS8 and RTTY transmissions the Tab5 queues extra USB audio and defers background work to reduce interruptions. If the audio queue runs dry during a message, the Tab5 requests a return to receive.
 
 1. Open the folder containing this README and the top-level `CMakeLists.txt` using **File → Open Folder**.
 2. Install the recommended **ESP-IDF** extension by Espressif. Run **ESP-IDF: Open ESP-IDF Installation Manager** to install **v5.5.5** with the **ESP32-P4** tools, then **ESP-IDF: Select Current ESP-IDF Version** to select it. The build also uses Git, including when working from a ZIP.
 3. Run **ESP-IDF: Build Your Project** from the Command Palette. The first build downloads the pinned dependencies and prepares the patched components in the build directory. You can build with the Tab5 disconnected.
 4. To install your build on an existing KX3 installation, run **ESP-IDF: Execute Custom Task**. For a blank Tab5, select its programming port and run **ESP-IDF: Flash Your Project**.
 
-The build writes the application to `build-v2.5.1/qmx_panadapter.bin`. The filename comes from the upstream project. To build in an ESP-IDF Terminal, run
+The build writes the application to `build-v2.5.1-r1/qmx_panadapter.bin`. The filename comes from the upstream project. To build in an ESP-IDF Terminal, run
 
 ```sh
-idf.py -B build-v2.5.1 build
+idf.py -B build-v2.5.1-r1 build
 ```
 
 ## Using the panadapter

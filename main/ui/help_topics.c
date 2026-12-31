@@ -299,6 +299,7 @@ static const triage_cand_t s_cands[] = {
     { HELP_WEB_UI,             "What can the web interface do?",          NULL,            true,  true,  true,  true  },
     { HELP_SWR_PROTECTION,     "Will it protect the radio if my SWR is bad?", NULL,         true,  true,  true,  true  },
     { HELP_ANTENNA_TUNE,       "How do I tune my antenna?",               NULL,            true,  true,  true,  true  },
+#if !KX3_PORT_RECEIVE_ONLY
     // 2026-09-13 audit: both below had complete guide content and were
     // reachable from nowhere in "Need guidance?" at all - not low down, not
     // present. The QMX's own front-panel menus fight with CAT for the same
@@ -306,6 +307,7 @@ static const triage_cand_t s_cands[] = {
     // kind of thing a symptom-first list exists to surface.
     { HELP_RELEASE_RADIO,      "I need to use the QMX's own menus",       NULL,            true,  true,  true,  true  },
     { HELP_RADIO_MENUS,        "Can I see the radio's menus on this screen?", NULL,         true,  true,  true,  true  },
+#endif
 };
 
 int help_triage_collect(help_triage_row_t *out, int max)

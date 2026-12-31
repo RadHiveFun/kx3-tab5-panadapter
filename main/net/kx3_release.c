@@ -34,6 +34,17 @@ static bool parse_version(const char *p, unsigned v[4])
     return !*p;
 }
 
+void kx3_release_label(const char *version, char *out, size_t len)
+{
+    // v2.5.1 clients require an exact match between feed, tag and app ID.
+    // Keep old releases and non-release builds verbatim.
+    unsigned v[4];
+    if (parse_version(version, v) && v[3])
+        snprintf(out, len, "v%u.%u.%u-KX3-r%u", v[0], v[1], v[2], v[3]);
+    else
+        snprintf(out, len, "%s", version ? version : "");
+}
+
 static bool newer_than(const unsigned next[4], const unsigned cur[4])
 {
     for (int i = 0; i < 4; i++)

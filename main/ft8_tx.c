@@ -1261,7 +1261,7 @@ bool ft8_tx_arm(const ft8_tx_request_t *req, char *out_err, size_t out_err_len)
         /* A QDX cannot be set to a mode (MD writes are not on its allowlist)
          * and its USB audio IS its digital mode: nothing to switch. */
     } else if (strcmp(mode, "DiGi") != 0) {
-        ESP_LOGI(TAG, "arm: QMX mode is '%s' - switching to Digi...", mode);
+        ESP_LOGI(TAG, "arm: %s mode is '%s' - switching to Digi...", cat_radio_name(), mode);
         cat_set_mode("FT8");   // hamlib_mode_to_digit() maps this to digit '6' = DiGi
         bool confirmed = false;
         for (int i = 0; i < FT8_TX_MODE_POLL_TRIES; i++) {
@@ -1269,12 +1269,13 @@ bool ft8_tx_arm(const ft8_tx_request_t *req, char *out_err, size_t out_err_len)
             if (strcmp(cat_get_mode_str(), "DiGi") == 0) { confirmed = true; break; }
         }
         if (!confirmed) {
-            ESP_LOGW(TAG, "arm: QMX would not confirm Digi mode (still '%s')", cat_get_mode_str());
+            ESP_LOGW(TAG, "arm: %s would not confirm Digi mode (still '%s')",
+                     cat_radio_name(), cat_get_mode_str());
             if (out_err) snprintf(out_err, out_err_len,
                                   "%s won't switch to Digi mode - check the radio", cat_radio_name());
             return false;
         }
-        ESP_LOGI(TAG, "arm: QMX confirmed Digi mode");
+        ESP_LOGI(TAG, "arm: %s confirmed Digi mode", cat_radio_name());
     }
 
 #if KX3_PORT_FT8_TX_ENABLED

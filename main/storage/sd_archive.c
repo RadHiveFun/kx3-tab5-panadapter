@@ -1090,7 +1090,7 @@ static void sd_space_report_once(void)
     done = true;
     uint64_t total = 0, freeb = 0;
     if (esp_vfs_fat_info(SD_MOUNT_POINT, &total, &freeb) != ESP_OK) return;
-    ESP_LOGW(TAG, "SD space: %llu KB free of %llu KB; qmx-log.txt %u KB "
+    ESP_LOGW(TAG, "SD space: %llu KB free of %llu KB, diagnostic log %u KB "
                   "(rotates at %u KB)",
              (unsigned long long)(freeb / 1024), (unsigned long long)(total / 1024),
              (unsigned)(s_log_bytes / 1024), (unsigned)(SD_LOG_MAX_BYTES / 1024));
@@ -2349,7 +2349,7 @@ static void sd_archive_task(void *arg)
             if (!s_log_rotate_tried) {
                 s_log_rotate_tried = true;
                 ESP_LOGW(TAG, "SD write failed %d times - the card writes OTHER "
-                              "files fine, so rotating qmx-log.txt out of the way "
+                              "files fine, so rotating the diagnostic log "
                               "and trying once more before calling it removed",
                          s_consec_write_fail);
                 rotate_diag_log();

@@ -9,6 +9,7 @@
 #include "kx3_port.h"
 #if KX3_PORT_RECEIVE_ONLY
 #include "net/kx3_ota.h"
+#include "net/kx3_release.h"
 #include "virtual_touch.h"
 #include "wifi/wifi.h"
 #endif
@@ -246,37 +247,41 @@ static void refresh(void)
     const char *ok_text = NULL;
 
 #if KX3_PORT_RECEIVE_ONLY
+    // The touch handler compares the original ID with the pending offer.
     snprintf(shown_version, sizeof(shown_version), "%s", latest);
+    char current_label[32], offer_label[32];
+    kx3_release_label(running, current_label, sizeof(current_label));
+    kx3_release_label(latest, offer_label, sizeof(offer_label));
     const char *error = kx3_ota_check_error();
     s_action = ACT_NONE;
     if (st == OTA_DONE) {
-        snprintf(title, sizeof(title), "%s verified", latest);
+        snprintf(title, sizeof(title), "%s verified", offer_label);
         snprintf(body, sizeof(body), "Install and restart this Tab5?\nPower off to discard the download.");
         ok_text = "Install & restart";
         ok_col = 0x2E7D46;
         s_action = ACT_RESTART;
     } else if (st == OTA_RUNNING) {
-        if (kx3_ota_installing()) snprintf(title, sizeof(title), "Installing %s", latest);
+        if (kx3_ota_installing()) snprintf(title, sizeof(title), "Installing %s", offer_label);
         else snprintf(title, sizeof(title), "Downloading  %d%%", pct);
         snprintf(body, sizeof(body), "Keep the Tab5 powered on.\nTransmit controls are paused.");
     } else if (update_check_in_progress()) {
         snprintf(title, sizeof(title), "Checking GitHub");
-        snprintf(body, sizeof(body), "Looking for KX3 firmware newer than\n%s.", running);
+        snprintf(body, sizeof(body), "Looking for KX3 firmware newer than\n%s.", current_label);
     } else if (st == OTA_FAILED) {
         snprintf(title, sizeof(title), "Update stopped");
         snprintf(body, sizeof(body), "%s", msg);
         ok_text = "Check again";
         s_action = ACT_CHECK;
     } else if (update_check_available() && latest[0] && wifi_is_connected()) {
-        snprintf(title, sizeof(title), "KX3 update %s", latest);
-        snprintf(body, sizeof(body), "Running %s. TX pauses for download.\nYou choose when to install.", running);
+        snprintf(title, sizeof(title), "Update %s", offer_label);
+        snprintf(body, sizeof(body), "Running %s.\nTX pauses during download.", current_label);
         ok_text = "Download now";
         s_action = ACT_DOWNLOAD;
     } else {
         bool online = wifi_is_connected();
         snprintf(title, sizeof(title), "%s", !online ? "Wi-Fi offline" :
                  error ? "Check failed" : latest[0] ? "Up to date" : "KX3 firmware");
-        snprintf(body, sizeof(body), "Running %s.\n%s", running, !online ?
+        snprintf(body, sizeof(body), "Running %s.\n%s", current_label, !online ?
                  "Connect to Wi-Fi to check GitHub." : error ? error : "Check GitHub for stable KX3 updates.");
         ok_text = "Check now";
         s_action = ACT_CHECK;

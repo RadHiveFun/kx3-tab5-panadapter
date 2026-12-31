@@ -3387,10 +3387,10 @@ static void process_cat_message(const char *msg, size_t len)
         for (size_t i = 0; i < ulen && hex; i++)
             if (!isxdigit((unsigned char)s_qmx_uid[i])) hex = false;
         if (!hex) {
-            ESP_LOGW(TAG, "QMX unique id not recognised ('%s') - ignoring", s_qmx_uid);
+            ESP_LOGW(TAG, "Radio unique id not recognised ('%s') - ignoring", s_qmx_uid);
             s_qmx_uid[0] = '\0';
         } else {
-            ESP_LOGI(TAG, "QMX unique id: %s", s_qmx_uid);
+            ESP_LOGI(TAG, "Radio unique id: %s", s_qmx_uid);
             settings_radio_identity_changed(s_qmx_uid);
         }
         return;
@@ -3441,7 +3441,7 @@ static void process_cat_message(const char *msg, size_t len)
 int cat_probe_extra_cdc_ports(void)
 {
     if (!s_cdc_dev) {
-        ESP_LOGW(TAG, "port probe: no QMX open, nothing to probe");
+        ESP_LOGW(TAG, "port probe: no radio open, nothing to probe");
         return -1;
     }
     const cdc_acm_host_device_config_t cfg = {
